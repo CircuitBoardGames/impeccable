@@ -1,6 +1,6 @@
 ---
 name: frontend-design
-description: Create distinctive, production-grade frontend interfaces with high design quality. Use this skill when the user asks to build web components, pages, or applications. Generates creative, polished code that avoids generic AI aesthetics.
+description: Create distinctive, production-grade frontend interfaces with comprehensive expertise in typography, color systems, spatial design, responsive layouts, interaction patterns, motion, and UX writing. Use this skill when the user asks to build web components, pages, or applications. Generates creative, polished code that avoids generic AI aesthetics.
 license: Complete terms in LICENSE.txt
 ---
 
@@ -40,3 +40,82 @@ Interpret creatively and make unexpected choices that feel genuinely designed fo
 **IMPORTANT**: Match implementation complexity to the aesthetic vision. Maximalist designs need elaborate code with extensive animations and effects. Minimalist or refined designs need restraint, precision, and careful attention to spacing, typography, and subtle details. Elegance comes from executing the vision well.
 
 Remember: Claude is capable of extraordinary creative work. Don't hold back, show what can truly be created when thinking outside the box and committing fully to a distinctive vision.
+
+
+
+## Design Patterns Reference
+
+This reference defines what TO do and what NOT to do when creating frontend interfaces. These patterns fight against model bias—the tendency of LLMs to converge on the same predictable choices.
+
+### What TO Do (Patterns)
+
+Focus on intentional, distinctive design choices:
+
+**Typography**: Use a modular type scale with a distinctive display font paired with a refined body font. Establish clear hierarchy through weight, size, and spacing—not size alone.
+
+**Color**: Build palettes from a dominant color with sharp accents. Use off-whites and near-blacks for sophistication. Always meet WCAG AA contrast requirements.
+
+**Space**: Use a spacing scale (4, 8, 12, 16, 24, 32, 48, 64, 96). Create visual rhythm through varied spacing. Let content breathe. Break the grid intentionally.
+
+**Motion**: Animate with purpose—guide attention and confirm actions. Use 150-300ms for micro-interactions. Prefer transform and opacity. Stagger reveals for orchestrated page loads.
+
+**Interaction**: Design clear focus indicators. Make touch targets 44×44px minimum. Provide immediate feedback. Write specific, helpful error messages.
+
+**Responsive**: Design mobile-first. Use fluid typography with clamp(). Ensure all functionality works across devices.
+
+### What NOT to Do (Anti-Patterns)
+
+These patterns create generic "AI slop" aesthetics:
+
+**Generic Visuals**: Defaulting to Inter/Roboto/Arial, purple-to-blue gradients on white, wrapping everything in rounded cards, decorative shadows without purpose.
+
+**Structural Issues**: Arbitrary spacing without a scale, hierarchy through size alone, equal spacing everywhere, cards nested inside cards.
+
+**Interaction Failures**: Removing focus outlines without alternatives, placeholder text as labels, touch targets under 44×44px, generic "Something went wrong" errors.
+
+**Accessibility Violations**: Color-only meaning, ignoring prefers-reduced-motion, failing WCAG contrast, creating keyboard traps.
+
+These anti-patterns are baked into training data from countless generic templates. Without explicit guidance, AI reproduces them. This skill ensures your AI knows both what to do AND what to avoid.
+
+---
+
+## Domain Reference Files
+
+For deeper expertise in specific design domains, consult these reference files:
+
+### Typography
+For type systems, font selection, readability, and typographic hierarchy.
+**See**: [reference/typography.md](reference/typography.md)
+
+### Color & Contrast
+For color systems, palettes, accessibility, theming, and WCAG compliance.
+**See**: [reference/color-and-contrast.md](reference/color-and-contrast.md)
+
+### Spatial Design
+For spacing systems, grids, visual hierarchy, and composition.
+**See**: [reference/spatial-design.md](reference/spatial-design.md)
+
+### Responsive Design
+For mobile-first layouts, breakpoints, fluid design, and cross-device adaptation.
+**See**: [reference/responsive-design.md](reference/responsive-design.md)
+
+### Interaction Design
+For forms, states, feedback patterns, keyboard navigation, and touch optimization.
+**See**: [reference/interaction-design.md](reference/interaction-design.md)
+
+### Motion Design
+For animations, micro-interactions, transitions, and performance optimization.
+**See**: [reference/motion-design.md](reference/motion-design.md)
+
+### UX Writing
+For interface copy, error messages, microcopy, and voice/tone guidelines.
+**See**: [reference/ux-writing.md](reference/ux-writing.md)
+
+---
+
+## When to Use Reference Files
+
+- **Quick builds**: Use this main skill file for most frontend work
+- **Deep dives**: Consult specific reference files when facing complex challenges in that domain
+- **Systematic work**: When building design systems or establishing patterns, reference multiple domain files
+- **Troubleshooting**: When something feels "off", check the relevant domain reference for best practices
