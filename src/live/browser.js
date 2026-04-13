@@ -71,7 +71,6 @@
   // ---------------------------------------------------------------------------
 
   let state = 'IDLE';
-  let ws = null;
   let hoveredElement = null;
   let selectedElement = null;
   let currentSessionId = null;
@@ -866,28 +865,26 @@
   }
 
   // ---------------------------------------------------------------------------
-  // WebSocket
+  // SSE (server→browser) + fetch POST (browser→server)
+  // Zero-dependency replacement for WebSocket.
   // ---------------------------------------------------------------------------
 
-  function connectWS() {
-    ws = new WebSocket('ws://localhost:' + PORT + '/ws');
-    ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token: TOKEN }));
-    ws.onmessage = (e) => {
+  let evtSource = null;
+
+  function connectSSE() {
+    evtSource = new EventSource('http://localhost:' + PORT + '/events?token=' + TOKEN);
+
+    evtSource.onmessage = (e) => {
       let msg; try { msg = JSON.parse(e.data); } catch { return; }
       switch (msg.type) {
-        case 'auth_ok':
+        case 'connected':
           hasProjectContext = !!msg.hasProjectContext;
           if (!hasProjectContext) showToast('No .impeccable.md found. Variants will be brand-agnostic.', 6000);
           console.log('[impeccable] Live mode connected.');
-          // Only go to PICKING if we're not already in a resumed session
           if (state === 'IDLE') state = 'PICKING';
-          break;
-        case 'auth_fail':
-          console.error('[impeccable] Auth failed:', msg.reason);
           break;
         case 'done':
           if (state === 'SAVING') {
-            // Accept/discard was processed. Show green confirmation, then dismiss.
             state = 'CONFIRMED';
             updateBarContent('confirmed');
             setTimeout(() => {
@@ -903,8 +900,6 @@
             }, 1800);
             return;
           }
-          // If variants haven't appeared in the DOM (no HMR), fetch the raw
-          // source file from the live server and inject variants into the DOM.
           if (arrivedVariants === 0 && expectedVariants > 0 && msg.file) {
             console.log('[impeccable] No HMR detected. Fetching variants from source file...');
             injectVariantsFromSource(msg.file, currentSessionId);
@@ -921,12 +916,20 @@
           break;
       }
     };
-    ws.onclose = () => { setTimeout(connectWS, 3000); };
-    ws.onerror = () => {};
+
+    evtSource.onerror = () => {
+      // EventSource auto-reconnects. Log once.
+      console.log('[impeccable] SSE connection lost. Reconnecting...');
+    };
   }
 
-  function sendWS(msg) {
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
+  function sendEvent(msg) {
+    msg.token = TOKEN;
+    fetch('http://localhost:' + PORT + '/events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(msg),
+    }).catch(err => console.error('[impeccable] Failed to send event:', err));
   }
 
   // ---------------------------------------------------------------------------
@@ -1017,7 +1020,7 @@
     arrivedVariants = 0;
     visibleVariant = 0;
 
-    sendWS({
+    sendEvent({
       type: 'generate', id: currentSessionId,
       action: selectedAction,
       freeformPrompt: prompt || undefined,
@@ -1035,7 +1038,7 @@
 
   function handleAccept() {
     if (!currentSessionId || arrivedVariants === 0) return;
-    sendWS({ type: 'accept', id: currentSessionId, variantId: String(visibleVariant) });
+    sendEvent({ type: 'accept', id: currentSessionId, variantId: String(visibleVariant) });
     markSessionHandled();
     state = 'SAVING';
     updateBarContent('saving');
@@ -1044,7 +1047,7 @@
 
   function handleDiscard() {
     if (!currentSessionId) return;
-    sendWS({ type: 'discard', id: currentSessionId });
+    sendEvent({ type: 'discard', id: currentSessionId });
     markSessionHandled();
     state = 'SAVING';
     updateBarContent('saving');
@@ -1199,7 +1202,7 @@
     document.addEventListener('mousemove', handleMouseMove, true);
     document.addEventListener('click', handleClick, true);
     document.addEventListener('keydown', handleKeyDown, true);
-    connectWS();
+    connectSSE();
 
     // Check for an active session to resume (variant wrapper already in DOM after HMR)
     if (!resumeSession()) {
