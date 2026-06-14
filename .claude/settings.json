@@ -9,7 +9,7 @@
             "type": "command",
             "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/hook.mjs\"",
             "timeout": 5,
-            "statusMessage": "Scanning design"
+            "statusMessage": "Checking UI changes"
           }
         ]
       }
