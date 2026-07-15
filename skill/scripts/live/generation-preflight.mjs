@@ -3,7 +3,7 @@ import path from 'node:path';
 
 const PREFLIGHT_TIMEOUT_MS = 15_000;
 
-export function buildGenerationPreflight(event, scriptsDir) {
+export function buildGenerationPreflight(event, scriptsDir, { isolated = false } = {}) {
   if (!event || event.type !== 'generate' || !event.id) return null;
 
   const isInsert = event.mode === 'insert';
@@ -12,6 +12,7 @@ export function buildGenerationPreflight(event, scriptsDir) {
 
   const script = path.join(scriptsDir, isInsert ? 'live-insert.mjs' : 'live-wrap.mjs');
   const args = [script, '--id', event.id, '--count', String(event.count || 3)];
+  if (!isInsert && isolated) args.push('--isolated');
   if (isInsert) args.push('--position', target.position);
   if (target.elementId) args.push('--element-id', target.elementId);
   if (target.classes) args.push('--classes', target.classes);
@@ -26,8 +27,9 @@ export function runGenerationPreflight(event, {
   scriptsDir,
   execFileSyncImpl = execFileSync,
   timeoutMs = PREFLIGHT_TIMEOUT_MS,
+  isolated = false,
 } = {}) {
-  const command = buildGenerationPreflight(event, scriptsDir);
+  const command = buildGenerationPreflight(event, scriptsDir, { isolated });
   if (!command) {
     return { ok: false, skipped: true, reason: 'insufficient_locator' };
   }

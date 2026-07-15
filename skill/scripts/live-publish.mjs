@@ -19,6 +19,7 @@ const result = args.includes('--prepare')
       expectedSourceHash: arg(args, '--expected-source-hash'),
       arrivedVariants: optionalNumber(arg(args, '--arrived')),
       expectedVariants: optionalNumber(arg(args, '--expected')),
+      publicationKind: arg(args, '--kind'),
     });
 
 console.log(JSON.stringify(result));

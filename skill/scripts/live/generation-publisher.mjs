@@ -4,6 +4,10 @@ import { createHash } from 'node:crypto';
 import { createLiveSessionStore } from './session-store.mjs';
 import { withSourceLockSync } from './source-lock.mjs';
 import { getLiveDir } from '../lib/impeccable-paths.mjs';
+import {
+  SOURCE_ARTIFACT_PREVIEW_MODE,
+  findSourceArtifactManifest,
+} from './source-artifact.mjs';
 
 export function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -32,7 +36,9 @@ export function prepareGenerationArtifact({ id, sourceFile, cwd = process.cwd() 
 
   const componentTarget = readComponentPublicationTarget(requestedPath, cwd, id);
   if (componentTarget?.error) return componentTarget;
-  const sourcePath = componentTarget?.sourcePath || requestedPath;
+  const sourceArtifactTarget = componentTarget ? null : readSourceArtifactPublicationTarget(requestedPath, cwd, id);
+  if (sourceArtifactTarget?.error) return sourceArtifactTarget;
+  const sourcePath = componentTarget?.sourcePath || sourceArtifactTarget?.sourcePath || requestedPath;
 
   try {
     return withSourceLockSync(sourcePath, 'generation-prepare:' + id, () => {
@@ -43,6 +49,9 @@ export function prepareGenerationArtifact({ id, sourceFile, cwd = process.cwd() 
         return failure('stale_generation_epoch', { canceled: true, phase: snapshot.phase });
       }
       const source = fs.readFileSync(sourcePath, 'utf-8');
+      const artifactBase = sourceArtifactTarget
+        ? fs.readFileSync(sourceArtifactTarget.previewPath, 'utf-8')
+        : source;
       const revision = Number(snapshot.publishedRevision || 0) + 1;
       const artifactDir = path.join(getLiveDir(cwd), 'artifacts');
       if (componentTarget) {
@@ -61,13 +70,17 @@ export function prepareGenerationArtifact({ id, sourceFile, cwd = process.cwd() 
       const extension = path.extname(sourcePath) || '.html';
       const artifactPath = path.join(artifactDir, id + '-r' + revision + extension);
       fs.mkdirSync(artifactDir, { recursive: true });
-      fs.writeFileSync(artifactPath, source, 'utf-8');
+      fs.writeFileSync(artifactPath, artifactBase, 'utf-8');
       return {
         ok: true,
         id,
         epoch: Number(snapshot.generationEpoch || 1),
         revision,
         sourceFile: relative(cwd, sourcePath),
+        ...(sourceArtifactTarget ? {
+          previewFile: relative(cwd, sourceArtifactTarget.previewPath),
+          previewMode: SOURCE_ARTIFACT_PREVIEW_MODE,
+        } : {}),
         artifactFile: relative(cwd, artifactPath),
         expectedSourceHash: sha256(source),
       };
@@ -86,11 +99,15 @@ export function publishGenerationArtifact({
   expectedSourceHash,
   arrivedVariants,
   expectedVariants,
+  publicationKind,
   cwd = process.cwd(),
 } = {}) {
   if (!id) return failure('missing_session_id');
   if (!Number.isInteger(epoch) || epoch < 1) return failure('invalid_generation_epoch');
   if (!sourceFile || !artifactFile) return failure('missing_file');
+  if (publicationKind && !['variants', 'params'].includes(publicationKind)) {
+    return failure('invalid_publication_kind');
+  }
 
   const requestedPath = resolveInside(cwd, sourceFile);
   const artifactPath = resolveInside(cwd, artifactFile);
@@ -100,6 +117,8 @@ export function publishGenerationArtifact({
 
   const componentTarget = readComponentPublicationTarget(requestedPath, cwd, id);
   if (componentTarget?.error) return componentTarget;
+  const sourceArtifactTarget = componentTarget ? null : readSourceArtifactPublicationTarget(requestedPath, cwd, id);
+  if (sourceArtifactTarget?.error) return sourceArtifactTarget;
   const artifactManifest = readJson(artifactPath);
   const isComponentArtifact = isComponentPreviewMode(artifactManifest?.previewMode);
   if (Boolean(componentTarget) !== isComponentArtifact) {
@@ -108,7 +127,7 @@ export function publishGenerationArtifact({
   if (componentTarget && componentTarget.manifest.previewMode !== artifactManifest?.previewMode) {
     return failure('artifact_preview_mode_mismatch');
   }
-  const sourcePath = componentTarget?.sourcePath || requestedPath;
+  const sourcePath = componentTarget?.sourcePath || sourceArtifactTarget?.sourcePath || requestedPath;
 
   try {
     return withSourceLockSync(sourcePath, 'generation:' + id + ':' + epoch, () => {
@@ -139,11 +158,15 @@ export function publishGenerationArtifact({
           sourcePath,
           arrivedVariants,
           expectedVariants,
+          publicationKind,
           store,
           cwd,
         });
       }
 
+      const stablePreview = sourceArtifactTarget
+        ? fs.readFileSync(sourceArtifactTarget.previewPath, 'utf-8')
+        : current;
       const artifact = fs.readFileSync(artifactPath, 'utf-8');
       if (!artifact.includes('data-impeccable-variants="' + id + '"')) {
         return failure('artifact_missing_session_wrapper');
@@ -155,7 +178,7 @@ export function publishGenerationArtifact({
       }
       const priorArrived = Math.max(0, Number(snapshot.arrivedVariants || 0));
       for (let variant = 1; variant <= priorArrived; variant++) {
-        const currentVariant = extractVariantBlock(current, variant);
+        const currentVariant = extractVariantBlock(stablePreview, variant);
         const artifactVariant = extractVariantBlock(artifact, variant);
         if (!currentVariant || !artifactVariant) {
           return failure('published_variant_missing', { variant });
@@ -164,7 +187,7 @@ export function publishGenerationArtifact({
           return failure('published_variant_changed', { variant });
         }
       }
-      const currentPreviewCss = extractPreviewCss(current, id);
+      const currentPreviewCss = extractPreviewCss(stablePreview, id);
       const artifactPreviewCss = extractPreviewCss(artifact, id);
       if (priorArrived > 0 && currentPreviewCss && !artifactPreviewCss.startsWith(currentPreviewCss)) {
         return failure('published_variant_css_changed');
@@ -178,7 +201,8 @@ export function publishGenerationArtifact({
         return failure('stale_generation_epoch', { expectedEpoch: commitSnapshot?.generationEpoch || 1 });
       }
       const artifactHash = sha256(artifact);
-      atomicReplace(sourcePath, artifact);
+      const publishPath = sourceArtifactTarget?.previewPath || sourcePath;
+      atomicReplace(publishPath, artifact);
       const revision = Number(commitSnapshot.publishedRevision || 0) + 1;
       store.appendEvent({
         type: 'variant_published',
@@ -187,8 +211,13 @@ export function publishGenerationArtifact({
         revision,
         digest: artifactHash,
         sourceFile: relative(cwd, sourcePath),
+        ...(sourceArtifactTarget ? {
+          previewFile: relative(cwd, publishPath),
+          previewMode: SOURCE_ARTIFACT_PREVIEW_MODE,
+        } : {}),
         arrivedVariants: delivered,
         expectedVariants: Number(expectedVariants || snapshot.expectedVariants || delivered),
+        publicationKind: publicationKind || 'variants',
         at: Date.now(),
       });
       return {
@@ -198,8 +227,13 @@ export function publishGenerationArtifact({
         revision,
         digest: artifactHash,
         sourceFile: relative(cwd, sourcePath),
+        ...(sourceArtifactTarget ? {
+          previewFile: relative(cwd, publishPath),
+          previewMode: SOURCE_ARTIFACT_PREVIEW_MODE,
+        } : {}),
         arrivedVariants: delivered,
         expectedVariants: Number(expectedVariants || snapshot.expectedVariants || delivered),
+        publicationKind: publicationKind || 'variants',
       };
     }, { cwd });
   } catch (error) {
@@ -255,6 +289,7 @@ function publishComponentArtifact({
   sourcePath,
   arrivedVariants,
   expectedVariants,
+  publicationKind,
   store,
   cwd,
 }) {
@@ -372,6 +407,7 @@ function publishComponentArtifact({
     previewMode: target.manifest.previewMode,
     arrivedVariants: delivered,
     expectedVariants: expected || delivered,
+    publicationKind: publicationKind || 'variants',
     at: Date.now(),
   });
   return {
@@ -386,6 +422,7 @@ function publishComponentArtifact({
     componentDir: relative(cwd, target.componentPath),
     arrivedVariants: delivered,
     expectedVariants: expected || delivered,
+    publicationKind: publicationKind || 'variants',
   };
 }
 
@@ -423,6 +460,15 @@ function readComponentPublicationTarget(manifestPath, cwd, id) {
     return failure('manifest_component_dir_mismatch');
   }
   return { manifest, manifestPath, sourcePath, componentPath };
+}
+
+function readSourceArtifactPublicationTarget(requestedPath, cwd, id) {
+  const manifest = findSourceArtifactManifest(id, cwd);
+  if (!manifest) return null;
+  if (path.resolve(requestedPath) !== path.resolve(manifest.previewPath)) {
+    return failure('source_artifact_preview_mismatch');
+  }
+  return manifest;
 }
 
 function componentManifestMismatch(target, artifact) {
