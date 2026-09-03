@@ -1,7 +1,7 @@
 {
-  "stdout": "",
-  "stderr": "surface brief path requires a concrete target\n",
-  "exit": 1,
+  "stdout": "../elsewhere/.impeccable/surfaces/x-astro.md\n",
+  "stderr": "",
+  "exit": 0,
   "signal": null,
   "files": {}
 }
