@@ -175,3 +175,19 @@ journal is not handed to the agent. The staged id of `live-status-legacy-session
 - Moved: `live-resume-manual-apply`, `live-status-manual-apply`: phase `agent_error`, no pending event, a `pending_event_refused` diagnostic, and the refusal as the next step.
 - Moved: `live-resume-mount-failed`, `live-status-mount-failed`: a module is named from `node_modules/` on.
 - Moved: `live-daemon-server-status-poll-complete`: the polled event is one read from a journal, and says `"restored":true`.
+
+## Recorded 2026-10-22: CSP meta revert restores the original bytes (issue #1125)
+
+The JS `revertCspMeta` removed the `data-impeccable-csp-original` marker with a
+regex built from `\s*` plus the raw marker text. The `\s*` also ate the newline
+before the marker when the attributes ended on their own line, so the reverted
+tag lost that line break, and a base64 value holding `+` never matched, so the
+marker stayed behind. The engine now removes the marker and the one space the
+patch put before it literally. The goldens of `live-inject-vite-csp-meta` and
+`live-inject-next-jsx` were re-recorded from the engine after a line-level
+review: the only change is that the reverted file keeps the newline before
+`/>`, which makes it byte-identical to the file before inject. They are
+ordinary goldens again, not accepted deltas. The new cases
+`live-inject-csp-meta-quote-styles` and `live-inject-csp-meta-quote-styles-remove`
+pin the in-place patch of the raw content value (references kept, inserted
+sources encoded for the quote style) and the round trip.
