@@ -1,10 +1,10 @@
-//! JS: live/manual-edits-buffer.mjs, the read/write half wrap and accept
-//! use (`readBuffer`, `writeBuffer`). The staging/route half belongs to the
-//! manual-edit modules (part 3).
+//! JS: live/manual-edits-buffer.mjs, the read half wrap uses
+//! (`readBuffer`). Every write goes through `manual_edits::buffer`, under
+//! the buffer lock.
 
 use crate::paths::live_dir;
-use crate::util::{json_pretty, jsp, safe_read, write_file, Env};
-use serde_json::{json, Value};
+use crate::util::{jsp, safe_read, Env};
+use serde_json::Value;
 
 pub const BUFFER_VERSION: i64 = 1;
 const BUFFER_FILENAME: &str = "pending-manual-edits.json";
@@ -28,11 +28,4 @@ pub fn read_buffer(cwd: &str, env: &Env) -> Vec<Value> {
         Some(Value::Array(a)) => a.clone(),
         _ => Vec::new(),
     }
-}
-
-/// JS: writeBuffer(cwd, buffer)
-pub fn write_buffer(cwd: &str, env: &Env, entries: &[Value]) {
-    let path = buffer_path(cwd, env);
-    let value = json!({ "version": BUFFER_VERSION, "entries": entries });
-    let _ = write_file(&path, &json_pretty(&value));
 }

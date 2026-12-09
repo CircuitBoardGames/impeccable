@@ -3,11 +3,15 @@
 
 use crate::json_error::json_parse_error;
 use crate::paths::live_dir;
-use crate::util::{iso_now, jsp, Env};
+use crate::source_lock::with_source_lock;
+use crate::util::{iso_now, jsp, write_file_atomic, Env};
 use serde_json::{json, Map, Value};
 
 pub const BUFFER_VERSION: i64 = 1;
 const BUFFER_FILENAME: &str = "pending-manual-edits.json";
+/// How long a buffer mutation waits for another to finish. Each holds the
+/// lock for one read and one write of a small JSON file.
+const BUFFER_LOCK_WAIT_MS: f64 = 10_000.0;
 
 /// JS: getBufferPath(cwd)
 pub fn buffer_path(cwd: &str, env: &Env) -> String {
@@ -76,13 +80,77 @@ pub fn read_buffer_strict(cwd: &str, env: &Env) -> Result<Buffer, String> {
     read_internal(cwd, env, true)
 }
 
-/// JS: writeBuffer(cwd, buffer)
+/// JS: writeBuffer(cwd, buffer). Written to a temp file and renamed into
+/// place, so a reader never sees a half-written buffer. A read-modify-write
+/// goes through `update_buffer`, which holds the buffer lock around both.
 pub fn write_buffer(cwd: &str, env: &Env, buffer: &Buffer) -> Result<(), String> {
     let file = buffer_path(cwd, env);
     if let Some(parent) = std::path::Path::new(&file).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(&file, crate::util::json_pretty(&buffer.to_value())).map_err(|e| e.to_string())
+    write_file_atomic(&file, &crate::util::json_pretty(&buffer.to_value()))
+        .map_err(|e| e.to_string())
+}
+
+/// Read, change, and write the buffer under the buffer lock: the one way a
+/// buffer is mutated. The JS ran every handler on one thread with sync fs
+/// calls; here the live server serves each request on its own thread (the
+/// manual-edit commit gives up its turnstile turn and keeps running beside
+/// later stashes), and the CLI verbs that discard or scrub entries are
+/// other processes. The lock is a lock file (`source_lock`), so it
+/// serializes both. `f` gets the entries from the strict read: a buffer
+/// that does not parse is an error here, never an empty list written back
+/// over the staged edits. The buffer is written whatever `f` did, as JS
+/// writeBuffer was.
+pub fn update_buffer<T>(
+    cwd: &str,
+    env: &Env,
+    f: impl FnOnce(&mut Vec<Value>) -> T,
+) -> Result<T, String> {
+    locked_update(cwd, env, true, f)
+}
+
+/// `update_buffer`, writing only when `f` changed the entries.
+pub fn update_buffer_if_changed<T>(
+    cwd: &str,
+    env: &Env,
+    f: impl FnOnce(&mut Vec<Value>) -> T,
+) -> Result<T, String> {
+    locked_update(cwd, env, false, f)
+}
+
+fn locked_update<T>(
+    cwd: &str,
+    env: &Env,
+    write_unchanged: bool,
+    f: impl FnOnce(&mut Vec<Value>) -> T,
+) -> Result<T, String> {
+    with_buffer_lock(cwd, env, || {
+        let mut buf = read_buffer_strict(cwd, env)?;
+        let before = (!write_unchanged).then(|| buf.entries.clone());
+        let out = f(&mut buf.entries);
+        if before.as_ref() != Some(&buf.entries) {
+            write_buffer(cwd, env, &buf)?;
+        }
+        Ok(out)
+    })
+}
+
+fn with_buffer_lock<T>(
+    cwd: &str,
+    env: &Env,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let file = buffer_path(cwd, env);
+    with_source_lock(
+        &file,
+        "manual-edit-buffer",
+        cwd,
+        env,
+        BUFFER_LOCK_WAIT_MS,
+        f,
+    )
+    .map_err(|e| format!("manual_edit_buffer_locked: {}", e.message))?
 }
 
 fn ops_of(entry: &Value) -> Vec<Value> {
@@ -95,13 +163,22 @@ fn ops_of(entry: &Value) -> Vec<Value> {
 
 /// JS: stageEntry(cwd, newEntry)
 pub fn stage_entry(cwd: &str, env: &Env, new_entry: &Value) -> Result<Buffer, String> {
-    let mut buf = read_buffer_strict(cwd, env)?;
+    update_buffer(cwd, env, |entries| {
+        merge_entry(entries, new_entry);
+        Buffer {
+            entries: entries.clone(),
+        }
+    })
+}
+
+/// stageEntry's merge of one new entry into the buffer's entries.
+fn merge_entry(entries: &mut Vec<Value>, new_entry: &Value) {
     let page_url = new_entry.get("pageUrl").cloned().unwrap_or(Value::Null);
     let new_id = new_entry.get("id").cloned().unwrap_or(Value::Null);
     let element = new_entry.get("element").cloned();
     for new_op in ops_of(new_entry) {
         let mut merged = false;
-        for existing in buf.entries.iter_mut() {
+        for existing in entries.iter_mut() {
             if existing.get("pageUrl") != Some(&page_url) {
                 continue;
             }
@@ -143,8 +220,7 @@ pub fn stage_entry(cwd: &str, env: &Env, new_entry: &Value) -> Result<Buffer, St
         if merged {
             continue;
         }
-        let pos = buf
-            .entries
+        let pos = entries
             .iter()
             .position(|e| e.get("pageUrl") == Some(&page_url) && e.get("id") == Some(&new_id));
         let pos = match pos {
@@ -156,11 +232,11 @@ pub fn stage_entry(cwd: &str, env: &Env, new_entry: &Value) -> Result<Buffer, St
                 m.insert("element".into(), element.clone().unwrap_or(Value::Null));
                 m.insert("ops".into(), Value::Array(vec![]));
                 m.insert("stagedAt".into(), Value::String(iso_now()));
-                buf.entries.push(Value::Object(m));
-                buf.entries.len() - 1
+                entries.push(Value::Object(m));
+                entries.len() - 1
             }
         };
-        if let Some(obj) = buf.entries[pos].as_object_mut() {
+        if let Some(obj) = entries[pos].as_object_mut() {
             let mut ops = obj
                 .get("ops")
                 .and_then(|o| o.as_array())
@@ -171,8 +247,6 @@ pub fn stage_entry(cwd: &str, env: &Env, new_entry: &Value) -> Result<Buffer, St
             obj.insert("stagedAt".into(), Value::String(iso_now()));
         }
     }
-    write_buffer(cwd, env, &buf)?;
-    Ok(buf)
 }
 
 /// JS: removeEntries(cwd, predicate). Returns removed op count.
@@ -181,18 +255,19 @@ pub fn remove_entries(
     env: &Env,
     predicate: impl Fn(&Value) -> bool,
 ) -> Result<usize, String> {
-    let buf = read_buffer(cwd, env);
-    let mut removed = 0;
-    let mut kept = Vec::new();
-    for entry in buf.entries {
-        if predicate(&entry) {
-            removed += ops_of(&entry).len();
-        } else if !ops_of(&entry).is_empty() {
-            kept.push(entry);
+    update_buffer(cwd, env, |entries| {
+        let mut removed = 0;
+        let mut kept = Vec::new();
+        for entry in std::mem::take(entries) {
+            if predicate(&entry) {
+                removed += ops_of(&entry).len();
+            } else if !ops_of(&entry).is_empty() {
+                kept.push(entry);
+            }
         }
-    }
-    write_buffer(cwd, env, &Buffer { entries: kept })?;
-    Ok(removed)
+        *entries = kept;
+        removed
+    })
 }
 
 /// JS: countByPage(cwd) -> (totalCount, perPage)
@@ -214,12 +289,15 @@ pub fn count_by_page(cwd: &str, env: &Env) -> (usize, Map<String, Value>) {
     (total, per_page)
 }
 
-/// JS: truncateBuffer(cwd). Returns removed op count.
+/// JS: truncateBuffer(cwd). Returns removed op count. Discarding every
+/// entry is what was asked, so an unreadable buffer is emptied too.
 pub fn truncate_buffer(cwd: &str, env: &Env) -> Result<usize, String> {
-    let buf = read_buffer(cwd, env);
-    let removed: usize = buf.entries.iter().map(|e| ops_of(e).len()).sum();
-    write_buffer(cwd, env, &Buffer { entries: vec![] })?;
-    Ok(removed)
+    with_buffer_lock(cwd, env, || {
+        let buf = read_buffer(cwd, env);
+        let removed: usize = buf.entries.iter().map(|e| ops_of(e).len()).sum();
+        write_buffer(cwd, env, &Buffer { entries: vec![] })?;
+        Ok(removed)
+    })
 }
 
 /// `{ totalCount, perPage }` as a JSON object (spread helper).

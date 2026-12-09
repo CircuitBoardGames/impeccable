@@ -4,9 +4,7 @@
 
 use crate::copy_edit_agent::{run_copy_edit_batch_agent, run_copy_edit_post_apply_checks};
 use crate::event_validation::truthy;
-use crate::manual_edits::buffer::{
-    count_by_page_value, read_buffer, read_buffer_strict, write_buffer, Buffer,
-};
+use crate::manual_edits::buffer::{count_by_page_value, read_buffer_strict, update_buffer};
 use crate::manual_edits::evidence::{
     arr, build_manual_edit_evidence_value, collapse_ws, count_ops, ins, js_string_or_empty,
     utf16_len,
@@ -1186,18 +1184,22 @@ fn clear_applied_entries(cwd: &str, env: &Env, applied_entry_ids: &[Value]) -> u
     if ids.is_empty() {
         return 0;
     }
-    let buffer = read_buffer(cwd, env);
-    let mut cleared = 0usize;
-    let mut kept = Vec::new();
-    for entry in buffer.entries {
-        if ids.contains(&key_of(entry.get("id"))) {
-            cleared += arr(entry.get("ops")).len();
-        } else {
-            kept.push(entry);
-        }
-    }
-    let _ = write_buffer(cwd, env, &Buffer { entries: kept });
-    cleared
+    // Under the buffer lock, from a fresh read: the commit gave up its
+    // turnstile turn before the agent ran, so stashes landed meanwhile and
+    // one may be landing now. A buffer that does not read is left as it is
+    // (nothing cleared) rather than written back empty.
+    update_buffer(cwd, env, |entries| {
+        let mut cleared = 0usize;
+        entries.retain(|entry| {
+            let applied = ids.contains(&key_of(entry.get("id")));
+            if applied {
+                cleared += arr(entry.get("ops")).len();
+            }
+            !applied
+        });
+        cleared
+    })
+    .unwrap_or(0)
 }
 
 /// JS: snapshotRollbackFiles(cwd, files)
@@ -2271,4 +2273,99 @@ fn run_commit(
         m.insert(k, v);
     }
     Ok(Value::Object(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manual_edits::buffer::{buffer_path, stage_entry};
+
+    fn project(tag: &str) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "impeccable-manual-buffer-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".impeccable/live")).unwrap();
+        dir.to_string_lossy().into_owned()
+    }
+
+    fn entry(id: &str) -> Value {
+        json!({
+            "id": id,
+            "pageUrl": "/",
+            "element": { "tagName": "p" },
+            "ops": [{ "ref": format!("ref-{id}"), "tag": "p", "originalText": "a", "newText": "b" }],
+        })
+    }
+
+    fn staged_ids(cwd: &str, env: &Env) -> Vec<String> {
+        read_buffer_strict(cwd, env)
+            .expect("the buffer reads")
+            .entries
+            .iter()
+            .filter_map(|e| e.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect()
+    }
+
+    /// A commit clears what it applied after it gave up its turnstile turn,
+    /// so stashes land while it runs. Each one stays staged: the clear and
+    /// the stage never interleave their read and write, and the clear never
+    /// reads a half-written buffer as empty and writes that back.
+    #[test]
+    fn clearing_applied_entries_keeps_edits_staged_beside_it() {
+        const STASHES: usize = 200;
+        let cwd = project("race");
+        let env = Env::new();
+        stage_entry(&cwd, &env, &entry("applied")).unwrap();
+        // Each stash as the /manual-edit-stash route makes it; a failed one
+        // (a 500 to the page) is collected, not a panic that ends the loop.
+        let stasher = {
+            let (cwd, env) = (cwd.clone(), env.clone());
+            std::thread::spawn(move || {
+                (0..STASHES)
+                    .filter_map(|i| stage_entry(&cwd, &env, &entry(&format!("keep-{i}"))).err())
+                    .collect::<Vec<String>>()
+            })
+        };
+        let mut clears = 0usize;
+        while !stasher.is_finished() {
+            clear_applied_entries(&cwd, &env, &[json!("applied")]);
+            clears += 1;
+        }
+        let failed = stasher.join().unwrap();
+        assert!(
+            failed.is_empty(),
+            "{} of {STASHES} stashes failed beside {clears} clears: {:?}",
+            failed.len(),
+            failed.first()
+        );
+        let ids = staged_ids(&cwd, &env);
+        let lost: Vec<String> = (0..STASHES)
+            .map(|i| format!("keep-{i}"))
+            .filter(|id| !ids.contains(id))
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "{} of {STASHES} staged edits lost beside {clears} clears: {lost:?}",
+            lost.len()
+        );
+        assert!(!ids.contains(&"applied".to_string()), "{ids:?}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A buffer that does not parse is not an empty buffer: clearing leaves
+    /// it as it is instead of writing `entries: []` over the staged edits.
+    #[test]
+    fn clearing_applied_entries_leaves_an_unreadable_buffer_alone() {
+        let cwd = project("torn");
+        let env = Env::new();
+        let torn = "{\n  \"version\": 1,\n  \"entries\": [\n    {\n      \"id\": \"keep\",";
+        let file = buffer_path(&cwd, &env);
+        std::fs::write(&file, torn).unwrap();
+        assert_eq!(clear_applied_entries(&cwd, &env, &[json!("applied")]), 0);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), torn);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
 }

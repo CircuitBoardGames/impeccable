@@ -2,8 +2,8 @@
 //! accept/discard of variant sessions: HTML/JSX wrapper carbonize, the
 //! Svelte component inline path, receipts, source locks, buffer scrub.
 
+use crate::manual_edits::buffer::update_buffer_if_changed;
 use crate::paths::{live_dir, safe_session_id};
-use crate::pending_edits::{read_buffer, write_buffer};
 use crate::roots::enter_live_root;
 use crate::source_lock::with_source_lock;
 use crate::source_search::{find_source_file, is_generated_file, resolve_live_template_extensions};
@@ -573,7 +573,16 @@ fn scrub_manual_edits_against_original_block(
         return;
     }
     let Some(page_url) = page_url else { return };
-    let mut entries = read_buffer(cwd, env);
+    // Under the buffer lock: the live server stages and clears entries on
+    // its own threads while this runs in the accept process.
+    let _ = update_buffer_if_changed(cwd, env, |buffer| scrub_entries(buffer, block, page_url));
+}
+
+/// The scrub itself: drop `page_url`'s ops whose text the original block
+/// already holds, then entries left with no ops. Changes `entries` only when
+/// an op was dropped.
+fn scrub_entries(buffer: &mut Vec<Value>, block: &str, page_url: &str) {
+    let mut entries = buffer.clone();
     if entries.is_empty() {
         return;
     }
@@ -603,7 +612,7 @@ fn scrub_manual_edits_against_original_block(
         .filter(|e| matches!(e.get("ops"), Some(Value::Array(a)) if !a.is_empty()))
         .collect();
     if mutated {
-        write_buffer(cwd, env, &entries);
+        *buffer = entries;
     }
 }
 
