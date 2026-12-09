@@ -85,11 +85,48 @@ mod tests {
         }
     }
 
+    /// Runs the `#[ignore]`d test `name` of this module in a child process
+    /// of this test binary, and fails unless it passed there. A stack
+    /// overflow aborts the process it happens in: in the child it fails this
+    /// one test instead of ending the whole test run.
+    fn run_in_child(name: &str) {
+        let module = module_path!().split_once("::").map_or("", |(_, m)| m);
+        let test = format!("{module}::{name}");
+        let exe = std::env::current_exe().expect("the test binary");
+        let out = std::process::Command::new(exe)
+            .args([test.as_str(), "--exact", "--ignored", "--test-threads=1"])
+            .output()
+            .expect("run the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // "1 passed", not just a zero exit: a name that matched no test
+        // would exit 0 having run nothing.
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{test} in a child process: {}\n{stdout}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     /// The hidden-text measure walks ancestors as deep as the tree goes: a
-    /// loop, not one stack frame per level.
+    /// loop, not one stack frame per level. The walk runs in a child process,
+    /// so a measure that recursed again overflows the child's stack and fails
+    /// this test, not the test binary.
     #[test]
     fn hidden_text_measure_walks_a_deep_tree_without_recursion() {
-        const DEPTH: u32 = 4_000;
+        run_in_child("hidden_text_measure_walks_a_deep_tree_without_recursion_in_child");
+    }
+
+    /// The chain is short and the stack small: the measure's `body *` query
+    /// matches each element by walking its ancestors up to BODY, so its time
+    /// grows with the square of the depth (4 000 levels took 4 s). The
+    /// recursive `state_of` overflowed this stack between 200 and 300 levels
+    /// in a debug build.
+    #[test]
+    #[ignore = "run by hidden_text_measure_walks_a_deep_tree_without_recursion, in a child process"]
+    fn hidden_text_measure_walks_a_deep_tree_without_recursion_in_child() {
+        const DEPTH: u32 = 1_000;
+        const STACK: usize = 128 * 1024;
         let mut els = vec![
             r#"{"t":"HTML","c":[2]}"#.to_string(),
             r#"{"t":"BODY","c":[3]}"#.to_string(),
@@ -101,7 +138,7 @@ mod tests {
             els.join(",")
         );
         std::thread::Builder::new()
-            .stack_size(256 * 1024)
+            .stack_size(STACK)
             .spawn(move || {
                 let d = SnapshotDom::from_json(&json).expect("snapshot json");
                 let m = crate::browser::page_checks::measure_hidden_text_dom(&d);

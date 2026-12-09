@@ -1327,6 +1327,29 @@ mod tests {
         assert_eq!(css_escape("a\u{1}"), "a\\1 ");
     }
 
+    /// Runs the `#[ignore]`d test `name` of this module in a child process
+    /// of this test binary, and fails unless it passed there. A stack
+    /// overflow aborts the process it happens in: in the child it fails this
+    /// one test instead of ending the whole test run.
+    fn run_in_child(name: &str) {
+        let module = module_path!().split_once("::").map_or("", |(_, m)| m);
+        let test = format!("{module}::{name}");
+        let exe = std::env::current_exe().expect("the test binary");
+        let out = std::process::Command::new(exe)
+            .args([test.as_str(), "--exact", "--ignored", "--test-threads=1"])
+            .output()
+            .expect("run the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // "1 passed", not just a zero exit: a name that matched no test
+        // would exit 0 having run nothing.
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{test} in a child process: {}\n{stdout}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     /// Runs `f` on a thread with a small stack, where a walk that recursed
     /// once per tree level would overflow at the depths the tests use.
     fn on_small_stack(f: impl FnOnce() + Send + 'static) {
@@ -1578,8 +1601,16 @@ mod tests {
     }
 
     /// A tree deeper than the stack allows recursion: the walks are loops.
+    /// The walk runs in a child process, so a walk that recursed again
+    /// overflows the child's stack and fails this test, not the test binary.
     #[test]
     fn deep_trees_walk_without_recursion() {
+        run_in_child("deep_trees_walk_without_recursion_in_child");
+    }
+
+    #[test]
+    #[ignore = "run by deep_trees_walk_without_recursion, in a child process"]
+    fn deep_trees_walk_without_recursion_in_child() {
         const DEPTH: u32 = 20_000;
         let mut els: Vec<String> = (1..DEPTH)
             .map(|id| format!(r#"{{"t":"DIV","c":[{}]}}"#, id + 1))
