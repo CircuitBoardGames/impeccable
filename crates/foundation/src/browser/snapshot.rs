@@ -446,10 +446,14 @@ impl Snapshot {
     /// `documentElement` is dropped from `child_nodes`. An element listed by
     /// more than one parent keeps the first listing in document order. A loop
     /// of parent links that never reaches a root is cut where the walk below
-    /// first meets it. The wire's `p` is ignored: `parent` is derived from
-    /// the kept listings. A `documentElement` or `body` that names no element
+    /// first meets it. `parent` is derived from the kept listings; an element
+    /// that no child list names keeps the wire's `p` (as the loader before
+    /// this one did) when that names another element, the element is not
+    /// `documentElement`, and the link closes no loop, and drops it
+    /// otherwise. A `documentElement` or `body` that names no element
     /// reads as absent (hit-test ids are checked as they are added). A
     /// capture of a real DOM has none of these, so it loads exactly as before.
+    /// A second run on a finished snapshot changes nothing.
     pub fn finish(&mut self) {
         if self.style_props.is_empty() {
             self.style_props = STYLE_PROPS.iter().map(|s| s.to_string()).collect();
@@ -476,12 +480,16 @@ impl Snapshot {
 
         // The first element to list each id is its parent.
         let mut parent: Vec<Option<u32>> = vec![None; n];
+        let mut named = vec![false; n];
         for (i, el) in self.els.iter().enumerate() {
             let me = i as u32 + 1;
             for c in &el.child_nodes {
                 if let ChildNode::El(id) = *c {
-                    if in_range(id)
-                        && id != me
+                    if !in_range(id) {
+                        continue;
+                    }
+                    named[id as usize - 1] = true;
+                    if id != me
                         && Some(id) != self.document_element
                         && parent[id as usize - 1].is_none()
                     {
@@ -490,31 +498,23 @@ impl Snapshot {
                 }
             }
         }
-        // Each id now has at most one parent, so a cycle is a loop of parent
-        // links with no root on it. Walk up from every element; meeting an
-        // element already on this walk closes a loop: cut its parent link.
-        const UNSEEN: u8 = 0;
-        const ON_WALK: u8 = 1;
-        const DONE: u8 = 2;
-        let mut seen = vec![UNSEEN; n];
-        let mut walk = Vec::new();
-        for start in 0..n {
-            let mut cur = Some(start);
-            while let Some(k) = cur {
-                if seen[k] == ON_WALK {
-                    parent[k] = None;
-                }
-                if seen[k] != UNSEEN {
-                    break;
-                }
-                seen[k] = ON_WALK;
-                walk.push(k);
-                cur = parent[k].map(|p| p as usize - 1);
+        cut_parent_loops(&mut parent, |_| true);
+        // An element no child list names keeps the wire's `p` when it names
+        // another element and the element is not `documentElement`. Those
+        // links are added to a forest, so a loop now has one of them on it,
+        // and that is the link cut.
+        let mut from_p = vec![false; n];
+        for (i, el) in self.els.iter().enumerate() {
+            let me = i as u32 + 1;
+            if named[i] || Some(me) == self.document_element {
+                continue;
             }
-            for k in walk.drain(..) {
-                seen[k] = DONE;
+            if let Some(p) = el.parent.filter(|&p| in_range(p) && p != me) {
+                parent[i] = Some(p);
+                from_p[i] = true;
             }
         }
+        cut_parent_loops(&mut parent, |k| from_p[k]);
         // Keep each element's listing of exactly the children assigned to it.
         let mut placed = vec![false; n];
         let mut index_in_parent = vec![0; n];
@@ -644,6 +644,42 @@ impl Snapshot {
     pub(crate) fn ancestors_inclusive(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
         std::iter::successors(self.get(id).map(|_| id), |&c| self.node(c).parent)
             .take(self.els.len())
+    }
+}
+
+/// Cut every loop of parent links (`parent[k]` is the id of element index
+/// `k`'s parent). Each element has at most one parent, so a loop is a ring
+/// with no root on it. Walk up from every element; meeting an element already
+/// on this walk closes a ring, and the first link round it from there that
+/// `cuttable` allows is cut (the link met, if none is).
+fn cut_parent_loops(parent: &mut [Option<u32>], cuttable: impl Fn(usize) -> bool) {
+    const UNSEEN: u8 = 0;
+    const ON_WALK: u8 = 1;
+    const DONE: u8 = 2;
+    let n = parent.len();
+    let mut seen = vec![UNSEEN; n];
+    let mut walk = Vec::new();
+    for start in 0..n {
+        let mut cur = Some(start);
+        while let Some(k) = cur {
+            if seen[k] == ON_WALK {
+                let up = |&c: &usize| parent[c].map(|p| p as usize - 1);
+                let cut = std::iter::successors(Some(k), up)
+                    .take(n)
+                    .find(|&c| cuttable(c))
+                    .unwrap_or(k);
+                parent[cut] = None;
+            }
+            if seen[k] != UNSEEN {
+                break;
+            }
+            seen[k] = ON_WALK;
+            walk.push(k);
+            cur = parent[k].map(|p| p as usize - 1);
+        }
+        for k in walk.drain(..) {
+            seen[k] = DONE;
+        }
     }
 }
 
@@ -1478,8 +1514,10 @@ mod tests {
         .expect("snapshot json");
         let d = SnapshotDom::new(raw);
         assert_eq!(d.parent(1), None);
+        assert_eq!(d.parent(2), Some(1));
         assert_eq!(d.children(1), Vec::<ElId>::new());
         assert!(!d.matches(2, "div *").unwrap());
+        assert!(d.matches(2, "html *").unwrap());
         assert_eq!(d.closest(2, "div").unwrap(), None);
         assert!(!d.contains(2, 1));
     }
@@ -1500,6 +1538,42 @@ mod tests {
             assert_eq!(format!("{:?}", twice.els), format!("{:?}", once.els));
             assert_eq!(twice.style_index, once.style_index);
             assert_eq!(twice.pseudo_index, once.pseudo_index);
+        }
+    }
+
+    /// The wire's `p`: an element that no child list names keeps a `p` that
+    /// names another element and closes no loop, as the loader before this
+    /// one did; any other `p` is dropped. Each case is asserted on the graph.
+    #[test]
+    fn p_is_kept_only_on_an_element_no_child_list_names() {
+        let d = snap(MALFORMED);
+        // Kept: SPAN (8) is listed by no one and its `p` names DIV (4), which
+        // does not list it either.
+        assert_eq!(d.parent(8), Some(4));
+        assert_eq!(d.children(4), vec![5]);
+        assert!(d.contains(3, 8));
+        assert_eq!(d.closest(8, "body").unwrap(), Some(3));
+        // Dropped: on `documentElement`, naming the element itself, naming
+        // no element.
+        assert_eq!(d.parent(1), None);
+        assert_eq!(d.parent(9), None);
+        assert_eq!(d.parent(10), None);
+        // Dropped: on an element a child list names, here in a listing loop
+        // that is cut at A (6), whose `p` names BODY.
+        assert_eq!(d.parent(6), None);
+        assert_eq!(d.parent(7), Some(6));
+        // Two `p` that name each other: one of them goes.
+        assert_eq!(d.parent(11), None);
+        assert_eq!(d.parent(12), Some(11));
+        // A `p` naming the element's own child closes a loop with that
+        // listing: the `p` goes and the listing stays.
+        assert_eq!(d.parent(13), None);
+        assert_eq!(d.parent(14), Some(13));
+        assert_eq!(d.children(13), vec![14]);
+        // Every parent chain ends.
+        for el in 1..=d.snap.len() as ElId {
+            let mut chain = std::iter::successors(Some(el), |&c| d.parent(c));
+            assert_eq!(chain.nth(d.snap.len()), None, "{el}'s parents loop");
         }
     }
 
