@@ -342,7 +342,6 @@ mod tests {
         assert_eq!(to_fixed(0.65, 3), "0.650");
         assert_eq!(to_fixed(359.99, 1), "360.0");
     }
-
     #[test]
     fn to_fixed_clamps_digit_count_above_100() {
         // JS throws a RangeError above 100 digits; this clamps to 100.
