@@ -566,17 +566,15 @@ impl<'a> SnapEl<'a> {
         }
     }
     fn lang(&self) -> Option<String> {
-        let mut cur = Some(*self);
-        while let Some(el) = cur {
-            if let Some(v) = el.snap.attr(el.id, "lang") {
+        for id in self.snap.ancestors_inclusive(self.id) {
+            if let Some(v) = self.snap.attr(id, "lang") {
                 return Some(v);
             }
-            if el.is_html() {
-                if let Some(v) = el.snap.attr(el.id, "xml:lang") {
+            if self.snap.ns_uri(id) == NS_XHTML {
+                if let Some(v) = self.snap.attr(id, "xml:lang") {
                     return Some(v);
                 }
             }
-            cur = el.parent_element();
         }
         None
     }

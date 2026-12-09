@@ -304,6 +304,34 @@ fn minus_one() -> i8 {
     -1
 }
 
+/// What an id outside `1..=els.len()` reads as: an element with nothing on
+/// it, no parent and no children.
+static NO_NODE: SnapNode = SnapNode {
+    tag: String::new(),
+    ns: 0,
+    ns_uri: None,
+    parent: None,
+    child_nodes: Vec::new(),
+    children: Vec::new(),
+    index_in_parent: 0,
+    attrs: Vec::new(),
+    style: Vec::new(),
+    before: None,
+    after: None,
+    placeholder_color: None,
+    rect: None,
+    metrics: Vec::new(),
+    visibility: -1,
+    direct_text_rect: None,
+    text_rects: Vec::new(),
+    content_editable: false,
+    hidden: false,
+    id_shadowed: false,
+    class_not_string: false,
+    states: Vec::new(),
+    media: None,
+};
+
 /// A recorded hit test: `elementFromPoint` (`top`) and `elementsFromPoint`
 /// (`stack`) at `(x, y)`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -411,6 +439,17 @@ impl Snapshot {
     }
 
     /// Derive the indexes (children lists, sibling positions, column maps).
+    ///
+    /// The id graph comes from JSON a page can forge, so it is rebuilt here
+    /// as a forest and nothing downstream has to distrust it. An element
+    /// child id that names no element, the element itself, or
+    /// `documentElement` is dropped from `child_nodes`. An element listed by
+    /// more than one parent keeps the first listing in document order. A loop
+    /// of parent links that never reaches a root is cut where the walk below
+    /// first meets it. The wire's `p` is ignored: `parent` is derived from
+    /// the kept listings. A `documentElement` or `body` that names no element
+    /// reads as absent (hit-test ids are checked as they are added). A
+    /// capture of a real DOM has none of these, so it loads exactly as before.
     pub fn finish(&mut self) {
         if self.style_props.is_empty() {
             self.style_props = STYLE_PROPS.iter().map(|s| s.to_string()).collect();
@@ -430,35 +469,87 @@ impl Snapshot {
             .enumerate()
             .map(|(i, p)| (p.clone(), i))
             .collect();
-        for i in 0..self.els.len() {
-            let kids: Vec<u32> = self.els[i]
-                .child_nodes
-                .iter()
-                .filter_map(|n| match n {
-                    ChildNode::El(id) => Some(*id),
-                    _ => None,
-                })
-                .collect();
-            for (pos, kid) in kids.iter().enumerate() {
-                if let Some(k) = self.els.get_mut((*kid as usize).wrapping_sub(1)) {
-                    k.index_in_parent = pos;
-                    k.parent = Some(i as u32 + 1);
+        let n = self.els.len();
+        let in_range = |id: u32| id != 0 && id as usize <= n;
+        self.document_element = self.document_element.filter(|&id| in_range(id));
+        self.body = self.body.filter(|&id| in_range(id));
+
+        // The first element to list each id is its parent.
+        let mut parent: Vec<Option<u32>> = vec![None; n];
+        for (i, el) in self.els.iter().enumerate() {
+            let me = i as u32 + 1;
+            for c in &el.child_nodes {
+                if let ChildNode::El(id) = *c {
+                    if in_range(id)
+                        && id != me
+                        && Some(id) != self.document_element
+                        && parent[id as usize - 1].is_none()
+                    {
+                        parent[id as usize - 1] = Some(me);
+                    }
                 }
             }
-            self.els[i].children = kids;
+        }
+        // Each id now has at most one parent, so a cycle is a loop of parent
+        // links with no root on it. Walk up from every element; meeting an
+        // element already on this walk closes a loop: cut its parent link.
+        const UNSEEN: u8 = 0;
+        const ON_WALK: u8 = 1;
+        const DONE: u8 = 2;
+        let mut seen = vec![UNSEEN; n];
+        let mut walk = Vec::new();
+        for start in 0..n {
+            let mut cur = Some(start);
+            while let Some(k) = cur {
+                if seen[k] == ON_WALK {
+                    parent[k] = None;
+                }
+                if seen[k] != UNSEEN {
+                    break;
+                }
+                seen[k] = ON_WALK;
+                walk.push(k);
+                cur = parent[k].map(|p| p as usize - 1);
+            }
+            for k in walk.drain(..) {
+                seen[k] = DONE;
+            }
+        }
+        // Keep each element's listing of exactly the children assigned to it.
+        let mut placed = vec![false; n];
+        let mut index_in_parent = vec![0; n];
+        for (i, el) in self.els.iter_mut().enumerate() {
+            let me = Some(i as u32 + 1);
+            let mut kids = Vec::new();
+            el.child_nodes.retain(|c| match *c {
+                ChildNode::El(id) => {
+                    let keep =
+                        in_range(id) && parent[id as usize - 1] == me && !placed[id as usize - 1];
+                    if keep {
+                        placed[id as usize - 1] = true;
+                        index_in_parent[id as usize - 1] = kids.len();
+                        kids.push(id);
+                    }
+                    keep
+                }
+                _ => true,
+            });
+            el.children = kids;
+            el.parent = parent[i];
+        }
+        for (el, pos) in self.els.iter_mut().zip(index_in_parent) {
+            el.index_in_parent = pos;
         }
     }
 
+    /// The element `id`; an id outside `1..=len()` (a caller's, or a hit
+    /// test's) reads as an empty element rather than panicking.
     #[inline]
     pub fn node(&self, id: u32) -> &SnapNode {
-        &self.els[(id as usize) - 1]
+        self.get(id).unwrap_or(&NO_NODE)
     }
     pub fn get(&self, id: u32) -> Option<&SnapNode> {
-        if id == 0 {
-            None
-        } else {
-            self.els.get(id as usize - 1)
-        }
+        (id as usize).checked_sub(1).and_then(|i| self.els.get(i))
     }
     pub fn len(&self) -> usize {
         self.els.len()
@@ -504,36 +595,55 @@ impl Snapshot {
         Some(self.strings.get(idx).map(|s| s.as_str()).unwrap_or(""))
     }
     /// Descendant text in document order (`textContent`).
+    ///
+    /// A loop over an explicit stack rather than recursion: a tree can be
+    /// deeper than the call stack. At most `len()` elements are entered.
     fn text_content_into(&self, id: u32, out: &mut String) {
-        for n in &self.node(id).child_nodes {
-            match n {
-                ChildNode::Text(t) => out.push_str(t),
-                ChildNode::CData(v) => {
+        let mut budget = self.els.len();
+        let mut stack = vec![self.node(id).child_nodes.iter()];
+        while let Some(level) = stack.last_mut() {
+            match level.next() {
+                None => {
+                    stack.pop();
+                }
+                Some(ChildNode::Text(t)) => out.push_str(t),
+                Some(ChildNode::CData(v)) => {
                     for t in v {
                         out.push_str(t)
                     }
                 }
-                ChildNode::El(c) => self.text_content_into(*c, out),
+                Some(ChildNode::El(c)) => {
+                    if budget > 0 {
+                        budget -= 1;
+                        stack.push(self.node(*c).child_nodes.iter());
+                    }
+                }
             }
         }
     }
     /// Preorder document walk from `root` (exclusive) — the order
-    /// `querySelectorAll` returns.
+    /// `querySelectorAll` returns. A loop, not recursion, and it stops after
+    /// `len()` elements, which a forest never reaches.
     fn descendants(&self, root: Option<u32>, out: &mut Vec<u32>) {
-        match root {
-            None => {
-                if let Some(r) = self.document_element {
-                    out.push(r);
-                    self.descendants(Some(r), out);
-                }
+        let mut stack: Vec<u32> = match root {
+            None => self.document_element.into_iter().collect(),
+            Some(r) => self.node(r).children.iter().rev().copied().collect(),
+        };
+        let mut budget = self.els.len();
+        while let Some(id) = stack.pop() {
+            if budget == 0 {
+                break;
             }
-            Some(r) => {
-                for c in &self.node(r).children {
-                    out.push(*c);
-                    self.descendants(Some(*c), out);
-                }
-            }
+            budget -= 1;
+            out.push(id);
+            stack.extend(self.node(id).children.iter().rev());
         }
+    }
+    /// `id`, its parent, its parent's parent, ...: empty for an id that names
+    /// no element, and at most `len()` steps however `els` was edited.
+    pub(crate) fn ancestors_inclusive(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
+        std::iter::successors(self.get(id).map(|_| id), |&c| self.node(c).parent)
+            .take(self.els.len())
     }
 }
 
@@ -587,8 +697,10 @@ impl SnapshotDom {
     fn add_hits(&self, hits: &[HitTest]) {
         let mut table = self.hits.borrow_mut();
         for h in hits {
-            let top = if h.top == 0 { None } else { Some(h.top) };
-            table.insert(Self::key(h.x, h.y), (top, h.stack.clone()));
+            // Facts arrive as JSON too: an id that names no element is none.
+            let top = Some(h.top).filter(|&id| self.valid(id));
+            let stack = h.stack.iter().copied().filter(|&id| self.valid(id));
+            table.insert(Self::key(h.x, h.y), (top, stack.collect()));
         }
     }
 
@@ -746,20 +858,12 @@ impl Dom for SnapshotDom {
         self.snap.next_element_sibling(el)
     }
     fn contains(&self, a: ElId, b: ElId) -> bool {
-        if !self.valid(a) || !self.valid(b) {
-            return false;
-        }
-        let mut cur = Some(b);
-        while let Some(c) = cur {
-            if c == a {
-                return true;
-            }
-            cur = self.snap.node(c).parent;
-        }
-        false
+        self.valid(a) && self.snap.ancestors_inclusive(b).any(|c| c == a)
     }
     fn matches(&self, el: ElId, selector: &str) -> Result<bool, SelectorError> {
-        self.with_selector(selector, |sel| sel.matches(&self.snap, el, None))
+        self.with_selector(selector, |sel| {
+            self.valid(el) && sel.matches(&self.snap, el, None)
+        })
     }
     fn closest(&self, el: ElId, selector: &str) -> Result<Option<ElId>, SelectorError> {
         let key = (el, selector.to_string());
@@ -767,14 +871,9 @@ impl Dom for SnapshotDom {
             return *hit;
         }
         let out = self.with_selector(selector, |sel| {
-            let mut cur = Some(el);
-            while let Some(c) = cur {
-                if sel.matches(&self.snap, c, None) {
-                    return Some(c);
-                }
-                cur = self.snap.node(c).parent;
-            }
-            None
+            self.snap
+                .ancestors_inclusive(el)
+                .find(|&c| sel.matches(&self.snap, c, None))
         });
         self.closest_cache.borrow_mut().insert(key, out);
         out
@@ -947,15 +1046,13 @@ impl Dom for SnapshotDom {
         if !self.snap.text_lines {
             return None;
         }
-        fn walk(snap: &Snapshot, el: ElId, out: &mut Vec<Rect>) {
-            let node = snap.node(el);
-            out.extend(node.text_rects.iter().map(rect4));
-            for child in &node.children {
-                walk(snap, *child, out);
-            }
-        }
-        let mut rects = Vec::new();
-        walk(&self.snap, el, &mut rects);
+        // The element's own rects, then each descendant's in document order.
+        let mut ids = vec![el];
+        self.snap.descendants(Some(el), &mut ids);
+        let rects = ids
+            .iter()
+            .flat_map(|&id| self.snap.node(id).text_rects.iter().map(rect4))
+            .collect();
         Some(super::dom::merge_text_rects_into_lines(rects))
     }
 }
@@ -1186,5 +1283,193 @@ mod tests {
         assert_eq!(css_escape("\u{0}x"), "\u{FFFD}x");
         assert_eq!(css_escape("é"), "é");
         assert_eq!(css_escape("a\u{1}"), "a\\1 ");
+    }
+
+    /// Runs `f` on a thread with a small stack, where a walk that recursed
+    /// once per tree level would overflow at the depths the tests use.
+    fn on_small_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(f)
+            .expect("spawn")
+            .join()
+            .expect("walk finished");
+    }
+
+    /// Ticket #32: an id in the JSON that names no element is dropped at load.
+    #[test]
+    fn out_of_range_ids_are_dropped_at_load() {
+        // The ticket's document: one element whose child id 2 does not exist.
+        let d = snap(r#"{"documentElement":1,"els":[{"t":"HTML","c":[2]}]}"#);
+        assert_eq!(d.children(1), Vec::<ElId>::new());
+        assert_eq!(d.query_all(None, "*").unwrap(), vec![1]);
+        assert_eq!(d.text_content(1), "");
+        assert_eq!(d.closest(1, "html").unwrap(), Some(1));
+        assert!(d.contains(1, 1));
+
+        // A child id of 0 and ids past the end, among good children and text.
+        let d = snap(
+            r#"{"documentElement":1,"body":2,"els":[
+              {"t":"HTML","c":[0,"a",2,3,"b"]},{"t":"BODY","c":["x",4294967295]}]}"#,
+        );
+        assert_eq!(d.children(1), vec![2]);
+        assert_eq!(d.children(2), Vec::<ElId>::new());
+        assert_eq!(d.parent(2), Some(1));
+        assert_eq!(d.query_all(None, "*").unwrap(), vec![1, 2]);
+        assert_eq!(d.text_content(1), "axb");
+        assert_eq!(d.closest(2, "html").unwrap(), Some(1));
+        assert!(d.contains(1, 2));
+
+        // `documentElement` and `body` out of range.
+        for json in [
+            r#"{"documentElement":2,"body":3,"els":[{"t":"HTML"}]}"#,
+            r#"{"documentElement":0,"body":0,"els":[{"t":"HTML"}]}"#,
+        ] {
+            let d = snap(json);
+            assert_eq!(d.document_element(), None);
+            assert_eq!(d.body(), None);
+            assert_eq!(d.query_all(None, "*").unwrap(), Vec::<ElId>::new());
+            assert_eq!(d.query_one(None, "body").unwrap(), None);
+        }
+    }
+
+    /// Ticket #33: the loaded graph is a forest, whatever the JSON says. Each
+    /// case asserts on the graph before it walks it, so on a cyclic graph the
+    /// test fails there instead of hanging in a walk.
+    #[test]
+    fn cyclic_ids_load_as_a_forest() {
+        // The ticket's document: HTML and BODY each list the other.
+        let d = snap(
+            r#"{"documentElement":1,"body":2,
+              "els":[{"t":"HTML","c":[2]},{"t":"BODY","c":[1]}]}"#,
+        );
+        assert_eq!(d.parent(1), None);
+        assert_eq!(d.parent(2), Some(1));
+        assert_eq!(d.children(2), Vec::<ElId>::new());
+        assert_eq!(d.query_all(None, "*").unwrap(), vec![1, 2]);
+        assert_eq!(d.text_content(1), "");
+        assert_eq!(d.closest(2, "html").unwrap(), Some(1));
+        assert_eq!(d.closest(1, "body").unwrap(), None);
+        assert!(d.contains(1, 2));
+        assert!(!d.contains(2, 1));
+
+        // An element that is its own child.
+        let d = snap(
+            r#"{"documentElement":1,
+              "els":[{"t":"HTML","c":[1,2,"t"]},{"t":"BODY","c":[2,"u"]}]}"#,
+        );
+        assert_eq!(d.parent(1), None);
+        assert_eq!(d.parent(2), Some(1));
+        assert_eq!(d.children(1), vec![2]);
+        assert_eq!(d.children(2), Vec::<ElId>::new());
+        assert_eq!(d.query_all(None, "*").unwrap(), vec![1, 2]);
+        assert_eq!(d.text_content(1), "ut");
+
+        // Elements listed by two parents, and twice by one: the first
+        // listing wins and the others are dropped.
+        let d = snap(
+            r#"{"documentElement":1,"els":[
+              {"t":"HTML","c":[2,3,3]},{"t":"HEAD","c":[3,4]},
+              {"t":"BODY","c":[2,4,"x"]},{"t":"P","c":["y"]}]}"#,
+        );
+        assert_eq!(d.parent(2), Some(1));
+        assert_eq!(d.parent(3), Some(1));
+        assert_eq!(d.parent(4), Some(2));
+        assert_eq!(d.children(1), vec![2, 3]);
+        assert_eq!(d.children(2), vec![4]);
+        assert_eq!(d.children(3), Vec::<ElId>::new());
+        assert_eq!(d.next_element_sibling(2), Some(3));
+        assert_eq!(d.previous_element_sibling(3), Some(2));
+        assert_eq!(d.next_element_sibling(3), None);
+        assert_eq!(d.query_all(None, "*").unwrap(), vec![1, 2, 4, 3]);
+        assert_eq!(d.text_content(1), "yx");
+        assert_eq!(d.closest(4, "html").unwrap(), Some(1));
+        assert!(d.contains(2, 4));
+        assert!(!d.contains(3, 4));
+
+        // A loop that does not reach `documentElement` is cut, so it ends.
+        let d = snap(
+            r#"{"documentElement":1,
+              "els":[{"t":"HTML"},{"t":"A","c":[3]},{"t":"B","c":[2]}]}"#,
+        );
+        assert_eq!(d.parent(2), None);
+        assert_eq!(d.parent(3), Some(2));
+        assert_eq!(d.children(3), Vec::<ElId>::new());
+        assert_eq!(d.query_all(Some(2), "*").unwrap(), vec![3]);
+        assert_eq!(d.query_all(None, "*").unwrap(), vec![1]);
+        assert_eq!(d.closest(3, "html").unwrap(), None);
+        assert!(!d.contains(3, 2));
+    }
+
+    /// An element id a caller passes that the snapshot does not hold reads
+    /// as an element with nothing on it.
+    #[test]
+    fn unknown_element_ids_answer_neutrally() {
+        let d = snap(SMALL);
+        for el in [0, 7, ElId::MAX] {
+            assert_eq!(d.tag_name(el), "");
+            assert_eq!(d.parent(el), None);
+            assert_eq!(d.children(el), Vec::<ElId>::new());
+            assert_eq!(d.previous_element_sibling(el), None);
+            assert_eq!(d.next_element_sibling(el), None);
+            assert!(!d.contains(1, el));
+            assert!(!d.contains(el, 1));
+            assert!(!d.matches(el, "*").unwrap());
+            assert_eq!(d.closest(el, "*").unwrap(), None);
+            assert_eq!(d.query_all(Some(el), "*").unwrap(), Vec::<ElId>::new());
+            assert_eq!(d.text_content(el), "");
+            assert_eq!(d.direct_text_nodes(el), Vec::<String>::new());
+            assert_eq!(d.attr(el, "class"), None);
+            assert_eq!(d.style(el, "display"), "");
+            assert_eq!(
+                d.pseudo_style(el, "::before", "content").as_deref(),
+                Some("none")
+            );
+            assert_eq!(d.rect(el), Rect::default());
+            assert_eq!(d.check_visibility(el), None);
+        }
+    }
+
+    #[test]
+    fn hit_ids_outside_the_snapshot_are_dropped() {
+        let d = snap(
+            r#"{"documentElement":1,"els":[{"t":"HTML"}],
+              "hits":[{"x":1,"y":2,"top":5,"stack":[5,1,0]}]}"#,
+        );
+        assert_eq!(d.element_from_point(1.0, 2.0), None);
+        assert_eq!(d.elements_from_point(1.0, 2.0), vec![1]);
+        d.add_facts(&Facts {
+            hits: vec![HitTest {
+                x: 3.0,
+                y: 4.0,
+                top: 9,
+                stack: vec![9, 1],
+            }],
+        });
+        assert_eq!(d.element_from_point(3.0, 4.0), None);
+        assert_eq!(d.elements_from_point(3.0, 4.0), vec![1]);
+    }
+
+    /// A tree deeper than the stack allows recursion: the walks are loops.
+    #[test]
+    fn deep_trees_walk_without_recursion() {
+        const DEPTH: u32 = 20_000;
+        let mut els: Vec<String> = (1..DEPTH)
+            .map(|id| format!(r#"{{"t":"DIV","c":[{}]}}"#, id + 1))
+            .collect();
+        els.push(r#"{"t":"P","c":["end"],"dl":[[0,0,10,10]]}"#.to_string());
+        let json = format!(
+            r#"{{"documentElement":1,"textLines":true,"els":[{}]}}"#,
+            els.join(",")
+        );
+        on_small_stack(move || {
+            let d = snap(&json);
+            assert_eq!(d.query_all(None, "*").unwrap().len(), DEPTH as usize);
+            assert_eq!(d.query_one(None, "p").unwrap(), Some(DEPTH));
+            assert_eq!(d.text_content(1), "end");
+            assert_eq!(d.text_line_rects(1).map(|l| l.len()), Some(1));
+            assert_eq!(d.closest(DEPTH, ":root").unwrap(), Some(1));
+            assert!(d.contains(1, DEPTH));
+        });
     }
 }

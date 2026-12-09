@@ -125,10 +125,12 @@ pub fn collect_findings_from_snapshot(snapshot_json: &str, config_json: &str) ->
 }
 
 /// `node.parentElement || document.body` over the loaded snapshot (the
-/// offscreen visual-contrast adapter's `parentOrBody`); 0 without a snapshot.
+/// offscreen visual-contrast adapter's `parentOrBody`); 0 without a snapshot
+/// or for an `el` the snapshot does not hold.
 #[wasm_bindgen]
 pub fn snapshot_parent_or_body(el: u32) -> u32 {
     SNAPSHOT.with(|s| match s.borrow().as_ref() {
+        Some(d) if d.snap.get(el).is_none() => 0,
         Some(d) => d.parent(el).or(d.body()).unwrap_or(0),
         None => 0,
     })
@@ -145,6 +147,32 @@ pub fn snapshot_media(el: u32) -> String {
         },
         None => "null".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tickets #32 and #33 at the wasm boundary: a malformed snapshot loads,
+    /// and an element id the snapshot does not hold answers 0.
+    #[test]
+    fn malformed_snapshot_and_unknown_ids_do_not_panic() {
+        let cycle =
+            r#"{"documentElement":1,"body":2,"els":[{"t":"HTML","c":[2]},{"t":"BODY","c":[1]}]}"#;
+        assert_eq!(snapshot_load(cycle), 2);
+        assert_eq!(snapshot_parent_or_body(2), 1);
+        assert_eq!(snapshot_parent_or_body(1), 2);
+        assert_eq!(snapshot_parent_or_body(0), 0);
+        assert_eq!(snapshot_parent_or_body(3), 0);
+        assert_eq!(snapshot_media(3), "null");
+        let out = collect_findings_from_snapshot(cycle, "{}");
+        assert!(!out.starts_with("{\"error\""), "{out}");
+        let dangling = r#"{"documentElement":1,"els":[{"t":"HTML","c":[2]}]}"#;
+        let out = collect_findings_from_snapshot(dangling, "{}");
+        assert!(!out.starts_with("{\"error\""), "{out}");
+        assert_eq!(snapshot_parent_or_body(1), 0);
+        snapshot_clear();
+    }
 }
 
 /// `{ scrollX, scrollY, innerWidth, innerHeight }` of the loaded snapshot.

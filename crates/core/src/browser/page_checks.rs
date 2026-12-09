@@ -576,19 +576,33 @@ pub fn measure_hidden_text_dom(dom: &dyn Dom) -> HiddenTextMeasure {
         cache: &mut std::collections::HashMap<ElId, HiddenState>,
         el: Option<ElId>,
     ) -> HiddenState {
-        let Some(el) = el else { return HiddenState::Visible };
-        if Some(el) == root {
-            return HiddenState::Visible;
-        }
-        if let Some(s) = cache.get(&el) {
-            return *s;
-        }
-        let tag = tag_lower(dom, el);
-        let state = if HIDDEN_TEXT_EXCLUDE_TAGS.contains(&tag.as_str()) {
-            HiddenState::Excluded
-        } else {
-            let parent_state = state_of(dom, root, cache, dom.parent(el));
-            if parent_state == HiddenState::Excluded {
+        // Up the ancestors to the first with a known state, then back down:
+        // a loop, as a tree can be deeper than the call stack. The reads
+        // happen in the order the recursive form made them (tags going up,
+        // styles coming down).
+        let mut pending: Vec<ElId> = Vec::new();
+        let mut cur = el;
+        let mut state = loop {
+            let Some(c) = cur else {
+                break HiddenState::Visible;
+            };
+            if Some(c) == root {
+                break HiddenState::Visible;
+            }
+            if let Some(s) = cache.get(&c) {
+                break *s;
+            }
+            let tag = tag_lower(dom, c);
+            if HIDDEN_TEXT_EXCLUDE_TAGS.contains(&tag.as_str()) {
+                cache.insert(c, HiddenState::Excluded);
+                break HiddenState::Excluded;
+            }
+            pending.push(c);
+            cur = dom.parent(c);
+        };
+        while let Some(el) = pending.pop() {
+            let parent_state = state;
+            state = if parent_state == HiddenState::Excluded {
                 HiddenState::Excluded
             } else {
                 let display = dom.style(el, "display");
@@ -607,9 +621,9 @@ pub fn measure_hidden_text_dom(dom: &dyn Dom) -> HiddenTextMeasure {
                 } else {
                     HiddenState::Visible
                 }
-            }
-        };
-        cache.insert(el, state);
+            };
+            cache.insert(el, state);
+        }
         state
     }
 
