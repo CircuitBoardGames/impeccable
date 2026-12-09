@@ -167,3 +167,15 @@ pub fn fmt_value(v: &Value) -> String {
 pub fn json_pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_fixed_forwards_clamped_digit_count() {
+        for d in [101, 1100, 1101, usize::MAX] {
+            assert_eq!(to_fixed(0.1, d), to_fixed(0.1, 100));
+        }
+    }
+}

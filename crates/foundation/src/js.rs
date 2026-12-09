@@ -318,9 +318,17 @@ pub fn number_to_string_radix(value: f64, radix: u32) -> String {
     out
 }
 
+/// The largest digit count JS `toFixed` accepts: it throws a `RangeError` for
+/// anything above. [`to_fixed`] clamps a larger count to this instead.
+const TO_FIXED_MAX_DIGITS: usize = 100;
+
 /// JS `Number.prototype.toFixed(digits)`: rounds the exact decimal expansion
 /// half-up (ties pick the larger n), unlike Rust's ties-to-even formatting.
+///
+/// A `digits` above 100, which JS rejects with a `RangeError`, is clamped to
+/// 100, so the result is the value to 100 places and never a panic.
 pub fn to_fixed(v: f64, digits: usize) -> String {
+    let digits = digits.min(TO_FIXED_MAX_DIGITS);
     if !v.is_finite() {
         return number_to_string(v);
     }
@@ -734,6 +742,17 @@ mod tests {
         assert_eq!(to_fixed(3.6, 1), "3.6");
         assert_eq!(to_fixed(1.45, 1), "1.4");
         assert_eq!(to_fixed(8.345, 2), "8.35");
+    }
+
+    #[test]
+    fn to_fixed_clamps_digit_count_above_100() {
+        // JS throws a RangeError above 100 digits; this clamps to 100.
+        let exact = "0.1000000000000000055511151231257827021181583404541015625";
+        assert_eq!(to_fixed(0.1, 100), format!("{exact}{}", "0".repeat(45)));
+        for d in [101, 1100, 1101, usize::MAX] {
+            assert_eq!(to_fixed(0.1, d), to_fixed(0.1, 100));
+            assert_eq!(to_fixed(-2.5, d), to_fixed(-2.5, 100));
+        }
     }
 
     #[test]
