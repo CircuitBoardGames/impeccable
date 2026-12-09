@@ -670,7 +670,13 @@ pub struct SnapshotDom {
 }
 
 impl SnapshotDom {
-    pub fn new(snap: Snapshot) -> SnapshotDom {
+    /// A [`Dom`] over `snap`. The id graph is loaded here, whoever built
+    /// `snap`: one deserialized with serde and never passed through
+    /// [`Snapshot::finish`] holds the JSON's ids as they came, and the walks
+    /// (the selector engine's parent walk among them) trust a loaded graph.
+    /// `finish` on a snapshot already finished changes nothing.
+    pub fn new(mut snap: Snapshot) -> SnapshotDom {
+        snap.finish();
         let dom = SnapshotDom {
             snap,
             hits: RefCell::new(HashMap::new()),
@@ -687,7 +693,7 @@ impl SnapshotDom {
     }
 
     pub fn from_json(json: &str) -> Result<SnapshotDom, serde_json::Error> {
-        Ok(SnapshotDom::new(Snapshot::from_json(json)?))
+        Ok(SnapshotDom::new(serde_json::from_str(json)?))
     }
 
     fn key(x: f64, y: f64) -> (u64, u64) {
@@ -1448,6 +1454,53 @@ mod tests {
         });
         assert_eq!(d.element_from_point(3.0, 4.0), None);
         assert_eq!(d.elements_from_point(3.0, 4.0), vec![1]);
+    }
+
+    /// A snapshot `finish` has to repair: an element listing itself, one
+    /// listing `documentElement`, ids past the end, a loop of child listings,
+    /// and `p` fields on listed and unlisted elements, kept and dropped.
+    const MALFORMED: &str = r#"{"documentElement":1,"body":3,"els":[
+      {"t":"HTML","p":3,"c":[2,3]},{"t":"HEAD","c":[2,99]},
+      {"t":"BODY","p":1,"c":[4,"t",1,99]},{"t":"DIV","c":[5]},{"t":"P","p":4,"c":["x"]},
+      {"t":"A","p":3,"c":[7]},{"t":"B","c":[6]},
+      {"t":"SPAN","p":4},{"t":"I","p":9},{"t":"EM","p":99},{"t":"U","p":12},{"t":"S","p":11},
+      {"t":"DIV","p":14,"c":[14]},{"t":"SPAN"}]}"#;
+
+    /// `SnapshotDom::new` loads the id graph itself. A `Snapshot` read with
+    /// serde and never finished, whose `p` links loop, spun for ever in the
+    /// selector engine's parent walk; the graph is asserted on first, so a
+    /// regression fails there instead of hanging.
+    #[test]
+    fn new_loads_a_snapshot_that_was_never_finished() {
+        let raw: Snapshot = serde_json::from_str(
+            r#"{"documentElement":1,"els":[{"t":"HTML","p":2},{"t":"BODY","p":1}]}"#,
+        )
+        .expect("snapshot json");
+        let d = SnapshotDom::new(raw);
+        assert_eq!(d.parent(1), None);
+        assert_eq!(d.children(1), Vec::<ElId>::new());
+        assert!(!d.matches(2, "div *").unwrap());
+        assert_eq!(d.closest(2, "div").unwrap(), None);
+        assert!(!d.contains(2, 1));
+    }
+
+    /// `finish` a second time changes nothing, on a well-formed snapshot and
+    /// on one it had to repair: `SnapshotDom::new` runs it again on every
+    /// snapshot `Snapshot::from_json` or a caller already finished.
+    #[test]
+    fn finish_twice_is_finish_once() {
+        for json in [SMALL, MALFORMED] {
+            let once = Snapshot::from_json(json).expect("snapshot json");
+            let mut twice = once.clone();
+            twice.finish();
+            assert_eq!(
+                serde_json::to_string(&twice).unwrap(),
+                serde_json::to_string(&once).unwrap()
+            );
+            assert_eq!(format!("{:?}", twice.els), format!("{:?}", once.els));
+            assert_eq!(twice.style_index, once.style_index);
+            assert_eq!(twice.pseudo_index, once.pseudo_index);
+        }
     }
 
     /// A tree deeper than the stack allows recursion: the walks are loops.
