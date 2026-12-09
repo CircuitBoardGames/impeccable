@@ -10,7 +10,7 @@ use crate::svelte_component::{
     build_svelte_component_css_authoring, scaffold_svelte_component_session,
     should_use_svelte_component_injection, Scaffold,
 };
-use crate::util::{eprintln, json_compact, jsp, println, safe_read};
+use crate::util::{eprintln, json_compact, jsp, println, safe_read, write_file_atomic};
 use crate::wrap_common::*;
 use impeccable_common::Io;
 use impeccable_core::js::trim;
@@ -443,7 +443,14 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
         new_lines.extend_from_slice(&lines[..start_line]);
         new_lines.extend(wrapper_lines.iter().cloned());
         new_lines.extend_from_slice(&lines[end_line + 1..]);
-        let _ = std::fs::write(&target_abs, new_lines.join("\n"));
+        // JS: writeFileSync throws (uncaught) -> exit 1 with the error on
+        // stderr. Never print the success JSON for a wrap that is not on
+        // disk: the agent would insert variants at an insertLine that does
+        // not exist. The temp-file write leaves the source intact on failure.
+        if let Err(e) = write_file_atomic(&target_abs, &new_lines.join("\n")) {
+            eprintln(io, &format!("Error: {}, write '{}'", e, target_file));
+            return 1;
+        }
         insert_line = start_line + 6 + (original_lines.len() - 1) + 1;
     }
 
@@ -720,4 +727,154 @@ fn line_matches_manual_edit_locator(line: &str, op: &Value) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    const SOURCE: &str = "<!doctype html>\n<html>\n  <body>\n    <section id=\"hero\">\n      <h1>Hello</h1>\n    </section>\n  </body>\n</html>\n";
+
+    fn project(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("impeccable-wrap-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), SOURCE).unwrap();
+        dir
+    }
+
+    /// `wrap --file index.html` on the `#hero` section: (exit, stdout, stderr).
+    fn wrap_hero(dir: &std::path::Path) -> (i32, String, String) {
+        let (mut io, captured) = Io::captured("", dir.to_path_buf(), HashMap::new());
+        let args: Vec<String> = [
+            "--id",
+            "ab12cd34",
+            "--count",
+            "3",
+            "--element-id",
+            "hero",
+            "--file",
+            "index.html",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let code = wrap_cli(&args, &mut io);
+        drop(io);
+        let out = String::from_utf8_lossy(&captured.stdout.borrow()).into_owned();
+        let err = String::from_utf8_lossy(&captured.stderr.borrow()).into_owned();
+        (code, out, err)
+    }
+
+    fn dir_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Runs the `#[ignore]`d test `name` of this module in a child process
+    /// of this test binary, and fails unless it passed there.
+    #[cfg(unix)]
+    fn run_in_child(name: &str) {
+        let module = module_path!().split_once("::").map_or("", |(_, m)| m);
+        let test = format!("{module}::{name}");
+        let exe = std::env::current_exe().expect("the test binary");
+        let out = std::process::Command::new(exe)
+            .args([test.as_str(), "--exact", "--ignored", "--test-threads=1"])
+            .output()
+            .expect("run the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // "1 passed", not just a zero exit: a name that matched no test
+        // would exit 0 having run nothing.
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{test} in a child process: {}\n{stdout}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The control for the failing-write test below: with room to write,
+    /// the wrapper lands, the success JSON is printed, and the temp file the
+    /// write went through is gone.
+    #[test]
+    fn wrap_writes_the_wrapper_and_leaves_no_temp_file() {
+        let dir = project("ok");
+        let (code, out, err) = wrap_hero(&dir);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("\"insertLine\""), "stdout: {out}");
+        let written = std::fs::read_to_string(dir.join("index.html")).unwrap();
+        assert!(
+            written.contains("impeccable-variants-start ab12cd34"),
+            "{written}"
+        );
+        assert!(written.contains("<section id=\"hero\">"), "{written}");
+        assert_eq!(dir_names(&dir), vec!["index.html".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source write that fails partway is an error, not a wrap: exit 1, no
+    /// success JSON, and the source byte for byte as it was. The write runs
+    /// in a child process whose file-size limit is too small for the wrapped
+    /// file, which is how a full disk or quota fails a write.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_source_write_is_an_error_and_leaves_the_source_whole() {
+        run_in_child("a_failed_source_write_is_an_error_and_leaves_the_source_whole_in_child");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by a_failed_source_write_is_an_error_and_leaves_the_source_whole, in a child process"]
+    fn a_failed_source_write_is_an_error_and_leaves_the_source_whole_in_child() {
+        #[repr(C)]
+        struct Rlimit {
+            cur: u64,
+            max: u64,
+        }
+        extern "C" {
+            fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
+            fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        const RLIMIT_FSIZE: i32 = 1;
+        const SIGXFSZ: i32 = 25;
+        const SIG_IGN: usize = 1;
+
+        let dir = project("full");
+        // Room for the original, not for the wrapped file: the write fails
+        // with EFBIG once it passes this size (SIGXFSZ ignored, so the
+        // write returns the error instead of killing the process).
+        let limit = SOURCE.len() as u64 + 32;
+        unsafe {
+            let mut old = Rlimit { cur: 0, max: 0 };
+            assert_eq!(getrlimit(RLIMIT_FSIZE, &mut old), 0);
+            signal(SIGXFSZ, SIG_IGN);
+            let new = Rlimit {
+                cur: limit,
+                max: old.max,
+            };
+            assert_eq!(setrlimit(RLIMIT_FSIZE, &new), 0);
+        }
+        let (code, out, err) = wrap_hero(&dir);
+        assert_ne!(code, 0, "a failed write reported success: {out}");
+        assert!(
+            !out.contains("insertLine"),
+            "success JSON for a failed write: {out}"
+        );
+        assert!(!err.is_empty(), "no error on stderr");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("index.html")).unwrap(),
+            SOURCE,
+            "the source changed"
+        );
+        assert_eq!(dir_names(&dir), vec!["index.html".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

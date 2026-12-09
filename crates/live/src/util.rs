@@ -292,6 +292,52 @@ pub fn write_file_no_mkdir(path: &str, content: &str) -> std::io::Result<()> {
     std::fs::write(path, content)
 }
 
+/// Replace `path`'s content in one step: write a temp file beside it, then
+/// rename it over `path`. `std::fs::write` truncates first, so a write that
+/// fails partway (disk full, quota, EIO) leaves the file cut short; here a
+/// failed write leaves `path` exactly as it was and removes the temp file.
+/// A symlink is followed, so its target is replaced, as `fs::write` would,
+/// and an existing file keeps its permissions.
+pub fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let path = std::path::Path::new(path);
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = match target.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(
+        ".{}.{}-{}.tmp",
+        name,
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            f.set_permissions(meta.permissions())?;
+        }
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 pub fn read_json(path: &str) -> Option<Value> {
     let text = safe_read(path)?;
     serde_json::from_str::<Value>(&text).ok()
