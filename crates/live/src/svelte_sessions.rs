@@ -88,6 +88,11 @@ pub fn apply_deferred_svelte_component_accepts(cwd: &str, env: &Env) -> Value {
     for entry in pending {
         let id_val = entry.get("id").cloned().unwrap_or(Value::Null);
         let id = js_str(&id_val);
+        // impeccable#46: this file sits under a shared tmpdir, so an entry is not trusted. An unsafe id is dropped.
+        if crate::paths::safe_session_id(&id).is_err() {
+            results.push(json!({ "id": id_val, "ok": false, "error": "invalid session id" }));
+            continue;
+        }
         let manifest = match find_svelte_component_manifest(&id, cwd) {
             Ok(m) => m,
             Err(e) => {

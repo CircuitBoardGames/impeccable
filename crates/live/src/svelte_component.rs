@@ -10,6 +10,7 @@ use crate::accept_css::{
     serialize_nodes, split_selector_list, CssNode,
 };
 use crate::accept_verify::verify_accepted_source;
+use crate::paths::safe_session_id;
 use crate::svelte_ast::{analyze_svelte_markup, build_props_script_v2, restore_svelte_markup};
 use crate::svelte_bridge::{load_svelte_compiler, SharedBridge};
 use crate::util::{exists, is_dir, json_pretty, jsp, safe_read, write_file, Env};
@@ -42,8 +43,15 @@ pub fn should_use_svelte_component_injection(file_path: &str, env: &Env) -> bool
     jsp::extname(file_path).to_lowercase() == ".svelte"
 }
 
-/// JS: componentSessionDir(id, cwd)
+/// Where an id that is not a safe session id is sent: inside the root, and not itself a valid id, so it collides
+/// with no real session.
+const INVALID_SESSION_DIR: &str = "invalid.session-id";
+
+/// JS: componentSessionDir(id, cwd). An id that is not a safe session id never becomes a path (impeccable#46):
+/// `jsp::join` resolves `..` and clamps only at `/`, so `../../../tmp/victim` named any directory on disk. It maps to
+/// one fixed directory inside the root, and the manifest reader and the remover below refuse it outright.
 pub fn component_session_dir(id: &str, cwd: &str) -> String {
+    let id = safe_session_id(id).unwrap_or(INVALID_SESSION_DIR);
     jsp::join(&[cwd, SVELTE_COMPONENT_ROOT, id])
 }
 
@@ -582,13 +590,25 @@ pub fn find_svelte_component_manifest(
     id: &str,
     cwd: &str,
 ) -> Result<Option<Map<String, Value>>, String> {
+    // impeccable#46: an unsafe id names no session, and a manifest is the session's only if its own id matches, on
+    // the direct and legacy paths as in the scan below. The accept path removes the session dir by that id.
+    if safe_session_id(id).is_err() {
+        return Ok(None);
+    }
+    let owns = |m: &Map<String, Value>| m.get("id").and_then(|v| v.as_str()) == Some(id);
     let direct = manifest_path_for_session(id, cwd);
     if exists(&direct) {
-        return read_manifest(&direct).map(Some);
+        let m = read_manifest(&direct)?;
+        if owns(&m) {
+            return Ok(Some(m));
+        }
     }
     let legacy = jsp::join(&[cwd, LEGACY_SVELTE_COMPONENT_ROOT, id, "manifest.json"]);
     if exists(&legacy) {
-        return read_manifest(&legacy).map(Some);
+        let m = read_manifest(&legacy)?;
+        if owns(&m) {
+            return Ok(Some(m));
+        }
     }
     for root_rel in [SVELTE_COMPONENT_ROOT, LEGACY_SVELTE_COMPONENT_ROOT] {
         let root = jsp::join(&[cwd, root_rel]);
@@ -1704,6 +1724,10 @@ fn inline_svelte_component_insert_accept(
 
 /// JS: removeSvelteComponentSession(id, cwd)
 pub fn remove_svelte_component_session(id: &str, cwd: &str) {
+    // impeccable#46: callers pass the manifest's own id. An unsafe one removes nothing.
+    if safe_session_id(id).is_err() {
+        return;
+    }
     let dir = component_session_dir(id, cwd);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1885,4 +1909,113 @@ pub fn build_svelte_component_css_authoring(count: i64) -> Value {
         ],
         "paramsFile": "params.json",
     })
+}
+
+#[cfg(test)]
+mod session_id_tests {
+    use super::*;
+
+    /// A temp directory removed when the test ends.
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn scratch() -> Scratch {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "impeccable-sessionid-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Scratch(std::fs::canonicalize(&d).unwrap())
+    }
+    fn s(p: &std::path::Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_traversal_id_names_no_directory_outside_the_root() {
+        // impeccable#46: `jsp::join` resolves `..`, so `../../../victim` named any directory on disk.
+        let t = scratch();
+        let cwd = t.0.join("proj");
+        let victim = t.0.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::create_dir_all(cwd.join(SVELTE_COMPONENT_ROOT)).unwrap();
+        let id = "../../../victim";
+        let root = s(&cwd.join(SVELTE_COMPONENT_ROOT));
+        assert!(component_session_dir(id, &s(&cwd)).starts_with(&root));
+        remove_svelte_component_session(id, &s(&cwd));
+        assert!(victim.exists(), "remove_dir_all reached outside the root");
+        // An unsafe id removes nothing at all, not even the fixed dir it maps to.
+        let fallback = component_session_dir(id, &s(&cwd));
+        std::fs::create_dir_all(&fallback).unwrap();
+        remove_svelte_component_session(id, &s(&cwd));
+        assert!(std::path::Path::new(&fallback).exists());
+    }
+
+    #[test]
+    fn a_manifest_is_found_only_by_a_safe_id_that_it_carries() {
+        let t = scratch();
+        let cwd = s(&t.0);
+        // A manifest outside the root, reachable only by traversal.
+        std::fs::create_dir_all(t.0.join("elsewhere")).unwrap();
+        std::fs::write(
+            t.0.join("elsewhere/manifest.json"),
+            r#"{"id":"../../elsewhere"}"#,
+        )
+        .unwrap();
+        assert!(find_svelte_component_manifest("../../elsewhere", &cwd)
+            .unwrap()
+            .is_none());
+        // Not even through the fixed dir an unsafe id maps to.
+        let fallback = component_session_dir("../../elsewhere", &cwd);
+        std::fs::create_dir_all(&fallback).unwrap();
+        std::fs::write(
+            jsp::join(&[&fallback, "manifest.json"]),
+            r#"{"id":"../../elsewhere"}"#,
+        )
+        .unwrap();
+        assert!(find_svelte_component_manifest("../../elsewhere", &cwd)
+            .unwrap()
+            .is_none());
+        // A session dir whose manifest names another id is not that session.
+        let dir = component_session_dir("abc", &cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            jsp::join(&[&dir, "manifest.json"]),
+            r#"{"id":"../../../victim"}"#,
+        )
+        .unwrap();
+        assert!(find_svelte_component_manifest("abc", &cwd)
+            .unwrap()
+            .is_none());
+        std::fs::write(jsp::join(&[&dir, "manifest.json"]), r#"{"id":"abc"}"#).unwrap();
+        let m = find_svelte_component_manifest("abc", &cwd)
+            .unwrap()
+            .expect("its own manifest");
+        assert_eq!(m.get("id"), Some(&Value::from("abc")));
+    }
+
+    #[test]
+    fn a_deferred_accept_with_an_unsafe_id_is_dropped() {
+        // The deferred file sits under a shared tmpdir, so another user can plant entries in it.
+        let t = scratch();
+        let cwd = s(&t.0.join("proj"));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut env = Env::new();
+        env.insert("TMPDIR".into(), s(&t.0.join("tmp")));
+        let file = crate::svelte_sessions::deferred_accepts_path(&cwd, &env);
+        std::fs::create_dir_all(jsp::dirname(&file)).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"accepts":[{"id":"../../../victim","variantNum":"1"}]}"#,
+        )
+        .unwrap();
+        let out = crate::svelte_sessions::apply_deferred_svelte_component_accepts(&cwd, &env);
+        assert!(out.to_string().contains("invalid session id"), "{out}");
+    }
 }
