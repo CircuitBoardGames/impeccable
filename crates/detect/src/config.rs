@@ -945,9 +945,14 @@ pub fn decode_uri_component(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            if i + 2 < bytes.len() {
-                let hex = &s[i + 1..i + 3];
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
+            // Check the two BYTES before slicing: `&s[i + 1..i + 3]` panics when a multi-byte character straddles
+            // i + 3 ("%€", impeccable#29), and the release profile aborts on panic. Two ASCII hex digits are two
+            // whole characters, so the slice is then safe; this also refuses `%+1`, which `from_str_radix` accepts.
+            if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                     out.push(v);
                     i += 3;
                     continue;
@@ -1120,5 +1125,11 @@ mod tests {
         assert_eq!(normalize_ignore_value(" 'Open+Sans' "), "open sans");
         assert_eq!(decode_uri_component("Open%20Sans"), "Open Sans");
         assert_eq!(decode_uri_component("bad%zz"), "bad%zz");
+        // impeccable#29: a multi-byte character after `%` is returned raw, not a panic (and so not an abort).
+        assert_eq!(decode_uri_component("%€"), "%€");
+        assert_eq!(decode_uri_component("a%1€"), "a%1€");
+        assert_eq!(decode_uri_component("%E2%82%AC"), "€");
+        // `from_str_radix` takes a sign; JS decodeURIComponent does not.
+        assert_eq!(decode_uri_component("%+1"), "%+1");
     }
 }
