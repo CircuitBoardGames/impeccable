@@ -66,6 +66,32 @@ pub fn walk_dir_reporting(
     dir: &str,
     on_read_error: &mut dyn FnMut(&str, &std::io::Error),
 ) -> Vec<String> {
+    let root = std::fs::canonicalize(dir).ok();
+    walk_dir_within(dir, root.as_deref(), on_read_error)
+}
+
+/// What a directory entry is, by its own type (a symlink is not followed).
+#[derive(Clone, Copy, PartialEq)]
+enum EntryKind {
+    Dir,
+    File,
+    Symlink,
+    /// A FIFO, socket or device: never a candidate, since reading one can block forever or never end.
+    Other,
+}
+
+/// `walk_dir_reporting` below `root`, the canonical scan root every candidate must resolve inside (impeccable#31).
+///
+/// JS-PARITY: Node treats every non-directory entry with a scannable name as a candidate, and its read follows a
+/// symlink anywhere, so a checked-out `styles.css -> /etc/passwd` or `x.css -> ~/.config/forge/token` was read and its
+/// matching lines echoed as finding snippets. Here a symlink is a candidate only if it resolves to a regular file
+/// inside the scan root (in-repo symlinks keep working), and a FIFO, socket or device is never one. A symlinked
+/// directory is skipped as before.
+fn walk_dir_within(
+    dir: &str,
+    root: Option<&std::path::Path>,
+    on_read_error: &mut dyn FnMut(&str, &std::io::Error),
+) -> Vec<String> {
     let mut files = Vec::new();
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -74,33 +100,50 @@ pub fn walk_dir_reporting(
             return files;
         }
     };
-    let mut entries: Vec<(String, bool)> = Vec::new();
+    let mut entries: Vec<(String, EntryKind)> = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        // `withFileTypes` reports the entry's own type: a symlink is neither a
-        // directory nor a file, so Node skips it in the directory branch and
-        // treats it as a candidate file when its name has a scannable ext.
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        entries.push((name, is_dir));
+        let kind = match entry.file_type() {
+            Ok(t) if t.is_dir() => EntryKind::Dir,
+            Ok(t) if t.is_file() => EntryKind::File,
+            Ok(t) if t.is_symlink() => EntryKind::Symlink,
+            _ => EntryKind::Other,
+        };
+        entries.push((name, kind));
     }
     // Node's readdir returns entries in the order libuv's scandir yields,
     // which on macOS/Linux is sorted by name for the common filesystems.
     entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    for (name, is_dir) in entries {
+    for (name, kind) in entries {
         if SKIP_DIRS.contains(&name.as_str()) {
             continue;
         }
+        let is_dir = kind == EntryKind::Dir;
         if is_dir && name.starts_with('.') && !HIDDEN_SOURCE_DIRS.contains(&name.as_str()) {
             continue;
         }
         let full = jsp::join(&[dir, &name]);
-        if is_dir {
-            files.extend(walk_dir_reporting(&full, on_read_error));
-        } else if has_scannable_extension(&name) {
-            files.push(full);
+        match kind {
+            EntryKind::Dir => files.extend(walk_dir_within(&full, root, on_read_error)),
+            EntryKind::File if has_scannable_extension(&name) => files.push(full),
+            EntryKind::Symlink
+                if has_scannable_extension(&name) && symlink_stays_inside(&full, root) =>
+            {
+                files.push(full)
+            }
+            _ => {}
         }
     }
     files
+}
+
+/// Whether the symlink at `path` resolves to a regular file inside `root`. No root (it could not be canonicalized)
+/// admits no symlink.
+fn symlink_stays_inside(path: &str, root: Option<&std::path::Path>) -> bool {
+    let Some(root) = root else {
+        return false;
+    };
+    std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(root) && real.is_file())
 }
 
 // ─── Import graph ────────────────────────────────────────────────────────────
@@ -538,6 +581,54 @@ fn dechunk(body: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temp directory removed when the test ends.
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch() -> Scratch {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "impeccable-walk-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Scratch(d)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_files_inside_the_scan_root_are_candidates() {
+        // impeccable#31: a checked-out `leak.css -> <outside>` was read and its matching lines echoed as snippets.
+        use std::os::unix::fs::symlink;
+        let s = scratch();
+        std::fs::create_dir_all(s.0.join("outside")).unwrap();
+        std::fs::write(s.0.join("outside/token.css"), "SECRET-TOKEN").unwrap();
+        let root = s.0.join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.css"), ".a{}").unwrap();
+        symlink(s.0.join("outside/token.css"), root.join("src/leak.css")).unwrap();
+        symlink(root.join("src/app.css"), root.join("src/alias.css")).unwrap(); // in-repo: kept
+        symlink(root.join("no-such.css"), root.join("src/dangling.css")).unwrap();
+        symlink(root.join("src"), root.join("linked-dir.css")).unwrap(); // a directory
+        let made_fifo = std::process::Command::new("mkfifo")
+            .arg(root.join("src/pipe.css"))
+            .status()
+            .is_ok_and(|st| st.success());
+        assert!(
+            made_fifo,
+            "mkfifo is needed: without it the FIFO case would pass unchecked"
+        );
+        let files = walk_dir(&root.to_string_lossy());
+        let names: Vec<String> = files.iter().map(|f| jsp::basename(f)).collect();
+        assert_eq!(names, ["alias.css", "app.css"], "{files:?}");
+    }
 
     #[test]
     fn extensions() {
