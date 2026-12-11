@@ -85,6 +85,73 @@ fn resolve_linked_css_path(file_dir: &str, href: &str) -> String {
     jsp::join(&[file_dir, &rel])
 }
 
+/// The most a linked stylesheet may be. The JS reads any size; a scanned page can link `/dev/zero`, a FIFO or a
+/// multi-gigabyte file, and reading that whole aborts or hangs the detector (impeccable#39). Real stylesheets,
+/// minified framework bundles included, are well under this.
+const MAX_LINKED_STYLESHEET_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The project root a linked stylesheet must stay inside: the nearest directory at or above `file_dir` holding
+/// `package.json` or `.git` (the same stop the root-relative branch uses), else `file_dir` itself.
+fn linked_stylesheet_boundary(file_dir: &str) -> String {
+    let mut dir = file_dir.to_string();
+    loop {
+        if Path::new(&jsp::join(&[&dir, "package.json"])).exists()
+            || Path::new(&jsp::join(&[&dir, ".git"])).exists()
+        {
+            return dir;
+        }
+        let parent = jsp::dirname(&dir);
+        if parent == dir {
+            return file_dir.to_string();
+        }
+        dir = parent;
+    }
+}
+
+/// Why a linked stylesheet was not read.
+enum LinkedStylesheetRefusal {
+    /// Missing, unreadable, not a regular file, or outside the project. One case on purpose: the warning must
+    /// not tell a scanned page which paths outside its project exist (impeccable#38).
+    Unreadable,
+    TooLarge,
+}
+
+/// Read a linked stylesheet only if it resolves, symlinks followed, inside the project root, is a regular file,
+/// and is at most MAX_LINKED_STYLESHEET_BYTES. JS-PARITY: the JS reads any path the href resolves to, at any size.
+fn read_linked_stylesheet(
+    file_dir: &str,
+    css_path: &str,
+) -> Result<Vec<u8>, LinkedStylesheetRefusal> {
+    use std::io::Read;
+    let boundary = std::fs::canonicalize(linked_stylesheet_boundary(file_dir))
+        .map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
+    let target =
+        std::fs::canonicalize(css_path).map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
+    if !target.starts_with(&boundary) {
+        return Err(LinkedStylesheetRefusal::Unreadable);
+    }
+    // Checked BEFORE opening: opening a FIFO for reading blocks until a writer appears.
+    let meta = std::fs::metadata(&target).map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
+    if !meta.is_file() {
+        return Err(LinkedStylesheetRefusal::Unreadable);
+    }
+    if meta.len() > MAX_LINKED_STYLESHEET_BYTES {
+        return Err(LinkedStylesheetRefusal::TooLarge);
+    }
+    // Bounded even if the file grows between the stat and the read.
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(&target)
+        .and_then(|f| {
+            f.take(MAX_LINKED_STYLESHEET_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
+    if bytes.len() as u64 > MAX_LINKED_STYLESHEET_BYTES {
+        return Err(LinkedStylesheetRefusal::TooLarge);
+    }
+    Ok(bytes)
+}
+
 /// JS: css-cascade.mjs#collectStaticCssText(root, fileDir, profile, filePath, modules)
 /// The text of every `<style>` element plus every local `<link rel=stylesheet>`
 /// resolved relative to `file_dir` (query/hash stripped), joined with `\n`.
@@ -114,11 +181,20 @@ pub fn collect_static_css_text(
         let read = profile::step(
             profile,
             Meta::new("preprocess", "inline-linked-stylesheet", file_path).with_detail(href),
-            || std::fs::read(&css_path),
+            || read_linked_stylesheet(&file_dir_str, &css_path),
         );
         match read {
             Ok(bytes) => style_texts.push(String::from_utf8_lossy(&bytes).into_owned()),
-            Err(_) => {
+            Err(LinkedStylesheetRefusal::TooLarge) => {
+                if warned_missing_stylesheets.insert(css_path.clone()) {
+                    if let Some(warn) = warn {
+                        warn(&format!(
+                            "impeccable detect: linked stylesheet {href} is larger than {MAX_LINKED_STYLESHEET_BYTES} bytes and was skipped; color and custom-property rules will be incomplete\n"
+                        ));
+                    }
+                }
+            }
+            Err(LinkedStylesheetRefusal::Unreadable) => {
                 if warned_missing_stylesheets.insert(css_path.clone()) {
                     if let Some(warn) = warn {
                         warn(&format!(
@@ -525,4 +601,118 @@ fn compute_styles(
 /// `STATIC_DEFAULT_STYLE[prop]` lookup re-exported for the adapters.
 pub fn default_value(prop: &str) -> Option<&'static str> {
     static_default_style(prop)
+}
+
+#[cfg(test)]
+mod linked_stylesheet_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A temp directory removed when the test ends.
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    fn scratch() -> Scratch {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "impeccable-linkcss-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Scratch(d)
+    }
+
+    fn css_of(project: &std::path::Path, page_dir: &str, href: &str) -> (String, Vec<String>) {
+        let dir = project.join(page_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let html = format!(
+            r#"<html><head><link rel="stylesheet" href="{href}"></head><body></body></html>"#
+        );
+        let doc = StaticDocument::parse(&html);
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let warn = |m: &str| warnings.borrow_mut().push(m.to_string());
+        let css = collect_static_css_text(&doc, &dir, None, "page.html", Some(&warn));
+        (css, warnings.into_inner())
+    }
+
+    #[test]
+    fn a_relative_href_inside_the_project_is_read() {
+        let root = scratch();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("css")).unwrap();
+        std::fs::write(root.join("css/app.css"), ".a{color:red}").unwrap();
+        let (css, warnings) = css_of(&root, "pages/deep", "../../css/app.css");
+        assert!(css.contains(".a{color:red}"), "{css:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_relative_href_cannot_walk_out_of_the_project() {
+        // impeccable#38: `../../..` used to reach any absolute path, e.g. a token beside the repo.
+        let outer = scratch();
+        std::fs::write(outer.join("secret.css"), "SECRET-TOKEN").unwrap();
+        let root = outer.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let (css, warnings) = css_of(&root, "pages", "../../secret.css");
+        assert!(!css.contains("SECRET-TOKEN"));
+        // Same warning as for a file that does not exist: no existence oracle outside the project.
+        let (_, missing) = css_of(&root, "pages", "../../no-such.css");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings[0].replace("secret.css", "X"),
+            missing[0].replace("no-such.css", "X")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_the_project_cannot_point_out_of_it() {
+        let outer = scratch();
+        std::fs::write(outer.join("secret.css"), "SECRET-TOKEN").unwrap();
+        let root = outer.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(outer.join("secret.css"), root.join("link.css")).unwrap();
+        let (css, _) = css_of(&root, "", "link.css");
+        assert!(!css.contains("SECRET-TOKEN"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_device_or_oversized_file_is_not_read_whole() {
+        // impeccable#39: /dev/zero grew the buffer until the process aborted, and a FIFO blocked the open forever.
+        let root = scratch();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("zero.css")).unwrap();
+        let made_fifo = std::process::Command::new("mkfifo")
+            .arg(root.join("pipe.css"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made_fifo {
+            // Inside the project, so only the regular-file check stands between it and a blocking open.
+            let (css, warnings) = css_of(&root, "", "pipe.css");
+            assert!(css.is_empty() && warnings.len() == 1, "{warnings:?}");
+        }
+        let big = std::fs::File::create(root.join("big.css")).unwrap();
+        big.set_len(MAX_LINKED_STYLESHEET_BYTES + 1).unwrap(); // sparse: no disk used
+        let (css, warnings) = css_of(&root, "", "zero.css");
+        assert!(css.is_empty() && warnings.len() == 1, "{warnings:?}");
+        let (css, warnings) = css_of(&root, "", "big.css");
+        assert!(css.is_empty(), "read {} bytes", css.len());
+        assert!(warnings[0].contains("larger than"), "{warnings:?}");
+    }
 }
