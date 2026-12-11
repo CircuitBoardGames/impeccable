@@ -455,6 +455,13 @@ fn attr_tag_match_starts(content: &str, attr: &str, needle: &str, exact: bool) -
     let mut starts = Vec::new();
     let mut pos = 0usize;
     let is_quote = |b: u8| b == b'"' || b == b'\'';
+    // Linear, not quadratic (impeccable#36). Every tag start between two `>` shares one `tag_end`, and whether a
+    // position q is a matching attribute does not depend on the start. So the first `>` and the greatest matching q
+    // below it are found once per `>`-delimited span and reused: a start s in that span matches iff that q >= s + 2,
+    // which is exactly what the per-start backward scan used to recompute from scratch. `<a<a<a…` with no `>` was
+    // O(n^2) here (deepsec), and the JS regex this mirrors is no better.
+    let mut tag_end_cache: Option<usize> = None;
+    let mut span_best: Option<(usize, Option<(usize, usize)>)> = None; // (tag_end, greatest matching (q, match end))
     while pos < n {
         // Next `<` followed by an ASCII letter.
         let start = match (pos..n)
@@ -463,7 +470,29 @@ fn attr_tag_match_starts(content: &str, attr: &str, needle: &str, exact: bool) -
             Some(s) => s,
             None => break,
         };
-        let tag_end = (start + 1..n).find(|&i| bytes[i] == b'>').unwrap_or(n);
+        // Starts only move forward, so the first `>` after an earlier start is still the first after this one
+        // until this start reaches it.
+        let tag_end = match tag_end_cache {
+            Some(t) if start < t => t,
+            _ => {
+                let t = (start + 1..n).find(|&i| bytes[i] == b'>').unwrap_or(n);
+                tag_end_cache = Some(t);
+                t
+            }
+        };
+        if span_best.is_none_or(|(t, _)| t != tag_end) {
+            span_best = Some((tag_end, None));
+        } else {
+            let best = span_best.and_then(|(_, b)| b);
+            match best {
+                Some((q, end)) if q >= start + 2 => {
+                    starts.push(start);
+                    pos = end.max(start + 1);
+                }
+                _ => pos = start + 1,
+            }
+            continue;
+        }
         // Candidate attribute positions q in (start+1, tag_end], last first
         // (greedy `[^>]*` backtracks from the longest prefix).
         let mut found: Option<usize> = None;
@@ -504,6 +533,7 @@ fn attr_tag_match_starts(content: &str, attr: &str, needle: &str, exact: bool) -
             };
             if ok {
                 found = Some(value_end + 1);
+                span_best = Some((tag_end, Some((q, value_end + 1))));
                 break;
             }
         }
@@ -561,4 +591,134 @@ pub fn selector_hits_landmark(content: &str, selector: &str, ranges: &[(usize, u
     starts
         .into_iter()
         .any(|s| index_in_source_ranges(s, ranges))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The function as it was before impeccable#36, kept as the oracle: the linear rewrite must return exactly
+    // what the quadratic original did, on every input.
+    fn reference_attr_tag_match_starts(
+        content: &str,
+        attr: &str,
+        needle: &str,
+        exact: bool,
+    ) -> Vec<usize> {
+        let bytes = content.as_bytes();
+        let n = bytes.len();
+        let mut starts = Vec::new();
+        let mut pos = 0usize;
+        let is_quote = |b: u8| b == b'"' || b == b'\'';
+        while pos < n {
+            // Next `<` followed by an ASCII letter.
+            let start = match (pos..n)
+                .find(|&i| bytes[i] == b'<' && i + 1 < n && bytes[i + 1].is_ascii_alphabetic())
+            {
+                Some(s) => s,
+                None => break,
+            };
+            let tag_end = (start + 1..n).find(|&i| bytes[i] == b'>').unwrap_or(n);
+            // Candidate attribute positions q in (start+1, tag_end], last first
+            // (greedy `[^>]*` backtracks from the longest prefix).
+            let mut found: Option<usize> = None;
+            let mut q = tag_end;
+            while q > start + 2 {
+                q -= 1;
+                if q + attr.len() > n || is_word_byte(bytes[q - 1]) {
+                    continue;
+                }
+                if !bytes[q..q + attr.len()].eq_ignore_ascii_case(attr.as_bytes()) {
+                    continue;
+                }
+                // `\s*=\s*["']`
+                let mut k = q + attr.len();
+                k += content.len() - k - js::trim_start(&content[k..]).len();
+                if u8_at(content, k) != Some(b'=') {
+                    continue;
+                }
+                k += 1;
+                k += content.len() - k - js::trim_start(&content[k..]).len();
+                if !u8_at(content, k).is_some_and(is_quote) {
+                    continue;
+                }
+                k += 1;
+                let value_start = k;
+                let mut value_end = value_start;
+                while value_end < n && !is_quote(bytes[value_end]) {
+                    value_end += 1;
+                }
+                if value_end >= n {
+                    continue; // no closing quote
+                }
+                let value = &content[value_start..value_end];
+                let ok = if exact {
+                    value.eq_ignore_ascii_case(needle)
+                } else {
+                    value_contains_token(value, needle)
+                };
+                if ok {
+                    found = Some(value_end + 1);
+                    break;
+                }
+            }
+            match found {
+                Some(end) => {
+                    starts.push(start);
+                    pos = end.max(start + 1);
+                }
+                None => pos = start + 1,
+            }
+        }
+        starts
+    }
+
+    #[test]
+    fn attr_tag_match_starts_matches_the_quadratic_original() {
+        // A small alphabet that makes tags, attributes, quotes and `>` collide often.
+        const PARTS: [&str; 12] = [
+            "<a",
+            "<",
+            ">",
+            " id=\"x\"",
+            " id='x'",
+            " class=\"y x z\"",
+            "\"",
+            "'",
+            " ",
+            "x",
+            "id",
+            "=",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 24) as usize;
+            let content: String = (0..len)
+                .map(|_| PARTS[(next() % PARTS.len() as u64) as usize])
+                .collect();
+            for (attr, needle, exact) in [("id", "x", true), ("class", "x", false)] {
+                assert_eq!(
+                    attr_tag_match_starts(&content, attr, needle, exact),
+                    reference_attr_tag_match_starts(&content, attr, needle, exact),
+                    "content {content:?}, attr {attr}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn many_tag_starts_without_a_close_are_linear() {
+        // 400k tag starts and no `>`: about 8e10 byte steps before the fix, which is minutes of CPU.
+        let content = "<a id=\"q\" ".repeat(40_000) + &"<a".repeat(200_000);
+        let t = std::time::Instant::now();
+        let hits = attr_tag_match_starts(&content, "id", "x", true);
+        assert!(hits.is_empty());
+        assert!(t.elapsed().as_secs() < 5, "took {:?}", t.elapsed());
+    }
 }
