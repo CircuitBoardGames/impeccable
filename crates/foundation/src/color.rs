@@ -684,6 +684,8 @@ pub fn parse_color_mix(s: &str) -> Option<Rgba> {
 }
 
 fn parse_color_mix_depth(s: &str, nesting: u32) -> Option<Rgba> {
+    // JS-PARITY: parseColorMix recurses without a bound and returns a colour until the JS stack throws a
+    // RangeError; here a nest deeper than MAX_COLOR_MIX_DEPTH is None. No oracle case nests deeper than 1.
     if nesting > MAX_COLOR_MIX_DEPTH {
         return None;
     }
@@ -1179,6 +1181,20 @@ mod tests {
             None
         );
         assert_eq!(parse_any_color(Some(&nest(20_000))), None);
+        // The public parse_color_mix entry counts too, and so does a nest in the SECOND component.
+        assert_eq!(
+            parse_color_mix(&nest(MAX_COLOR_MIX_DEPTH as usize + 2)),
+            None
+        );
+        let nest_right = |n: usize| {
+            format!(
+                "{}blue{}",
+                "color-mix(in srgb, red, ".repeat(n),
+                ")".repeat(n)
+            )
+        };
+        assert!(parse_any_color(Some(&nest_right(MAX_COLOR_MIX_DEPTH as usize + 1))).is_some());
+        assert_eq!(parse_any_color(Some(&nest_right(20_000))), None);
         assert!(is_no_paint_color_value(None));
     }
 }
