@@ -90,6 +90,11 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
         eprintln(io, "Missing --id");
         return 1;
     };
+    // impeccable#46: the id names the session's directory, so an unsafe one is refused here, as `live accept` does.
+    if crate::paths::safe_session_id(&id).is_err() {
+        eprintln(io, "Invalid --id");
+        return 1;
+    }
     if element_id.is_none() && classes.is_none() && query.is_none() {
         eprintln(io, "Need at least one of: --element-id, --classes, --query");
         return 1;

@@ -156,6 +156,11 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
         eprintln(io, "Missing --id");
         return 1;
     };
+    // impeccable#46: the id names the session's directory, so an unsafe one is refused here, as `live accept` does.
+    if crate::paths::safe_session_id(&id).is_err() {
+        eprintln(io, "Invalid --id");
+        return 1;
+    }
     let Some(position) = position else {
         eprintln(io, "Missing --position (before | after)");
         return 1;

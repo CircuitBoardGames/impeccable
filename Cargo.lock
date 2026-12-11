@@ -698,6 +698,7 @@ dependencies = [
  "impeccable-context",
  "impeccable-core",
  "impeccable-hook",
+ "libc",
  "once_cell",
  "regex",
  "serde",

@@ -2000,22 +2000,160 @@ mod session_id_tests {
         assert_eq!(m.get("id"), Some(&Value::from("abc")));
     }
 
-    #[test]
-    fn a_deferred_accept_with_an_unsafe_id_is_dropped() {
-        // The deferred file sits under a shared tmpdir, so another user can plant entries in it.
-        let t = scratch();
+    /// The deferred file as the user's own legacy JS left it: mode 0600, in a 0700 directory under TMPDIR.
+    #[cfg(unix)]
+    fn deferred(t: &Scratch, body: &str) -> (String, Env, String) {
+        use std::os::unix::fs::PermissionsExt;
         let cwd = s(&t.0.join("proj"));
         std::fs::create_dir_all(&cwd).unwrap();
         let mut env = Env::new();
         env.insert("TMPDIR".into(), s(&t.0.join("tmp")));
         let file = crate::svelte_sessions::deferred_accepts_path(&cwd, &env);
-        std::fs::create_dir_all(jsp::dirname(&file)).unwrap();
-        std::fs::write(
-            &file,
-            r#"{"accepts":[{"id":"../../../victim","variantNum":"1"}]}"#,
-        )
-        .unwrap();
+        let dir = jsp::dirname(&file);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&file, body).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (cwd, env, file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deferred_accept_with_an_unsafe_id_or_variant_is_dropped_and_a_pending_one_kept() {
+        // The deferred file sits under a shared tmpdir, so its entries are not trusted. `variantNum` becomes
+        // `v<N>.svelte` under the session dir, and `jsp::join` resolves `..` in it as in an id.
+        let t = scratch();
+        let (cwd, env, file) = deferred(
+            &t,
+            r#"{"accepts":[{"id":"../../../victim","variantNum":"1"},{"id":"abc","variantNum":"1/../../../../evil/p"},{"id":"abd","variantNum":2}]}"#,
+        );
         let out = crate::svelte_sessions::apply_deferred_svelte_component_accepts(&cwd, &env);
-        assert!(out.to_string().contains("invalid session id"), "{out}");
+        let errors: Vec<&str> = out["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["error"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "invalid session id",
+                "invalid variant",
+                "manifest not found"
+            ],
+            "{out}"
+        );
+        // Only the entry still waiting on its session is written back, through the checked handle.
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            kept,
+            serde_json::json!({"accepts":[{"id":"abd","variantNum":2}]})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deferred_file_that_is_not_the_users_own_is_ignored_and_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        // Each entry here would be dropped, and the emptied file removed, if the file were trusted.
+        const BODY: &str = r#"{"accepts":[{"id":"abd","variantNum":"../x"}]}"#;
+        let ignored = |cwd: &str, env: &Env, what: &str| {
+            let out = crate::svelte_sessions::apply_deferred_svelte_component_accepts(cwd, env);
+            assert!(
+                out.to_string().contains("deferred accepts file ignored"),
+                "{what}: {out}"
+            );
+        };
+        let mode = |p: &str, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+
+        // Writable by others.
+        let t = scratch();
+        let (cwd, env, file) = deferred(&t, BODY);
+        mode(&file, 0o666);
+        ignored(&cwd, &env, "a file others can write");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), BODY);
+
+        // In a directory others can write.
+        let t = scratch();
+        let (cwd, env, file) = deferred(&t, BODY);
+        mode(&jsp::dirname(&file), 0o777);
+        ignored(&cwd, &env, "a directory others can write");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), BODY);
+
+        // A symlink, even to a file of the user's own: the write-back would land on its target.
+        let t = scratch();
+        let (cwd, env, file) = deferred(&t, BODY);
+        let target = s(&t.0.join("bashrc"));
+        std::fs::rename(&file, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        ignored(&cwd, &env, "a symlink");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), BODY);
+        assert!(std::fs::symlink_metadata(&file)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // A hard link: the same file is reachable by a name somewhere else.
+        let t = scratch();
+        let (cwd, env, file) = deferred(&t, BODY);
+        let other = s(&t.0.join("other"));
+        std::fs::hard_link(&file, &other).unwrap();
+        ignored(&cwd, &env, "a hard link");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), BODY);
+
+        // Control: the same file, the user's own, is read and its dropped entry removes it.
+        let t = scratch();
+        let (cwd, env, file) = deferred(&t, BODY);
+        let out = crate::svelte_sessions::apply_deferred_svelte_component_accepts(&cwd, &env);
+        assert!(out.to_string().contains("invalid variant"), "{out}");
+        assert!(!std::path::Path::new(&file).exists());
+    }
+
+    #[test]
+    fn a_legacy_manifest_is_found_only_if_it_carries_the_id() {
+        let t = scratch();
+        let cwd = s(&t.0.join("proj"));
+        let dir = jsp::join(&[&cwd, LEGACY_SVELTE_COMPONENT_ROOT, "abc"]);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(jsp::join(&[&dir, "manifest.json"]), r#"{"id":"zzz"}"#).unwrap();
+        assert!(find_svelte_component_manifest("abc", &cwd)
+            .unwrap()
+            .is_none());
+        std::fs::write(jsp::join(&[&dir, "manifest.json"]), r#"{"id":"abc"}"#).unwrap();
+        assert!(find_svelte_component_manifest("abc", &cwd)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn wrap_and_insert_refuse_an_unsafe_id() {
+        // Every unsafe id would otherwise share the one fallback session directory.
+        let t = scratch();
+        let run = |cmd: fn(&[String], &mut impeccable_common::Io) -> i32, id: &str| {
+            let (mut io, captured) = impeccable_common::Io::captured("", t.0.clone(), Env::new());
+            let argv: Vec<String> = ["--id", id, "--position", "after", "--element-id", "x"]
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+            cmd(&argv, &mut io);
+            drop(io);
+            let err = String::from_utf8_lossy(&captured.stderr.borrow()).into_owned();
+            err
+        };
+        for (name, cmd) in [
+            (
+                "wrap",
+                crate::live_wrap::run as fn(&[String], &mut impeccable_common::Io) -> i32,
+            ),
+            ("insert", crate::live_insert::run),
+        ] {
+            assert!(run(cmd, "../x").contains("Invalid --id"), "{name}");
+            assert!(
+                !run(cmd, "abc").contains("Invalid --id"),
+                "{name}: a safe id is refused"
+            );
+        }
     }
 }
