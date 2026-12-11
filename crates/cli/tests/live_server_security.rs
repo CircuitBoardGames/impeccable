@@ -46,6 +46,17 @@ fn http(port: u16, method: &str, target: &str, body: Option<&str>) -> (u16, Stri
     (status, body)
 }
 
+/// A bare request with the given Host header: its status code.
+fn status_with_host(port: u16, host: &str, method: &str, target: &str) -> u16 {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let req = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+}
+
 fn wait_for(p: &Path, secs: u64) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     while !p.exists() && std::time::Instant::now() < deadline {
@@ -126,6 +137,13 @@ fn live_server_source_ignores_and_poller_fields() {
         std::os::unix::fs::symlink(dir.join("missing-target.txt"), dir.join("broken.txt")).unwrap();
         let (st, _) = http(port, "GET", &format!("/source?token={}&path=broken.txt", token), None);
         assert_eq!(st, 404);
+
+        // A Host that is not a loopback hostname is a DNS-rebinding page: 403 before any route,
+        // preflights included (deepsec impeccable#43). A loopback Host on any port still answers.
+        for (method, target) in [("GET", "/health"), ("OPTIONS", "/poll")] {
+            assert_eq!(status_with_host(port, &format!("evil.example:{port}"), method, target), 403, "{method} {target}");
+            assert_ne!(status_with_host(port, &format!("localhost:{port}"), method, target), 403, "{method} {target}");
+        }
 
         // /live.js carries the project detector waivers and the resolver
         // part (#639).

@@ -538,10 +538,21 @@ fn is_loopback_host(host: &str) -> bool {
     let host = host.trim().to_ascii_lowercase();
     let name = match host.strip_prefix('[') {
         Some(rest) => match rest.split_once(']') {
-            Some((addr, port)) if port.is_empty() || port.starts_with(':') => format!("[{addr}]"),
+            Some((addr, port))
+                if port.is_empty()
+                    || port
+                        .strip_prefix(':')
+                        .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                format!("[{addr}]")
+            }
             _ => return false,
         },
-        None => host.split(':').next().unwrap_or("").to_string(),
+        None => match host.split_once(':') {
+            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name.to_string(),
+            Some(_) => return false,
+            None => host,
+        },
     };
     matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
@@ -3041,6 +3052,9 @@ mod host_tests {
             "127.0.0.1.nip.io:8400",
             "[::1]evil:8400",
             "[::2]:8400",
+            "localhost:80@evil.example",
+            "localhost:evil.example",
+            "[::1]:evil",
             "",
         ] {
             assert!(!is_loopback_host(bad), "{bad}");
