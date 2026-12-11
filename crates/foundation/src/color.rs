@@ -653,7 +653,7 @@ struct MixComponent {
     pct: Option<f64>,
 }
 
-fn parse_mix_component(component: &str) -> Option<MixComponent> {
+fn parse_mix_component(component: &str, nesting: u32) -> Option<MixComponent> {
     let mut pct = None;
     let mut color_str = component;
     if let Some(m) = PCT_TRAIL.captures(component) {
@@ -666,13 +666,27 @@ fn parse_mix_component(component: &str) -> Option<MixComponent> {
     let color = if TRANSPARENT_RE.is_match(color_str) {
         Some(Rgba::new(0.0, 0.0, 0.0, 0.0))
     } else {
-        parse_any_color(Some(color_str))
+        parse_any_color_depth(Some(color_str), nesting + 1)
     };
     color.map(|color| MixComponent { color, pct })
 }
 
+/// How deep `color-mix()` may nest inside `color-mix()`. parse_any_color -> parse_color_mix ->
+/// parse_mix_component -> parse_any_color is one stack cycle per level, and a stack overflow in the native
+/// binary is an uncatchable abort of the whole scan (impeccable#34); JS throws a catchable RangeError there.
+/// Past this the value is not a colour we read, like any other unparseable value. Matches the cap on
+/// resolve_var_refs_depth (crates/core/src/checks/css_scan.rs).
+const MAX_COLOR_MIX_DEPTH: u32 = 8;
+
 /// JS `parseColorMix(str)`.
 pub fn parse_color_mix(s: &str) -> Option<Rgba> {
+    parse_color_mix_depth(s, 0)
+}
+
+fn parse_color_mix_depth(s: &str, nesting: u32) -> Option<Rgba> {
+    if nesting > MAX_COLOR_MIX_DEPTH {
+        return None;
+    }
     if !COLOR_MIX_HEAD.is_match(js::trim(s)) {
         return None;
     }
@@ -698,8 +712,8 @@ pub fn parse_color_mix(s: &str) -> Option<Rgba> {
     if args.len() != 3 || !IN_SPACE.is_match(&args[0]) {
         return None;
     }
-    let c1 = parse_mix_component(&args[1])?;
-    let c2 = parse_mix_component(&args[2])?;
+    let c1 = parse_mix_component(&args[1], nesting)?;
+    let c2 = parse_mix_component(&args[2], nesting)?;
     let (p1, p2) = match (c1.pct, c2.pct) {
         (None, None) => (50.0, 50.0),
         (None, Some(p2)) => (100.0 - p2, p2),
@@ -861,6 +875,10 @@ fn alpha_from(num: &str, pct: Option<&str>) -> f64 {
 
 /// JS `parseAnyColor(s)`.
 pub fn parse_any_color(s: Option<&str>) -> Option<Rgba> {
+    parse_any_color_depth(s, 0)
+}
+
+fn parse_any_color_depth(s: Option<&str>, nesting: u32) -> Option<Rgba> {
     let s = s?;
     if s.is_empty() {
         return None;
@@ -870,7 +888,7 @@ pub fn parse_any_color(s: Option<&str>) -> Option<Rgba> {
         return None;
     }
     if COLOR_MIX_HEAD.is_match(str_) {
-        return parse_color_mix(str_);
+        return parse_color_mix_depth(str_, nesting);
     }
     if let Some(m) = caps(&ANY_RGB, str_) {
         let mut c = Rgba::new(
@@ -1144,6 +1162,23 @@ mod tests {
             vec!["a", "b(c, d)", "e"]
         );
         assert_eq!(parse_any_color(Some("Constructor")), None);
+
+        // impeccable#34: nesting is capped, not followed down the stack. Thousands of levels used to overflow the
+        // stack and abort the process; a shallow nest still parses.
+        let nest = |n: usize| {
+            format!(
+                "{}red{}",
+                "color-mix(in srgb, ".repeat(n),
+                ", blue)".repeat(n)
+            )
+        };
+        assert!(parse_any_color(Some(&nest(3))).is_some());
+        assert!(parse_any_color(Some(&nest(MAX_COLOR_MIX_DEPTH as usize + 1))).is_some());
+        assert_eq!(
+            parse_any_color(Some(&nest(MAX_COLOR_MIX_DEPTH as usize + 2))),
+            None
+        );
+        assert_eq!(parse_any_color(Some(&nest(20_000))), None);
         assert!(is_no_paint_color_value(None));
     }
 }
