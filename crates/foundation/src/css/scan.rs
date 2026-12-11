@@ -456,12 +456,14 @@ fn attr_tag_match_starts(content: &str, attr: &str, needle: &str, exact: bool) -
     let mut pos = 0usize;
     let is_quote = |b: u8| b == b'"' || b == b'\'';
     // Linear, not quadratic (impeccable#36). Every tag start between two `>` shares one `tag_end`, and whether a
-    // position q is a matching attribute does not depend on the start. So the first `>` and the greatest matching q
-    // below it are found once per `>`-delimited span and reused: a start s in that span matches iff that q >= s + 2,
-    // which is exactly what the per-start backward scan used to recompute from scratch. `<a<a<a…` with no `>` was
-    // O(n^2) here (deepsec), and the JS regex this mirrors is no better.
+    // position q is a matching attribute does not depend on the start. So a span's backward scan, run for its
+    // FIRST start, already finds the greatest matching q in the span. If there is one, that start matches and pos
+    // jumps past q, so no later start in the span can match; if there is none, a later start (a narrower range)
+    // cannot match either. Every later start in an already-scanned span therefore fails without a scan, which is
+    // what the per-start scan used to recompute from scratch. `<a<a<a…` with no `>` was O(n^2) here (deepsec), and
+    // the JS regex this mirrors is no better.
     let mut tag_end_cache: Option<usize> = None;
-    let mut span_best: Option<(usize, Option<(usize, usize)>)> = None; // (tag_end, greatest matching (q, match end))
+    let mut scanned_span: Option<usize> = None; // the tag_end of the span whose backward scan has run
     while pos < n {
         // Next `<` followed by an ASCII letter.
         let start = match (pos..n)
@@ -480,19 +482,11 @@ fn attr_tag_match_starts(content: &str, attr: &str, needle: &str, exact: bool) -
                 t
             }
         };
-        if span_best.is_none_or(|(t, _)| t != tag_end) {
-            span_best = Some((tag_end, None));
-        } else {
-            let best = span_best.and_then(|(_, b)| b);
-            match best {
-                Some((q, end)) if q >= start + 2 => {
-                    starts.push(start);
-                    pos = end.max(start + 1);
-                }
-                _ => pos = start + 1,
-            }
+        if scanned_span == Some(tag_end) {
+            pos = start + 1;
             continue;
         }
+        scanned_span = Some(tag_end);
         // Candidate attribute positions q in (start+1, tag_end], last first
         // (greedy `[^>]*` backtracks from the longest prefix).
         let mut found: Option<usize> = None;
@@ -533,7 +527,6 @@ fn attr_tag_match_starts(content: &str, attr: &str, needle: &str, exact: bool) -
             };
             if ok {
                 found = Some(value_end + 1);
-                span_best = Some((tag_end, Some((q, value_end + 1))));
                 break;
             }
         }
@@ -676,7 +669,13 @@ mod tests {
     #[test]
     fn attr_tag_match_starts_matches_the_quadratic_original() {
         // A small alphabet that makes tags, attributes, quotes and `>` collide often.
-        const PARTS: [&str; 12] = [
+        // Also `>` inside a value, uppercase, NBSP and multi-byte text (review of 7775305).
+        const PARTS: [&str; 17] = [
+            " id=\"x>\"",
+            " ID='X'",
+            "\u{a0}",
+            "é",
+            "<B",
             "<a",
             "<",
             ">",
@@ -714,8 +713,10 @@ mod tests {
 
     #[test]
     fn many_tag_starts_without_a_close_are_linear() {
-        // 400k tag starts and no `>`: about 8e10 byte steps before the fix, which is minutes of CPU.
-        let content = "<a id=\"q\" ".repeat(40_000) + &"<a".repeat(200_000);
+        // 100k tag starts in 260 KB and no `>`. The linear scan takes milliseconds. The quadratic original takes
+        // seconds in a release build and over 2.5 minutes in a debug test build (measured), so a regression shows
+        // as this test running for minutes and then failing the bound.
+        let content = "<a id=\"q\" ".repeat(20_000) + &"<a".repeat(80_000);
         let t = std::time::Instant::now();
         let hits = attr_tag_match_starts(&content, "id", "x", true);
         assert!(hits.is_empty());
