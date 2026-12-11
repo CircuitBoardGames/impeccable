@@ -2000,7 +2000,9 @@ mod session_id_tests {
         assert_eq!(m.get("id"), Some(&Value::from("abc")));
     }
 
-    /// The deferred file as the user's own legacy JS left it: mode 0600, in a 0700 directory under TMPDIR.
+    /// A deferred file of the user's own, mode 0600 in a 0700 directory under TMPDIR. (No released code ever wrote
+    /// one: the legacy JS `writeDeferredAccept` had no caller. Its default modes are covered below.) The owner check
+    /// is not tested here: that needs a second uid.
     #[cfg(unix)]
     fn deferred(t: &Scratch, body: &str) -> (String, Env, String) {
         use std::os::unix::fs::PermissionsExt;
@@ -2055,7 +2057,7 @@ mod session_id_tests {
     #[test]
     fn a_deferred_file_that_is_not_the_users_own_is_ignored_and_left_alone() {
         use std::os::unix::fs::PermissionsExt;
-        // Each entry here would be dropped, and the emptied file removed, if the file were trusted.
+        // Each entry here would be dropped, and the file emptied, if the file were trusted.
         const BODY: &str = r#"{"accepts":[{"id":"abd","variantNum":"../x"}]}"#;
         let ignored = |cwd: &str, env: &Env, what: &str| {
             let out = crate::svelte_sessions::apply_deferred_svelte_component_accepts(cwd, env);
@@ -2068,19 +2070,29 @@ mod session_id_tests {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
         };
 
-        // Writable by others.
-        let t = scratch();
-        let (cwd, env, file) = deferred(&t, BODY);
-        mode(&file, 0o666);
-        ignored(&cwd, &env, "a file others can write");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), BODY);
+        // Writable by others, or by the group (umask 002): either could have planted the entries.
+        for (m, what) in [
+            (0o666, "a file others can write"),
+            (0o664, "a file the group can write"),
+        ] {
+            let t = scratch();
+            let (cwd, env, file) = deferred(&t, BODY);
+            mode(&file, m);
+            ignored(&cwd, &env, what);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), BODY);
+        }
 
-        // In a directory others can write.
-        let t = scratch();
-        let (cwd, env, file) = deferred(&t, BODY);
-        mode(&jsp::dirname(&file), 0o777);
-        ignored(&cwd, &env, "a directory others can write");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), BODY);
+        // In a directory others, or the group, can write.
+        for (m, what) in [
+            (0o777, "a directory others can write"),
+            (0o775, "a directory the group can write"),
+        ] {
+            let t = scratch();
+            let (cwd, env, file) = deferred(&t, BODY);
+            mode(&jsp::dirname(&file), m);
+            ignored(&cwd, &env, what);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), BODY);
+        }
 
         // A symlink, even to a file of the user's own: the write-back would land on its target.
         let t = scratch();
@@ -2103,12 +2115,20 @@ mod session_id_tests {
         ignored(&cwd, &env, "a hard link");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), BODY);
 
-        // Control: the same file, the user's own, is read and its dropped entry removes it.
-        let t = scratch();
-        let (cwd, env, file) = deferred(&t, BODY);
-        let out = crate::svelte_sessions::apply_deferred_svelte_component_accepts(&cwd, &env);
-        assert!(out.to_string().contains("invalid variant"), "{out}");
-        assert!(!std::path::Path::new(&file).exists());
+        // Controls: the same file, the user's own, is read, and its dropped entry leaves it empty. Once with the
+        // test's 0600/0700 and once with the umask-022 defaults, 0644 in 0755.
+        for (fm, dm) in [(0o600, 0o700), (0o644, 0o755)] {
+            let t = scratch();
+            let (cwd, env, file) = deferred(&t, BODY);
+            mode(&file, fm);
+            mode(&jsp::dirname(&file), dm);
+            let out = crate::svelte_sessions::apply_deferred_svelte_component_accepts(&cwd, &env);
+            assert!(
+                out.to_string().contains("invalid variant"),
+                "{fm:o}/{dm:o}: {out}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "", "{fm:o}/{dm:o}");
+        }
     }
 
     #[test]

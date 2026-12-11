@@ -178,17 +178,15 @@ pub fn apply_deferred_svelte_component_accepts(cwd: &str, env: &Env) -> Value {
             }
         }
     }
-    // Through the checked handle, never by path again: the path can name another file by now.
-    let _ = handle.set_len(0).and_then(|_| handle.rewind());
-    if !remaining.is_empty() {
+    // Through the checked handle, never by path again: the path can name another file by now. So an emptied file
+    // is left in place, not removed by that path. Nothing is written unless the truncate and rewind both worked,
+    // or the new list would land after the old one.
+    if handle.set_len(0).and_then(|_| handle.rewind()).is_ok() && !remaining.is_empty() {
         let _ = write!(
             handle,
             "{}\n",
             crate::util::json_pretty(&json!({ "accepts": remaining }))
         );
-    } else {
-        // Emptied first, so a remove that reaches another directory's file of this name took nothing of ours.
-        let _ = std::fs::remove_file(&file);
     }
     summarize(results)
 }
