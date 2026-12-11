@@ -74,6 +74,28 @@ pub fn js_string(v: &Value) -> String {
     impeccable_detect::util::js_string(v)
 }
 
+/// impeccable#37: whether `path`, a project-local config or manifest file joined onto `cwd`, may be read or written.
+/// Those paths can be committed, so a symlink there is the checkout author's: `.cursor/hooks.json ->
+/// ~/.ssh/id_ed25519` was copied into a repo-local `.bak` and then overwritten, and a symlinked `.cursor/` sent
+/// both outside the project. Refused: a path that exists as anything but a regular file (a symlink, a FIFO, a
+/// directory), and one whose nearest existing ancestor does not resolve inside `cwd`.
+pub fn project_file_ok(cwd: &str, path: &str) -> bool {
+    let Ok(root) = std::fs::canonicalize(cwd) else {
+        return false;
+    };
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
+        return false;
+    }
+    let mut dir = std::path::Path::new(path).parent();
+    while let Some(d) = dir {
+        if std::fs::symlink_metadata(d).is_ok() {
+            return std::fs::canonicalize(d).is_ok_and(|real| real.starts_with(&root));
+        }
+        dir = d.parent();
+    }
+    false
+}
+
 /// `fs.existsSync`.
 pub fn exists(p: &str) -> bool {
     std::path::Path::new(p).exists()

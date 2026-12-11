@@ -704,9 +704,13 @@ pub fn persist_cache(rt: &Runtime, cwd: &str, cache: &Cache) -> bool {
         cache.insert("sessions".into(), Value::Object(next));
     }
     let target = get_cache_path(cwd);
-    // impeccable#37: a committed `.impeccable/hook.cache.json` symlink would have the cache written through it. The
-    // cache may live outside the project (IMPECCABLE_CACHE_ROOT), so only the file itself is checked.
-    if std::fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_file()) {
+    // impeccable#37: a committed `.impeccable/hook.cache.json` symlink, or a symlinked `.impeccable/`, would have the
+    // cache written outside the project. Under IMPECCABLE_CACHE_ROOT the cache lives outside by design, so there only
+    // the file itself is checked.
+    let project_local = hook_state_dir(cwd) == jsp::join(&[cwd, ".impeccable"]);
+    if project_local && !crate::util::project_file_ok(cwd, &target)
+        || std::fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_file())
+    {
         return false;
     }
     ensure_hook_git_excludes(rt, cwd);

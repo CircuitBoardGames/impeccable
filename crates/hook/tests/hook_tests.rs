@@ -2371,7 +2371,10 @@ fn admin_reset_and_config_writes_do_not_follow_symlinks() {
     std::fs::create_dir_all(src.0.join(".cursor/skills/impeccable")).unwrap();
     let (_, _, code) = admin_run(&rt(&src.path()), &["on"]);
     assert_eq!(code, 0);
-    let manifest = src.read(".cursor/hooks.json");
+    // A foreign entry beside the impeccable one, so the prune would rewrite the file rather than delete the link.
+    let mut parsed: Value = serde_json::from_str(&src.read(".cursor/hooks.json")).unwrap();
+    parsed["hooks"]["beforeSubmitPrompt"] = json!([{"command": "echo keep"}]);
+    let manifest = format!("{}\n", serde_json::to_string_pretty(&parsed).unwrap());
     let outside = Tmp::new();
     let target = outside.write("hooks.json", &manifest);
     let t = Tmp::new();
@@ -2379,6 +2382,7 @@ fn admin_reset_and_config_writes_do_not_follow_symlinks() {
     std::os::unix::fs::symlink(&target, t.0.join(".cursor/hooks.json")).unwrap();
     admin_run(&rt(&t.path()), &["reset"]);
     assert_eq!(outside.read("hooks.json"), manifest);
+    assert!(std::fs::symlink_metadata(t.0.join(".cursor/hooks.json")).is_ok());
 
     // A symlinked local config: `on` must neither read it nor write through it.
     let conf = outside.write("conf.json", "{\"secret\":\"S\"}");
@@ -2401,7 +2405,66 @@ fn the_hook_cache_is_not_written_through_a_symlink() {
     std::os::unix::fs::symlink(&target, t.0.join(".impeccable/hook.cache.json")).unwrap();
     let cwd = t.path();
     let r = rt(&cwd);
+    assert_eq!(
+        get_cache_path(&cwd),
+        jsp::join(&[&cwd, ".impeccable", "hook.cache.json"]),
+        "unset IMPECCABLE_CACHE_ROOT to run this test: the cache must be project-local"
+    );
     let cache = read_cache(&cwd);
     assert!(!persist_cache(&r, &cwd, &cache));
     assert_eq!(outside.read("victim"), "VICTIM");
+    // A symlinked `.impeccable/` must not have the cache written into the directory it points at.
+    let t = Tmp::new();
+    std::os::unix::fs::symlink(&outside.0, t.0.join(".impeccable")).unwrap();
+    let cwd = t.path();
+    let cache = read_cache(&cwd);
+    assert!(!persist_cache(&rt(&cwd), &cwd, &cache));
+    assert!(!outside.exists("hook.cache.json"));
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_on_repairs_the_other_providers_when_one_is_refused() {
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    let key = outside.write("id_key", "PRIVATE-KEY");
+    for skill in [".cursor/skills/impeccable", ".agents/skills/impeccable"] {
+        std::fs::create_dir_all(t.0.join(skill)).unwrap();
+    }
+    // `.agents` (`.codex/hooks.json`) is repaired before `.cursor`, so refusing it must not stop `.cursor`.
+    std::fs::create_dir_all(t.0.join(".codex")).unwrap();
+    std::os::unix::fs::symlink(&key, t.0.join(".codex/hooks.json")).unwrap();
+    let (out, err, code) = admin_run(&rt(&t.path()), &["on"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(
+        err.contains("refusing") && err.contains(".codex/hooks.json"),
+        "{err}"
+    );
+    assert!(t.exists(".cursor/hooks.json"), "{out}{err}");
+    assert_eq!(outside.read("id_key"), "PRIVATE-KEY");
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_on_sees_the_hook_in_a_symlinked_shared_settings_file() {
+    // A shared `.claude/settings.json` symlinked in on purpose already carries the hook: it must not be installed a
+    // second time into the local file.
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    let shared = outside.write(
+        "settings.json",
+        r#"{"hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"node \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/hook.mjs\""}]}]}}"#,
+    );
+    std::fs::create_dir_all(t.0.join(".claude/skills/impeccable")).unwrap();
+    std::os::unix::fs::symlink(&shared, t.0.join(".claude/settings.json")).unwrap();
+    let (out, err, code) = admin_run(&rt(&t.path()), &["on"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.ends_with("Hook manifests already installed for: .claude.\n"),
+        "{out}"
+    );
+    assert!(
+        !t.exists(".claude/settings.local.json")
+            || !t.read(".claude/settings.local.json").contains("hooks")
+    );
 }

@@ -14,7 +14,9 @@ use impeccable_core::js;
 use serde_json::{Map, Value};
 
 use crate::hook_lib::*;
-use crate::util::{exists, iso_now, js_str_cmp, js_string, json_pretty, jsp, obj_field, safe_read};
+use crate::util::{
+    exists, iso_now, js_str_cmp, js_string, json_pretty, jsp, obj_field, project_file_ok, safe_read,
+};
 
 const ACTIONS: &[&str] = &[
     "status",
@@ -224,28 +226,6 @@ const HOOK_MANIFEST_TARGETS: &[ManifestTarget] = &[
         manifest: github_manifest,
     },
 ];
-
-/// impeccable#37: whether `path`, a project-local config or manifest file joined onto `cwd`, may be read or written.
-/// Those paths can be committed, so a symlink there is the checkout author's: `.cursor/hooks.json ->
-/// ~/.ssh/id_ed25519` was copied into a repo-local `.bak` and then overwritten, and a symlinked `.cursor/` sent
-/// both outside the project. Refused: a path that exists as anything but a regular file (a symlink, a FIFO, a
-/// directory), and one whose nearest existing ancestor does not resolve inside `cwd`.
-fn project_file_ok(cwd: &str, path: &str) -> bool {
-    let Ok(root) = std::fs::canonicalize(cwd) else {
-        return false;
-    };
-    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
-        return false;
-    }
-    let mut dir = std::path::Path::new(path).parent();
-    while let Some(d) = dir {
-        if std::fs::symlink_metadata(d).is_ok() {
-            return std::fs::canonicalize(d).is_ok_and(|real| real.starts_with(&root));
-        }
-        dir = d.parent();
-    }
-    false
-}
 
 fn refused(path: &str) -> String {
     format!("refusing {path}: it is a symlink or not a regular file, or its directory resolves outside the project")
@@ -712,6 +692,11 @@ fn set_enabled(rt: &Runtime, cwd: &str, value: bool) -> Result<String, String> {
             names.join(", ")
         ));
     }
+    if !repaired.refused.is_empty() {
+        let refusals: Vec<String> = repaired.refused.iter().map(|p| refused(p)).collect();
+        parts.push(format!("{}.", refusals.join("; ")));
+        return Err(parts.join(" "));
+    }
     Ok(parts.join(" "))
 }
 
@@ -719,6 +704,8 @@ struct Repaired {
     written: Vec<String>,
     already: Vec<String>,
     backups: Vec<String>,
+    /// Manifest paths refused by project_file_ok (impeccable#37); the other providers are still repaired.
+    refused: Vec<String>,
 }
 
 /// JS: repairHookManifests(cwd)
@@ -727,6 +714,7 @@ fn repair_hook_manifests(cwd: &str) -> Result<Repaired, String> {
         written: vec![],
         already: vec![],
         backups: vec![],
+        refused: vec![],
     };
     for target in HOOK_MANIFEST_TARGETS {
         if !exists(&jsp::join(&[cwd, target.skill_rel])) {
@@ -735,10 +723,13 @@ fn repair_hook_manifests(cwd: &str) -> Result<Repaired, String> {
         let dest = jsp::join(&[cwd, target.dest_rel]);
         let shared_dest = target.shared_dest_rel.map(|s| jsp::join(&[cwd, s]));
         if !project_file_ok(cwd, &dest) {
-            return Err(refused(&dest));
+            result.refused.push(dest);
+            continue;
         }
         if let Some(sd) = &shared_dest {
-            if file_has_impeccable_hook_marker(cwd, sd) {
+            // Only a yes/no is learned here, so a shared settings file symlinked in on purpose (dotfiles, shared
+            // worktrees) still counts, and the hook is not installed a second time into the local file.
+            if json_file_has_impeccable_hook_marker(sd) {
                 prune_impeccable_hook_from_manifest(cwd, &dest)?;
                 result.already.push(target.provider.to_string());
                 continue;
@@ -752,7 +743,8 @@ fn repair_hook_manifests(cwd: &str) -> Result<Repaired, String> {
                 None => {
                     let backup = format!("{dest}.bak");
                     if !project_file_ok(cwd, &backup) {
-                        return Err(refused(&backup));
+                        result.refused.push(backup);
+                        continue;
                     }
                     std::fs::copy(&dest, &backup).map_err(|e| e.to_string())?;
                     result.backups.push(backup);
@@ -826,7 +818,12 @@ fn merge_hook_manifests(existing: &Value, fresh: &Value) -> Value {
 
 /// JS: fileHasImpeccableHookMarker(filePath)
 fn file_has_impeccable_hook_marker(cwd: &str, path: &str) -> bool {
-    if !exists(path) || !project_file_ok(cwd, path) {
+    project_file_ok(cwd, path) && json_file_has_impeccable_hook_marker(path)
+}
+
+/// `file_has_impeccable_hook_marker` without the project check, for a regular file reached through any symlink.
+fn json_file_has_impeccable_hook_marker(path: &str) -> bool {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return false;
     }
     let Some(parsed) = safe_read(path).and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
