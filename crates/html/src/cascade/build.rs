@@ -39,7 +39,9 @@ static REMOTE_HREF_RE: Lazy<Regex> =
 /// Cache-busting (styles.css?v=3) and root-relative (/static/app.css) hrefs
 /// must not resolve as OS-absolute paths; otherwise the whole stylesheet is
 /// invisible to every element-level check.
-fn resolve_linked_css_path(file_dir: &str, href: &str) -> String {
+/// `boundary` (impeccable#38) is the directory the root-relative search must not climb above, so the search can
+/// never find, and the warning never name, a file outside the project.
+fn resolve_linked_css_path(file_dir: &str, href: &str, boundary: &str) -> String {
     let stripped = href.split(['?', '#']).next().unwrap_or("");
     let root_relative = stripped.starts_with('/') && !stripped.starts_with("//");
     if !root_relative {
@@ -75,7 +77,8 @@ fn resolve_linked_css_path(file_dir: &str, href: &str) -> String {
             return candidate;
         }
         // Stop at the project root so a coincidental ~/static/app.css cannot win.
-        if Path::new(&jsp::join(&[&dir, "package.json"])).exists()
+        if dir == boundary
+            || Path::new(&jsp::join(&[&dir, "package.json"])).exists()
             || Path::new(&jsp::join(&[&dir, ".git"])).exists()
         {
             break;
@@ -90,22 +93,27 @@ fn resolve_linked_css_path(file_dir: &str, href: &str) -> String {
 /// minified framework bundles included, are well under this.
 const MAX_LINKED_STYLESHEET_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The project root a linked stylesheet must stay inside: the nearest directory at or above `file_dir` holding
-/// `package.json` or `.git` (the same stop the root-relative branch uses), else `file_dir` itself.
-fn linked_stylesheet_boundary(file_dir: &str) -> String {
-    let mut dir = file_dir.to_string();
-    loop {
-        if Path::new(&jsp::join(&[&dir, "package.json"])).exists()
-            || Path::new(&jsp::join(&[&dir, ".git"])).exists()
-        {
-            return dir;
+/// The project root a linked stylesheet must stay inside (impeccable#38), for an already-canonical `dir`: the
+/// HIGHEST ancestor holding `.git` (the repository, so a monorepo page can link a sibling package), else the nearest
+/// holding `package.json`, else `dir` itself. The walk never reaches `$HOME` or `/`: a downloaded site with no marker
+/// of its own must not inherit a dotfiles repo at `~/.git` or a stray `/package.json`, which would make the whole home
+/// directory or disk readable.
+fn linked_stylesheet_boundary(dir: &Path) -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+    let mut highest_git: Option<&Path> = None;
+    let mut nearest_package: Option<&Path> = None;
+    for ancestor in dir.ancestors() {
+        if ancestor.parent().is_none() || Some(ancestor) == home.as_deref() {
+            break;
         }
-        let parent = jsp::dirname(&dir);
-        if parent == dir {
-            return file_dir.to_string();
+        if ancestor.join(".git").exists() {
+            highest_git = Some(ancestor);
         }
-        dir = parent;
+        if nearest_package.is_none() && ancestor.join("package.json").exists() {
+            nearest_package = Some(ancestor);
+        }
     }
+    highest_git.or(nearest_package).unwrap_or(dir).to_path_buf()
 }
 
 /// Why a linked stylesheet was not read.
@@ -119,15 +127,13 @@ enum LinkedStylesheetRefusal {
 /// Read a linked stylesheet only if it resolves, symlinks followed, inside the project root, is a regular file,
 /// and is at most MAX_LINKED_STYLESHEET_BYTES. JS-PARITY: the JS reads any path the href resolves to, at any size.
 fn read_linked_stylesheet(
-    file_dir: &str,
+    boundary: &Path,
     css_path: &str,
 ) -> Result<Vec<u8>, LinkedStylesheetRefusal> {
     use std::io::Read;
-    let boundary = std::fs::canonicalize(linked_stylesheet_boundary(file_dir))
-        .map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
     let target =
         std::fs::canonicalize(css_path).map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
-    if !target.starts_with(&boundary) {
+    if !target.starts_with(boundary) {
         return Err(LinkedStylesheetRefusal::Unreadable);
     }
     // Checked BEFORE opening: opening a FIFO for reading blocks until a writer appears.
@@ -170,18 +176,23 @@ pub fn collect_static_css_text(
     for style_el in doc.query_selector_all("style") {
         style_texts.push(style_el.text_content());
     }
+    // Canonical first: a `..` in file_dir (a hook or library caller passes it through) must not make the boundary
+    // walk land on a directory that is not an ancestor of the page (review of impeccable#38).
+    let file_dir = std::fs::canonicalize(file_dir).unwrap_or_else(|_| file_dir.to_path_buf());
     let file_dir_str = file_dir.to_string_lossy().into_owned();
+    let boundary = linked_stylesheet_boundary(&file_dir);
+    let boundary_str = boundary.to_string_lossy().into_owned();
     for link in doc.query_selector_all("link") {
         let rel = link.get_attribute("rel").unwrap_or("");
         let href = link.get_attribute("href").unwrap_or("");
         if !STYLESHEET_REL_RE.is_match(rel) || href.is_empty() || REMOTE_HREF_RE.is_match(href) {
             continue;
         }
-        let css_path = resolve_linked_css_path(&file_dir_str, href);
+        let css_path = resolve_linked_css_path(&file_dir_str, href, &boundary_str);
         let read = profile::step(
             profile,
             Meta::new("preprocess", "inline-linked-stylesheet", file_path).with_detail(href),
-            || read_linked_stylesheet(&file_dir_str, &css_path),
+            || read_linked_stylesheet(&boundary, &css_path),
         );
         match read {
             Ok(bytes) => style_texts.push(String::from_utf8_lossy(&bytes).into_owned()),
@@ -694,6 +705,11 @@ mod linked_stylesheet_tests {
     #[test]
     fn a_device_or_oversized_file_is_not_read_whole() {
         // impeccable#39: /dev/zero grew the buffer until the process aborted, and a FIFO blocked the open forever.
+        // A device INSIDE the boundary, so only the regular-file check refuses it.
+        assert!(matches!(
+            read_linked_stylesheet(Path::new("/dev"), "/dev/zero"),
+            Err(LinkedStylesheetRefusal::Unreadable)
+        ));
         let root = scratch();
         std::fs::write(root.join("package.json"), "{}").unwrap();
         std::os::unix::fs::symlink("/dev/zero", root.join("zero.css")).unwrap();
@@ -714,5 +730,63 @@ mod linked_stylesheet_tests {
         let (css, warnings) = css_of(&root, "", "big.css");
         assert!(css.is_empty(), "read {} bytes", css.len());
         assert!(warnings[0].contains("larger than"), "{warnings:?}");
+    }
+
+    #[test]
+    fn exactly_the_cap_is_read() {
+        let root = scratch();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let f = std::fs::File::create(root.join("max.css")).unwrap();
+        f.set_len(MAX_LINKED_STYLESHEET_BYTES).unwrap();
+        let boundary = std::fs::canonicalize(&*root).unwrap();
+        let bytes = read_linked_stylesheet(&boundary, &root.join("max.css").to_string_lossy());
+        assert_eq!(
+            bytes.ok().map(|b| b.len() as u64),
+            Some(MAX_LINKED_STYLESHEET_BYTES)
+        );
+    }
+
+    #[test]
+    fn a_monorepo_page_can_link_a_sibling_package() {
+        // The repository (highest `.git`), not the nearest package.json, bounds the read.
+        let root = scratch();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("packages/site")).unwrap();
+        std::fs::write(root.join("packages/site/package.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("packages/shared")).unwrap();
+        std::fs::write(root.join("packages/shared/x.css"), ".shared{}").unwrap();
+        let (css, warnings) = css_of(&root, "packages/site", "../shared/x.css");
+        assert!(css.contains(".shared{}"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_dotdot_in_the_page_dir_does_not_move_the_boundary() {
+        // proj has a marker, evil (its sibling) has none: `proj/../evil` used to get proj as its boundary.
+        let root = scratch();
+        std::fs::create_dir_all(root.join("proj")).unwrap();
+        std::fs::write(root.join("proj/package.json"), "{}").unwrap();
+        std::fs::write(root.join("proj/.env.css"), "SECRET-TOKEN").unwrap();
+        std::fs::create_dir_all(root.join("evil")).unwrap();
+        let html = r#"<html><head><link rel="stylesheet" href="../proj/.env.css"></head></html>"#;
+        let doc = StaticDocument::parse(html);
+        let dir = root.join("proj/../evil");
+        let css = collect_static_css_text(&doc, &dir, None, "page.html", None);
+        assert!(!css.contains("SECRET-TOKEN"));
+    }
+
+    #[test]
+    fn a_root_relative_href_does_not_search_above_the_project() {
+        // With the boundary at the page's own directory, `/x.css` above it is neither read nor named.
+        let outer = scratch();
+        std::fs::write(outer.join("x.css"), "SECRET-TOKEN").unwrap();
+        let page = outer.join("site");
+        std::fs::create_dir_all(&page).unwrap();
+        let (css, warnings) = css_of(&page, "", "/x.css");
+        assert!(!css.contains("SECRET-TOKEN"));
+        let outside = outer.join("x.css").to_string_lossy().into_owned();
+        assert!(
+            !warnings.iter().any(|w| w.contains(&outside)),
+            "{warnings:?}"
+        );
     }
 }
