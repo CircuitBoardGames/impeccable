@@ -1226,31 +1226,41 @@ fn segment_matches(pattern_segment: &str, rel_segment: &str) -> bool {
 }
 
 /// JS: design-system.mjs#monorepoOwnsPath > matchGlobSegments
+///
+/// Memoised on (pattern index, path index) (impeccable#30). Each `**` tries every remaining path position, so
+/// without it N `**` segments against a path of depth M cost up to C(M+N, N) calls, and both come from the scanned
+/// repo (a workspace pattern and its directory depth). A state that failed once fails every time, so it is recorded
+/// and never re-entered: at most (N+1)(M+1) states. JS-PARITY: the JS recursion is unmemoised; results are equal.
 fn match_glob_segments(pattern_segments: &[&str], rel_segments: &[&str]) -> bool {
-    fn rec(pattern_segments: &[&str], rel_segments: &[&str], pi: usize, ri: usize) -> bool {
-        if pi == pattern_segments.len() {
-            return ri == rel_segments.len();
-        }
-        if pattern_segments[pi] == "**" {
-            if pi == pattern_segments.len() - 1 {
-                return true;
-            }
-            for k in ri..=rel_segments.len() {
-                if rec(pattern_segments, rel_segments, pi + 1, k) {
-                    return true;
-                }
-            }
+    fn rec(
+        pattern_segments: &[&str],
+        rel_segments: &[&str],
+        pi: usize,
+        ri: usize,
+        failed: &mut [bool],
+    ) -> bool {
+        let state = pi * (rel_segments.len() + 1) + ri;
+        if failed[state] {
             return false;
         }
-        if ri >= rel_segments.len() {
-            return false;
+        let matched = if pi == pattern_segments.len() {
+            ri == rel_segments.len()
+        } else if pattern_segments[pi] == "**" {
+            pi == pattern_segments.len() - 1
+                || (ri..=rel_segments.len())
+                    .any(|k| rec(pattern_segments, rel_segments, pi + 1, k, failed))
+        } else {
+            ri < rel_segments.len()
+                && segment_matches(pattern_segments[pi], rel_segments[ri])
+                && rec(pattern_segments, rel_segments, pi + 1, ri + 1, failed)
+        };
+        if !matched {
+            failed[state] = true;
         }
-        if !segment_matches(pattern_segments[pi], rel_segments[ri]) {
-            return false;
-        }
-        rec(pattern_segments, rel_segments, pi + 1, ri + 1)
+        matched
     }
-    rec(pattern_segments, rel_segments, 0, 0)
+    let mut failed = vec![false; (pattern_segments.len() + 1) * (rel_segments.len() + 1)];
+    rec(pattern_segments, rel_segments, 0, 0, &mut failed)
 }
 
 /// JS: design-system.mjs#monorepoOwnsPath
@@ -2527,4 +2537,39 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod glob_tests {
+    use super::match_glob_segments;
 
+    fn m(pattern: &str, path: &str) -> bool {
+        let p: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+        let r: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        match_glob_segments(&p, &r)
+    }
+
+    #[test]
+    fn glob_semantics_are_unchanged() {
+        assert!(m("packages/*", "packages/a"));
+        assert!(!m("packages/*", "packages/a/b"));
+        assert!(m("packages/**", "packages/a/b"));
+        assert!(m("**/z", "a/b/z"));
+        assert!(m("**/z", "z"));
+        assert!(!m("**/z", "a/b/y"));
+        assert!(m("a/**/b/**/c", "a/x/b/y/z/c"));
+        assert!(!m("a/**/b/**/c", "a/x/y/z/c"));
+        assert!(m("app-*/**", "app-web/src"));
+        assert!(!m("", "a"));
+        assert!(m("", ""));
+    }
+
+    #[test]
+    fn many_double_stars_against_a_deep_path_are_polynomial() {
+        // impeccable#30: 30 `**` then a segment that never matches, against a path 40 deep. Unmemoised that is
+        // about C(70, 30) ~ 5e19 calls; memoised it is at most 31 * 41 states.
+        let pattern = format!("{}nomatch", "**/".repeat(30));
+        let path = "d/".repeat(40);
+        let t = std::time::Instant::now();
+        assert!(!m(&pattern, &path));
+        assert!(t.elapsed().as_secs() < 5, "took {:?}", t.elapsed());
+    }
+}
