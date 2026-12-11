@@ -1295,6 +1295,11 @@ fn match_glob_segments(pattern_segments: &[&str], rel_segments: &[&str]) -> bool
             collapsed.push(seg);
         }
     }
+    // Every segment other than `**` consumes exactly one path segment, so a pattern with more of them than the path
+    // has segments can never match. Refusing it here also caps the table at O(M^2) whatever the pattern's length.
+    if collapsed.iter().filter(|&&seg| seg != "**").count() > rel_segments.len() {
+        return false;
+    }
     let mut failed = vec![false; (collapsed.len() + 1) * (rel_segments.len() + 1)];
     rec(&collapsed, rel_segments, 0, 0, &mut failed)
 }
@@ -2597,6 +2602,9 @@ mod glob_tests {
         assert!(m("app-*/**", "app-web/src"));
         assert!(!m("", "a"));
         assert!(m("", ""));
+        // More non-`**` segments than the path has: refused before the memo table is built.
+        assert!(!m("a/**/b/**/c", "a/b"));
+        assert!(!m(&"**/x/".repeat(1_000_000), "x/x"));
     }
 
     #[test]
