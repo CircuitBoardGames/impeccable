@@ -1221,16 +1221,46 @@ fn segment_matches(pattern_segment: &str, rel_segment: &str) -> bool {
     if !pattern_segment.contains('*') {
         return pattern_segment == rel_segment;
     }
-    let escaped = regex::escape(pattern_segment).replace("\\*", "[^/]*");
-    Regex::new(&format!("^{}$", escaped)).map(|re| re.is_match(rel_segment)).unwrap_or(false)
+    // JS builds `^<escaped, * -> [^/]*>$` and compiles it per call; this is the same match without a regex
+    // compile per (segment, path) pair (review of impeccable#30). A pattern segment comes from splitting on `/`,
+    // so it holds no `/`, and a `/` in the path segment can then never be matched.
+    !rel_segment.contains('/')
+        && wildcard_matches(pattern_segment.as_bytes(), rel_segment.as_bytes())
+}
+
+/// `*` matches any run of bytes, everything else matches itself. Greedy with backtracking to the last `*`:
+/// O(|pattern| * |text|) at worst, no allocation. Byte-wise equals char-wise here because UTF-8 is
+/// self-synchronising and only literal runs are compared.
+fn wildcard_matches(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut last_star: Option<(usize, usize)> = None; // (pattern index of the `*`, text index it is matched up to)
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            last_star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((sp, st)) = last_star {
+            last_star = Some((sp, st + 1));
+            p = sp + 1;
+            t = st + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&b| b == b'*')
 }
 
 /// JS: design-system.mjs#monorepoOwnsPath > matchGlobSegments
 ///
 /// Memoised on (pattern index, path index) (impeccable#30). Each `**` tries every remaining path position, so
-/// without it N `**` segments against a path of depth M cost up to C(M+N, N) calls, and both come from the scanned
+/// without it D `**` segments against a path of depth M cost up to C(M+D, D) calls, and both come from the scanned
 /// repo (a workspace pattern and its directory depth). A state that failed once fails every time, so it is recorded
-/// and never re-entered: at most (N+1)(M+1) states. JS-PARITY: the JS recursion is unmemoised; results are equal.
+/// and never re-entered: at most (P+1)(M+1) states for P pattern segments, each `**` state looping over up to M+1
+/// positions. Consecutive `**` are collapsed first (`**/**` matches what `**` matches), so recursion depth is
+/// bounded by about 2(M+1) whatever the pattern's length, since every other segment consumes a path segment.
+/// JS-PARITY: the JS recursion is unmemoised and uncollapsed; results are equal.
 fn match_glob_segments(pattern_segments: &[&str], rel_segments: &[&str]) -> bool {
     fn rec(
         pattern_segments: &[&str],
@@ -1259,8 +1289,14 @@ fn match_glob_segments(pattern_segments: &[&str], rel_segments: &[&str]) -> bool
         }
         matched
     }
-    let mut failed = vec![false; (pattern_segments.len() + 1) * (rel_segments.len() + 1)];
-    rec(pattern_segments, rel_segments, 0, 0, &mut failed)
+    let mut collapsed: Vec<&str> = Vec::with_capacity(pattern_segments.len());
+    for &seg in pattern_segments {
+        if !(seg == "**" && collapsed.last() == Some(&"**")) {
+            collapsed.push(seg);
+        }
+    }
+    let mut failed = vec![false; (collapsed.len() + 1) * (rel_segments.len() + 1)];
+    rec(&collapsed, rel_segments, 0, 0, &mut failed)
 }
 
 /// JS: design-system.mjs#monorepoOwnsPath
@@ -2539,7 +2575,8 @@ mod tests {
 
 #[cfg(test)]
 mod glob_tests {
-    use super::match_glob_segments;
+    use super::{match_glob_segments, segment_matches};
+    use regex::Regex;
 
     fn m(pattern: &str, path: &str) -> bool {
         let p: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
@@ -2564,12 +2601,44 @@ mod glob_tests {
 
     #[test]
     fn many_double_stars_against_a_deep_path_are_polynomial() {
-        // impeccable#30: 30 `**` then a segment that never matches, against a path 40 deep. Unmemoised that is
-        // about C(70, 30) ~ 5e19 calls; memoised it is at most 31 * 41 states.
-        let pattern = format!("{}nomatch", "**/".repeat(30));
+        // impeccable#30: `**/*` 10 times then a segment that never matches, against a path 40 deep. `*` keeps the
+        // `**` from collapsing and prunes nothing, so unmemoised this is on the order of C(40, 10) ~ 8.5e8 calls and
+        // a regression fails the bound after a while instead of never finishing; memoised it is microseconds.
+        let pattern = format!("{}nomatch", "**/*/".repeat(10));
         let path = "d/".repeat(40);
         let t = std::time::Instant::now();
         assert!(!m(&pattern, &path));
         assert!(t.elapsed().as_secs() < 5, "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_huge_run_of_double_stars_does_not_overflow_the_stack() {
+        // 200k `**` used to recurse once per segment and abort on stack overflow (review of impeccable#30).
+        let pattern = format!("{}z", "**/".repeat(200_000));
+        assert!(m(&pattern, "a/b/z"));
+        assert!(!m(&pattern, "a/b/y"));
+    }
+
+    #[test]
+    fn wildcard_segments_match_exactly_what_the_js_regex_matched() {
+        let js = |p: &str, s: &str| {
+            let escaped = regex::escape(p).replace("\\*", "[^/]*");
+            Regex::new(&format!("^{}$", escaped)).unwrap().is_match(s)
+        };
+        // A bare `*` returns true before this code (unchanged), so it is not compared here.
+        const P: [&str; 9] = ["a*", "*a", "a*b", "**a", "a*b*c", "*.*", "é*", "*é", "a.b*"];
+        const S: [&str; 14] = [
+            "", "a", "b", "ab", "aab", "abb", "abc", "axbxc", "a.b", "a.bc", "éa", "aé", "a/b",
+            "a\nb",
+        ];
+        for p in P {
+            for s in S {
+                assert_eq!(
+                    segment_matches(p, s),
+                    js(p, s),
+                    "pattern {p:?}, segment {s:?}"
+                );
+            }
+        }
     }
 }
