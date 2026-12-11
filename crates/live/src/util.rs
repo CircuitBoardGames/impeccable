@@ -288,6 +288,48 @@ pub fn write_file(path: &str, content: &str) -> std::io::Result<()> {
     std::fs::write(path, content)
 }
 
+/// Write a file that holds a secret, readable by its owner only (deepsec impeccable#44): the live
+/// server's token in `server.json` guards `/source` and the manual-edit routes. On Unix the parent
+/// directory is made 0700 and the content goes to a temp file created 0600 and renamed over `path`, so
+/// an older world-readable file is replaced rather than rewritten in place, and the token never sits in
+/// a file with wider permissions. Elsewhere it is an ordinary atomic write.
+pub fn write_secret_file(path: &str, content: &str) -> std::io::Result<()> {
+    let target = std::path::Path::new(path);
+    if let Some(parent) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = format!("{path}.{}.tmp", std::process::id());
+        let written = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, target)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    }
+    #[cfg(not(unix))]
+    {
+        write_file_atomic(path, content)
+    }
+}
+
 pub fn write_file_no_mkdir(path: &str, content: &str) -> std::io::Result<()> {
     std::fs::write(path, content)
 }
@@ -386,6 +428,34 @@ pub fn js_number(v: Option<&Value>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// deepsec impeccable#44: the live token file is owner-only, its directory too, and a leftover
+    /// world-readable file is replaced, not rewritten with its old mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_file_is_owner_only_even_over_a_world_readable_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("impeccable-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let live = dir.join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = live.join("server.json");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_secret_file(file.to_str().unwrap(), "{\"token\":\"t\"}").unwrap();
+
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600, "server.json");
+        assert_eq!(mode(&live), 0o700, "its directory");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"token\":\"t\"}");
+        let leftovers: Vec<_> = std::fs::read_dir(&live)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temp file left: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn dates() {
         assert_eq!(

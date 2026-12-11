@@ -132,7 +132,8 @@ pub fn read_live_server_info(cwd: &str, env: &Env) -> Option<(ServerInfo, String
 /// JS: writeLiveServerInfo(cwd, info)
 pub fn write_live_server_info(cwd: &str, env: &Env, info: &Value) -> String {
     let file = live_server_path(cwd, env);
-    let _ = crate::util::write_file(&file, &serde_json::to_string(info).unwrap_or_default());
+    // It holds the server's auth token: owner-only (deepsec impeccable#44).
+    let _ = crate::util::write_secret_file(&file, &serde_json::to_string(info).unwrap_or_default());
     file
 }
 
