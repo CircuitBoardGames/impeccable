@@ -529,6 +529,23 @@ fn shutdown(shared: &Shared) {
     std::thread::sleep(Duration::from_millis(50));
 }
 
+/// Does `host` (an HTTP `Host` header) name a loopback host: `localhost`, `127.0.0.1` or `[::1]`, with
+/// any port? The server binds 127.0.0.1 only, but a browser connects there for any hostname that resolves
+/// to it, so a DNS-rebinding page on `evil.example:PORT` would otherwise be same-origin with this server,
+/// past the CORS gate (deepsec impeccable#43). A rebinding page can never send a loopback hostname. The
+/// port is not checked: a forwarded port (`ssh -L 9000:localhost:8400`) arrives as `localhost:9000`.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let name = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((addr, port)) if port.is_empty() || port.starts_with(':') => format!("[{addr}]"),
+            _ => return false,
+        },
+        None => host.split(':').next().unwrap_or("").to_string(),
+    };
+    matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+}
+
 fn is_loopback_origin(origin: &str) -> bool {
     if origin.is_empty() {
         return false;
@@ -631,6 +648,19 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
         ticket.wait_turn();
     }
     let token_now = lock(&shared).token.clone();
+    // Anti-DNS-rebinding: a Host that is not this server's loopback authority means a page rebound its
+    // own hostname to 127.0.0.1, so answer nothing (deepsec impeccable#43). A request with no Host at
+    // all is not a browser's, so it is not this attack.
+    if let Some(host) = req.header("host") {
+        if !is_loopback_host(host) {
+            respond(
+                &mut stream,
+                &[],
+                text_res(403, Some("text/plain"), "Forbidden"),
+            );
+            return;
+        }
+    }
     let mut cors: Vec<(String, String)> = Vec::new();
     if let Some(origin) = req.header("origin") {
         if !origin.is_empty()
@@ -2981,6 +3011,39 @@ mod content_type_tests {
             "/source",
         ] {
             assert!(releases_ticket_up_front(path, "GET"), "{path}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    /// deepsec impeccable#43: a loopback hostname passes on any port; a rebound hostname does not.
+    #[test]
+    fn only_a_loopback_hostname_is_a_valid_host() {
+        for ok in [
+            "localhost",
+            "localhost:8400",
+            "localhost:9000",
+            "127.0.0.1",
+            "127.0.0.1:8400",
+            "[::1]",
+            "[::1]:8400",
+            "LOCALHOST:8400",
+        ] {
+            assert!(is_loopback_host(ok), "{ok}");
+        }
+        for bad in [
+            "evil.example:8400",
+            "evil.example",
+            "localhost.evil.example:8400",
+            "127.0.0.1.nip.io:8400",
+            "[::1]evil:8400",
+            "[::2]:8400",
+            "",
+        ] {
+            assert!(!is_loopback_host(bad), "{bad}");
         }
     }
 }
