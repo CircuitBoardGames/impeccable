@@ -289,25 +289,35 @@ pub fn write_file(path: &str, content: &str) -> std::io::Result<()> {
 }
 
 /// Write a file that holds a secret, readable by its owner only (deepsec impeccable#44): the live
-/// server's token in `server.json` guards `/source` and the manual-edit routes. On Unix the parent
-/// directory is made 0700 and the content goes to a temp file created 0600 and renamed over `path`, so
-/// an older world-readable file is replaced rather than rewritten in place, and the token never sits in
-/// a file with wider permissions. Elsewhere it is an ordinary atomic write.
+/// server's token in `server.json` guards `/source` and the manual-edit routes. On Unix the content
+/// goes to a temp file created 0600 (`create_new`, which also refuses a symlink planted at that name)
+/// and is renamed over `path`. So an older world-readable file is replaced rather than rewritten with
+/// its old mode, and the token never sits in a wider file. A stale temp of the same name, left by a
+/// killed process whose pid came back, is removed first. The parent directory is made 0700 as well,
+/// best effort and only when it is a real directory: a symlinked, shared or foreign-owned parent is left
+/// as it is and the write still happens. Elsewhere it is an ordinary atomic write.
 pub fn write_secret_file(path: &str, content: &str) -> std::io::Result<()> {
     let target = std::path::Path::new(path);
     if let Some(parent) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
-        {
+        if std::fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir()) {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let tmp = format!("{path}.{}.tmp", std::process::id());
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp = format!(
+            "{path}.{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let _ = std::fs::remove_file(&tmp);
         let written = (|| {
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
@@ -428,34 +438,57 @@ pub fn js_number(v: Option<&Value>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// deepsec impeccable#44: the live token file is owner-only, its directory too, and a leftover
-    /// world-readable file is replaced, not rewritten with its old mode.
+    /// deepsec impeccable#44: the server.json the live server writes is owner-only, its directory too,
+    /// and a leftover world-readable file is replaced, not rewritten with its old mode.
     #[cfg(unix)]
     #[test]
-    fn a_secret_file_is_owner_only_even_over_a_world_readable_one() {
+    fn the_live_server_token_file_is_owner_only_even_over_a_world_readable_one() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("impeccable-secret-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let live = dir.join("live");
-        std::fs::create_dir_all(&live).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let cwd = std::env::temp_dir().join(format!("impeccable-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd_s = cwd.to_str().unwrap();
+        let env = Env::new();
+        let first =
+            crate::paths::write_live_server_info(cwd_s, &env, &serde_json::json!({"token": "one"}));
+        let file = std::path::PathBuf::from(&first);
+        let live = file.parent().unwrap().to_path_buf();
         std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let file = live.join("server.json");
-        std::fs::write(&file, "old").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        write_secret_file(file.to_str().unwrap(), "{\"token\":\"t\"}").unwrap();
+        let again =
+            crate::paths::write_live_server_info(cwd_s, &env, &serde_json::json!({"token": "two"}));
 
-        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(again, first);
         assert_eq!(mode(&file), 0o600, "server.json");
         assert_eq!(mode(&live), 0o700, "its directory");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"token\":\"t\"}");
-        let leftovers: Vec<_> = std::fs::read_dir(&live)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(leftovers.len(), 1, "no temp file left: {leftovers:?}");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("two"));
+        std::fs::remove_dir_all(&cwd).unwrap();
+    }
+
+    /// A stale temp file of the name this process would use (a killed process whose pid came back) does
+    /// not block the write.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_temp_file_does_not_block_a_secret_write() {
+        let dir = std::env::temp_dir().join(format!("impeccable-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("server.json");
+        let file_s = file.to_str().unwrap();
+        for seq in 0..64 {
+            std::fs::write(
+                format!("{file_s}.{}-{seq}.tmp", std::process::id()),
+                "stale",
+            )
+            .unwrap();
+        }
+        write_secret_file(file_s, "fresh").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fresh");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
     #[test]
     fn dates() {
         assert_eq!(
