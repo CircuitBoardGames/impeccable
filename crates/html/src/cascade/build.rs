@@ -98,17 +98,21 @@ const MAX_LINKED_STYLESHEET_BYTES: u64 = 8 * 1024 * 1024;
 /// canonical home directory: the NEAREST ancestor holding `.git`, else the nearest holding `package.json`, else `dir`
 /// itself.
 /// - Nearest `.git`, not highest: a monorepo has one `.git`, at its root, so its pages still reach sibling packages,
-///   while a clone or submodule nested in another working tree (`~/src/.git`, a gitignored `vendor/`) is bounded by
-///   its own and cannot read the outer one's files.
+///   while a clone or submodule with its OWN `.git`, nested in another working tree (`~/src/.git`, a gitignored
+///   `vendor/`), is bounded by it. A tree with no `.git` of its own still gets the outer one.
 /// - The walk never reaches `home` or `/`: a downloaded site with no marker of its own must not inherit a dotfiles
 ///   repo at `~/.git` or a stray `/package.json`.
-/// - `None`, no linked stylesheet is read, when the result would be `/`, `home` or an ancestor of it (a page AT
-///   `~/index.html` would otherwise read `~/.ssh`).
-/// - With no home directory known, markers are not consulted at all and the page's own directory bounds it: a missing
-///   home must not remove the stop.
+/// - The boundary is never `/`, `home` or a directory holding `home`. A marker that would be one (home inside a
+///   project) gives way to the page's own directory; a page whose own directory is one (`~/index.html` would
+///   otherwise read `~/.ssh`) gets `None`, and no linked stylesheet is read.
+/// - With no home directory known, or `HOME=/`, markers are not consulted at all and the page's own directory bounds
+///   it: a missing home must not remove the stop.
 fn linked_stylesheet_boundary(dir: &Path, home: Option<&Path>) -> Option<std::path::PathBuf> {
+    let home = home.filter(|h| h.parent().is_some());
+    let allowed = |d: &Path| d.parent().is_some() && !home.is_some_and(|h| h.starts_with(d));
+    let fallback = allowed(dir).then(|| dir.to_path_buf());
     let Some(home) = home else {
-        return dir.parent().map(|_| dir.to_path_buf());
+        return fallback;
     };
     let mut nearest_package: Option<&Path> = None;
     let mut nearest_git: Option<&Path> = None;
@@ -124,11 +128,10 @@ fn linked_stylesheet_boundary(dir: &Path, home: Option<&Path>) -> Option<std::pa
             nearest_package = Some(ancestor);
         }
     }
-    let boundary = nearest_git.or(nearest_package).unwrap_or(dir);
-    if boundary.parent().is_none() || home.starts_with(boundary) {
-        return None;
+    match nearest_git.or(nearest_package) {
+        Some(marked) if allowed(marked) => Some(marked.to_path_buf()),
+        _ => fallback,
     }
-    Some(boundary.to_path_buf())
 }
 
 /// Why a linked stylesheet was not read.
@@ -826,8 +829,16 @@ mod linked_stylesheet_tests {
             made_fifo,
             "mkfifo is needed: without it the FIFO case would pass unchecked"
         );
-        // Opened non-blocking, so a missing regular-file check reads 0 bytes and fails here instead of hanging.
-        let (css, warnings) = css_of(&s, &s, "", "pipe.css");
+        // Opened non-blocking, so a missing regular-file check reads 0 bytes and fails here instead of hanging. A
+        // blocking open is caught by the timeout; its thread stays parked on the FIFO until the process exits.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (home, dir) = (s.home().to_path_buf(), s.to_path_buf());
+        std::thread::spawn(move || {
+            let _ = tx.send(css_in(&home, &dir, "pipe.css"));
+        });
+        let (css, warnings) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening the FIFO blocked");
         assert!(css.is_empty() && warnings.len() == 1, "{warnings:?}");
         let big = std::fs::File::create(s.join("big.css")).unwrap();
         big.set_len(MAX_LINKED_STYLESHEET_BYTES + 1).unwrap(); // sparse: no disk used
@@ -881,6 +892,9 @@ mod linked_stylesheet_tests {
         }
     }
 
+    // Unix only: on Windows the scratch path is verbatim (`\\?\C:\…`), and joining `..` onto one folds it, so the
+    // page dir would hold no `..` and the test would pass whatever the code does.
+    #[cfg(unix)]
     #[test]
     fn a_dotdot_in_the_page_dir_does_not_move_the_boundary() {
         // proj has a marker, evil (its sibling) has none: `proj/../evil` used to get proj as its boundary.
@@ -893,6 +907,7 @@ mod linked_stylesheet_tests {
         assert!(!css.contains("SECRET-TOKEN"));
     }
 
+    #[cfg(unix)] // as above: a verbatim Windows path folds the `..`
     #[test]
     fn a_page_dir_that_cannot_be_canonicalized_reads_nothing() {
         // `ghost` does not exist, so `proj/../ghost` cannot be canonicalized. Its lexical ancestors include proj.
@@ -960,11 +975,18 @@ mod linked_stylesheet_tests {
         let (css, warnings) = css_in(&home, &home, "id.css");
         assert!(!css.contains("SECRET-TOKEN"));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        // Below home, the dotfiles repo is never reached.
+        // Below home, the dotfiles repo is never reached: a site with no marker is bounded by its own dir, and a
+        // project's package.json is not outranked by `~/.git`.
         let site = home.join("Downloads/site");
         assert_eq!(
             linked_stylesheet_boundary(&site, Some(&home)),
             Some(site.clone())
+        );
+        std::fs::create_dir_all(home.join("proj/pages")).unwrap();
+        std::fs::write(home.join("proj/package.json"), "{}").unwrap();
+        assert_eq!(
+            linked_stylesheet_boundary(&home.join("proj/pages"), Some(&home)),
+            Some(home.join("proj"))
         );
         // No home known: markers are not consulted, and the page's own dir bounds it.
         std::fs::create_dir_all(s.join("proj/.git")).unwrap();
@@ -972,5 +994,28 @@ mod linked_stylesheet_tests {
         let page = s.join("proj/site");
         assert_eq!(linked_stylesheet_boundary(&page, None), Some(page.clone()));
         assert_eq!(linked_stylesheet_boundary(Path::new("/"), None), None);
+        // `HOME=/` (a container user with no passwd entry) is no home, so the page's own dir bounds it.
+        assert_eq!(
+            linked_stylesheet_boundary(&page, Some(Path::new("/"))),
+            Some(page.clone())
+        );
+    }
+
+    #[test]
+    fn home_inside_a_project_still_reads_the_pages_own_dir() {
+        // A harness or container can set HOME inside the checkout. The project would hold home, so the page's own
+        // dir bounds it instead: its stylesheets are read, the project's others are not.
+        let s = scratch();
+        let home = s.join("proj/.home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(s.join("proj/.git")).unwrap();
+        std::fs::write(s.join("proj/.env.css"), "SECRET-TOKEN").unwrap();
+        let pages = s.join("proj/pages");
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::write(pages.join("own.css"), ".own{}").unwrap();
+        let (css, warnings) = css_in(&home, &pages, "own.css");
+        assert!(css.contains(".own{}"), "{warnings:?}");
+        let (css, _) = css_in(&home, &pages, "../.env.css");
+        assert!(!css.contains("SECRET-TOKEN"));
     }
 }
