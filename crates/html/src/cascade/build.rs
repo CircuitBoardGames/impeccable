@@ -70,9 +70,10 @@ fn resolve_linked_css_path(file_dir: &str, href: &str, boundary: &str) -> String
             break; // never use the filesystem root as document root
         }
         let candidate = jsp::join(&[&dir, &rel]);
-        if std::fs::metadata(&candidate)
-            .map(|m| m.is_file())
-            .unwrap_or(false)
+        // Canonical and inside the boundary: through an in-tree symlink to an outside path, whether that path exists
+        // must not change which candidate wins, and so what the warning names (review of impeccable#38).
+        if std::fs::canonicalize(&candidate)
+            .is_ok_and(|real| real.starts_with(boundary) && real.is_file())
         {
             return candidate;
         }
@@ -93,27 +94,41 @@ fn resolve_linked_css_path(file_dir: &str, href: &str, boundary: &str) -> String
 /// minified framework bundles included, are well under this.
 const MAX_LINKED_STYLESHEET_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The project root a linked stylesheet must stay inside (impeccable#38), for an already-canonical `dir`: the
-/// HIGHEST ancestor holding `.git` (the repository, so a monorepo page can link a sibling package), else the nearest
-/// holding `package.json`, else `dir` itself. The walk never reaches `$HOME` or `/`: a downloaded site with no marker
-/// of its own must not inherit a dotfiles repo at `~/.git` or a stray `/package.json`, which would make the whole home
-/// directory or disk readable.
-fn linked_stylesheet_boundary(dir: &Path) -> std::path::PathBuf {
-    let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
-    let mut highest_git: Option<&Path> = None;
+/// The project root a linked stylesheet must stay inside (impeccable#38), for an already-canonical `dir` and the
+/// canonical home directory: the NEAREST ancestor holding `.git`, else the nearest holding `package.json`, else `dir`
+/// itself.
+/// - Nearest `.git`, not highest: a monorepo has one `.git`, at its root, so its pages still reach sibling packages,
+///   while a clone or submodule nested in another working tree (`~/src/.git`, a gitignored `vendor/`) is bounded by
+///   its own and cannot read the outer one's files.
+/// - The walk never reaches `home` or `/`: a downloaded site with no marker of its own must not inherit a dotfiles
+///   repo at `~/.git` or a stray `/package.json`.
+/// - `None`, no linked stylesheet is read, when the result would be `/`, `home` or an ancestor of it (a page AT
+///   `~/index.html` would otherwise read `~/.ssh`).
+/// - With no home directory known, markers are not consulted at all and the page's own directory bounds it: a missing
+///   home must not remove the stop.
+fn linked_stylesheet_boundary(dir: &Path, home: Option<&Path>) -> Option<std::path::PathBuf> {
+    let Some(home) = home else {
+        return dir.parent().map(|_| dir.to_path_buf());
+    };
     let mut nearest_package: Option<&Path> = None;
+    let mut nearest_git: Option<&Path> = None;
     for ancestor in dir.ancestors() {
-        if ancestor.parent().is_none() || Some(ancestor) == home.as_deref() {
+        if ancestor.parent().is_none() || ancestor == home {
             break;
         }
         if ancestor.join(".git").exists() {
-            highest_git = Some(ancestor);
+            nearest_git = Some(ancestor);
+            break;
         }
         if nearest_package.is_none() && ancestor.join("package.json").exists() {
             nearest_package = Some(ancestor);
         }
     }
-    highest_git.or(nearest_package).unwrap_or(dir).to_path_buf()
+    let boundary = nearest_git.or(nearest_package).unwrap_or(dir);
+    if boundary.parent().is_none() || home.starts_with(boundary) {
+        return None;
+    }
+    Some(boundary.to_path_buf())
 }
 
 /// Why a linked stylesheet was not read.
@@ -136,8 +151,12 @@ fn read_linked_stylesheet(
     if !target.starts_with(boundary) {
         return Err(LinkedStylesheetRefusal::Unreadable);
     }
-    // Checked BEFORE opening: opening a FIFO for reading blocks until a writer appears.
-    let meta = std::fs::metadata(&target).map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
+    let file = open_linked_stylesheet(&target).map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
+    // The OPENED file is checked, not the path: a FIFO, device or bigger file swapped in after the containment check
+    // is still refused.
+    let meta = file
+        .metadata()
+        .map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
     if !meta.is_file() {
         return Err(LinkedStylesheetRefusal::Unreadable);
     }
@@ -146,16 +165,35 @@ fn read_linked_stylesheet(
     }
     // Bounded even if the file grows between the stat and the read.
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    std::fs::File::open(&target)
-        .and_then(|f| {
-            f.take(MAX_LINKED_STYLESHEET_BYTES + 1)
-                .read_to_end(&mut bytes)
-        })
+    file.take(MAX_LINKED_STYLESHEET_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
     if bytes.len() as u64 > MAX_LINKED_STYLESHEET_BYTES {
         return Err(LinkedStylesheetRefusal::TooLarge);
     }
     Ok(bytes)
+}
+
+/// Open without blocking: opening a FIFO for reading blocks until a writer appears (impeccable#39), so it is opened
+/// non-blocking and refused by the caller's check on the open file. `O_NOFOLLOW`: `target` is canonical, so a
+/// symlink in its last component was swapped in after the containment check. A directory swapped in higher up is
+/// not caught here; that needs `openat2(RESOLVE_BENEATH)`.
+#[cfg(unix)]
+fn open_linked_stylesheet(target: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(target)
+}
+
+/// No non-blocking open here, so a non-file is refused before it is opened.
+#[cfg(not(unix))]
+fn open_linked_stylesheet(target: &Path) -> std::io::Result<std::fs::File> {
+    if !std::fs::metadata(target)?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    std::fs::File::open(target)
 }
 
 /// JS: css-cascade.mjs#collectStaticCssText(root, fileDir, profile, filePath, modules)
@@ -170,6 +208,20 @@ pub fn collect_static_css_text(
     file_path: &str,
     warn: Option<&dyn Fn(&str)>,
 ) -> String {
+    let home = std::env::home_dir().and_then(|h| std::fs::canonicalize(h).ok());
+    collect_static_css_text_below(doc, file_dir, home.as_deref(), profile, file_path, warn)
+}
+
+/// `collect_static_css_text` with the home directory given, so a test can bound the marker walk to its own scratch
+/// directory whatever lies above `TMPDIR`.
+fn collect_static_css_text_below(
+    doc: &StaticDocument,
+    file_dir: &Path,
+    home: Option<&Path>,
+    profile: Option<&dyn ProfileSink>,
+    file_path: &str,
+    warn: Option<&dyn Fn(&str)>,
+) -> String {
     let mut style_texts: Vec<String> = Vec::new();
     let mut warned_missing_stylesheets: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -177,11 +229,22 @@ pub fn collect_static_css_text(
         style_texts.push(style_el.text_content());
     }
     // Canonical first: a `..` in file_dir (a hook or library caller passes it through) must not make the boundary
-    // walk land on a directory that is not an ancestor of the page (review of impeccable#38).
-    let file_dir = std::fs::canonicalize(file_dir).unwrap_or_else(|_| file_dir.to_path_buf());
+    // walk land on a directory that is not an ancestor of the page (review of impeccable#38). A dir that cannot be
+    // canonicalized has no boundary, and nothing is read.
+    // JS-PARITY: the JS resolves hrefs against the lexical dir. Through a symlinked page dir, `../x.css` here is the
+    // file beside the REAL dir, and warnings print canonical paths.
+    let canonical_dir = std::fs::canonicalize(file_dir).ok();
+    let boundary = canonical_dir
+        .as_deref()
+        .and_then(|dir| linked_stylesheet_boundary(dir, home));
+    let file_dir = canonical_dir.unwrap_or_else(|| file_dir.to_path_buf());
     let file_dir_str = file_dir.to_string_lossy().into_owned();
-    let boundary = linked_stylesheet_boundary(&file_dir);
-    let boundary_str = boundary.to_string_lossy().into_owned();
+    // With no boundary the root-relative search stops at the page's own dir, and every read is refused.
+    let boundary_str = boundary
+        .as_deref()
+        .unwrap_or(&file_dir)
+        .to_string_lossy()
+        .into_owned();
     for link in doc.query_selector_all("link") {
         let rel = link.get_attribute("rel").unwrap_or("");
         let href = link.get_attribute("href").unwrap_or("");
@@ -192,7 +255,10 @@ pub fn collect_static_css_text(
         let read = profile::step(
             profile,
             Meta::new("preprocess", "inline-linked-stylesheet", file_path).with_detail(href),
-            || read_linked_stylesheet(&boundary, &css_path),
+            || match &boundary {
+                Some(boundary) => read_linked_stylesheet(boundary, &css_path),
+                None => Err(LinkedStylesheetRefusal::Unreadable),
+            },
         );
         match read {
             Ok(bytes) => style_texts.push(String::from_utf8_lossy(&bytes).into_owned()),
@@ -617,19 +683,30 @@ pub fn default_value(prop: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod linked_stylesheet_tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A temp directory removed when the test ends.
-    struct Scratch(std::path::PathBuf);
+    /// A temp directory removed when the test ends. Tests work in `w` inside it and pass the base as the home
+    /// directory, so the marker walk stops inside the scratch whatever lies above `TMPDIR`: a `.git` up there would
+    /// otherwise be the boundary, and the containment tests would read their secrets (review of impeccable#38).
+    struct Scratch {
+        base: PathBuf,
+        work: PathBuf,
+    }
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.base);
         }
     }
     impl std::ops::Deref for Scratch {
-        type Target = std::path::Path;
-        fn deref(&self) -> &std::path::Path {
-            &self.0
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.work
+        }
+    }
+    impl Scratch {
+        fn home(&self) -> &Path {
+            &self.base
         }
     }
 
@@ -641,30 +718,40 @@ mod linked_stylesheet_tests {
             N.fetch_add(1, Ordering::SeqCst)
         ));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        Scratch(d)
+        std::fs::create_dir_all(d.join("w")).unwrap();
+        let base = std::fs::canonicalize(&d).unwrap();
+        Scratch {
+            work: base.join("w"),
+            base,
+        }
     }
 
-    fn css_of(project: &std::path::Path, page_dir: &str, href: &str) -> (String, Vec<String>) {
-        let dir = project.join(page_dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    /// The CSS read for a page in `dir` that links `href`, with `home` as the home directory, and its warnings.
+    fn css_in(home: &Path, dir: &Path, href: &str) -> (String, Vec<String>) {
         let html = format!(
             r#"<html><head><link rel="stylesheet" href="{href}"></head><body></body></html>"#
         );
         let doc = StaticDocument::parse(&html);
         let warnings = std::cell::RefCell::new(Vec::new());
         let warn = |m: &str| warnings.borrow_mut().push(m.to_string());
-        let css = collect_static_css_text(&doc, &dir, None, "page.html", Some(&warn));
+        let css =
+            collect_static_css_text_below(&doc, dir, Some(home), None, "page.html", Some(&warn));
         (css, warnings.into_inner())
+    }
+
+    fn css_of(s: &Scratch, project: &Path, page_dir: &str, href: &str) -> (String, Vec<String>) {
+        let dir = project.join(page_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        css_in(s.home(), &dir, href)
     }
 
     #[test]
     fn a_relative_href_inside_the_project_is_read() {
-        let root = scratch();
-        std::fs::write(root.join("package.json"), "{}").unwrap();
-        std::fs::create_dir_all(root.join("css")).unwrap();
-        std::fs::write(root.join("css/app.css"), ".a{color:red}").unwrap();
-        let (css, warnings) = css_of(&root, "pages/deep", "../../css/app.css");
+        let s = scratch();
+        std::fs::write(s.join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(s.join("css")).unwrap();
+        std::fs::write(s.join("css/app.css"), ".a{color:red}").unwrap();
+        let (css, warnings) = css_of(&s, &s, "pages/deep", "../../css/app.css");
         assert!(css.contains(".a{color:red}"), "{css:?}");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
@@ -672,15 +759,15 @@ mod linked_stylesheet_tests {
     #[test]
     fn a_relative_href_cannot_walk_out_of_the_project() {
         // impeccable#38: `../../..` used to reach any absolute path, e.g. a token beside the repo.
-        let outer = scratch();
-        std::fs::write(outer.join("secret.css"), "SECRET-TOKEN").unwrap();
-        let root = outer.join("repo");
+        let s = scratch();
+        std::fs::write(s.join("secret.css"), "SECRET-TOKEN").unwrap();
+        let root = s.join("repo");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("package.json"), "{}").unwrap();
-        let (css, warnings) = css_of(&root, "pages", "../../secret.css");
+        let (css, warnings) = css_of(&s, &root, "pages", "../../secret.css");
         assert!(!css.contains("SECRET-TOKEN"));
         // Same warning as for a file that does not exist: no existence oracle outside the project.
-        let (_, missing) = css_of(&root, "pages", "../../no-such.css");
+        let (_, missing) = css_of(&s, &root, "pages", "../../no-such.css");
         assert_eq!(warnings.len(), 1);
         assert_eq!(
             warnings[0].replace("secret.css", "X"),
@@ -688,16 +775,34 @@ mod linked_stylesheet_tests {
         );
     }
 
+    #[test]
+    fn a_lone_page_cannot_link_above_its_own_dir() {
+        // No marker anywhere: the page's own directory bounds it. A downloaded site linking `../x.css` is refused.
+        let s = scratch();
+        std::fs::write(s.join("x.css"), "SECRET-TOKEN").unwrap();
+        std::fs::create_dir_all(s.join("site")).unwrap();
+        std::fs::write(s.join("site/own.css"), ".own{}").unwrap();
+        let (css, _) = css_of(&s, &s.join("site"), "", "../x.css");
+        assert!(!css.contains("SECRET-TOKEN"));
+        let (css, _) = css_of(&s, &s.join("site"), "", "own.css");
+        assert!(css.contains(".own{}"), "{css:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_symlink_inside_the_project_cannot_point_out_of_it() {
-        let outer = scratch();
-        std::fs::write(outer.join("secret.css"), "SECRET-TOKEN").unwrap();
-        let root = outer.join("repo");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("package.json"), "{}").unwrap();
-        std::os::unix::fs::symlink(outer.join("secret.css"), root.join("link.css")).unwrap();
-        let (css, _) = css_of(&root, "", "link.css");
+        let s = scratch();
+        std::fs::write(s.join("secret.css"), "SECRET-TOKEN").unwrap();
+        std::fs::create_dir_all(s.join("outside")).unwrap();
+        std::fs::write(s.join("outside/secret.css"), "SECRET-TOKEN").unwrap();
+        let root = s.join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        // A symlinked file, and a symlinked directory.
+        std::os::unix::fs::symlink(s.join("secret.css"), root.join("link.css")).unwrap();
+        std::os::unix::fs::symlink(s.join("outside"), root.join("assets")).unwrap();
+        let (css, _) = css_of(&s, &root, "", "link.css");
+        assert!(!css.contains("SECRET-TOKEN"));
+        let (css, _) = css_of(&s, &root, "", "assets/secret.css");
         assert!(!css.contains("SECRET-TOKEN"));
     }
 
@@ -710,36 +815,36 @@ mod linked_stylesheet_tests {
             read_linked_stylesheet(Path::new("/dev"), "/dev/zero"),
             Err(LinkedStylesheetRefusal::Unreadable)
         ));
-        let root = scratch();
-        std::fs::write(root.join("package.json"), "{}").unwrap();
-        std::os::unix::fs::symlink("/dev/zero", root.join("zero.css")).unwrap();
+        let s = scratch();
+        std::fs::write(s.join("package.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("/dev/zero", s.join("zero.css")).unwrap();
         let made_fifo = std::process::Command::new("mkfifo")
-            .arg(root.join("pipe.css"))
+            .arg(s.join("pipe.css"))
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if made_fifo {
-            // Inside the project, so only the regular-file check stands between it and a blocking open.
-            let (css, warnings) = css_of(&root, "", "pipe.css");
-            assert!(css.is_empty() && warnings.len() == 1, "{warnings:?}");
-        }
-        let big = std::fs::File::create(root.join("big.css")).unwrap();
-        big.set_len(MAX_LINKED_STYLESHEET_BYTES + 1).unwrap(); // sparse: no disk used
-        let (css, warnings) = css_of(&root, "", "zero.css");
+            .is_ok_and(|st| st.success());
+        assert!(
+            made_fifo,
+            "mkfifo is needed: without it the FIFO case would pass unchecked"
+        );
+        // Opened non-blocking, so a missing regular-file check reads 0 bytes and fails here instead of hanging.
+        let (css, warnings) = css_of(&s, &s, "", "pipe.css");
         assert!(css.is_empty() && warnings.len() == 1, "{warnings:?}");
-        let (css, warnings) = css_of(&root, "", "big.css");
+        let big = std::fs::File::create(s.join("big.css")).unwrap();
+        big.set_len(MAX_LINKED_STYLESHEET_BYTES + 1).unwrap(); // sparse: no disk used
+        let (css, warnings) = css_of(&s, &s, "", "zero.css");
+        assert!(css.is_empty() && warnings.len() == 1, "{warnings:?}");
+        let (css, warnings) = css_of(&s, &s, "", "big.css");
         assert!(css.is_empty(), "read {} bytes", css.len());
         assert!(warnings[0].contains("larger than"), "{warnings:?}");
     }
 
     #[test]
     fn exactly_the_cap_is_read() {
-        let root = scratch();
-        std::fs::write(root.join("package.json"), "{}").unwrap();
-        let f = std::fs::File::create(root.join("max.css")).unwrap();
+        let s = scratch();
+        std::fs::write(s.join("package.json"), "{}").unwrap();
+        let f = std::fs::File::create(s.join("max.css")).unwrap();
         f.set_len(MAX_LINKED_STYLESHEET_BYTES).unwrap();
-        let boundary = std::fs::canonicalize(&*root).unwrap();
-        let bytes = read_linked_stylesheet(&boundary, &root.join("max.css").to_string_lossy());
+        let bytes = read_linked_stylesheet(&s, &s.join("max.css").to_string_lossy());
         assert_eq!(
             bytes.ok().map(|b| b.len() as u64),
             Some(MAX_LINKED_STYLESHEET_BYTES)
@@ -748,45 +853,124 @@ mod linked_stylesheet_tests {
 
     #[test]
     fn a_monorepo_page_can_link_a_sibling_package() {
-        // The repository (highest `.git`), not the nearest package.json, bounds the read.
-        let root = scratch();
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join("packages/site")).unwrap();
-        std::fs::write(root.join("packages/site/package.json"), "{}").unwrap();
-        std::fs::create_dir_all(root.join("packages/shared")).unwrap();
-        std::fs::write(root.join("packages/shared/x.css"), ".shared{}").unwrap();
-        let (css, warnings) = css_of(&root, "packages/site", "../shared/x.css");
+        // The repository's one `.git`, at its root, not the nearest package.json, bounds the read.
+        let s = scratch();
+        std::fs::create_dir_all(s.join(".git")).unwrap();
+        std::fs::create_dir_all(s.join("packages/site")).unwrap();
+        std::fs::write(s.join("packages/site/package.json"), "{}").unwrap();
+        std::fs::create_dir_all(s.join("packages/shared")).unwrap();
+        std::fs::write(s.join("packages/shared/x.css"), ".shared{}").unwrap();
+        let (css, warnings) = css_of(&s, &s, "packages/site", "../shared/x.css");
         assert!(css.contains(".shared{}"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_nested_clone_or_submodule_is_bounded_by_its_own_git() {
+        // The NEAREST `.git`: a clone inside `~/src/.git`, or a submodule (a `.git` FILE), must not read the outer
+        // working tree's other projects.
+        let s = scratch();
+        std::fs::create_dir_all(s.join(".git")).unwrap();
+        std::fs::create_dir_all(s.join("work")).unwrap();
+        std::fs::write(s.join("work/.env.css"), "SECRET-TOKEN").unwrap();
+        std::fs::create_dir_all(s.join("clone/.git")).unwrap();
+        std::fs::create_dir_all(s.join("sub")).unwrap();
+        std::fs::write(s.join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        for inner in ["clone", "sub"] {
+            let (css, _) = css_of(&s, &s.join(inner), "site", "../../work/.env.css");
+            assert!(!css.contains("SECRET-TOKEN"), "{inner} read the outer tree");
+        }
     }
 
     #[test]
     fn a_dotdot_in_the_page_dir_does_not_move_the_boundary() {
         // proj has a marker, evil (its sibling) has none: `proj/../evil` used to get proj as its boundary.
-        let root = scratch();
-        std::fs::create_dir_all(root.join("proj")).unwrap();
-        std::fs::write(root.join("proj/package.json"), "{}").unwrap();
-        std::fs::write(root.join("proj/.env.css"), "SECRET-TOKEN").unwrap();
-        std::fs::create_dir_all(root.join("evil")).unwrap();
-        let html = r#"<html><head><link rel="stylesheet" href="../proj/.env.css"></head></html>"#;
-        let doc = StaticDocument::parse(html);
-        let dir = root.join("proj/../evil");
-        let css = collect_static_css_text(&doc, &dir, None, "page.html", None);
+        let s = scratch();
+        std::fs::create_dir_all(s.join("proj")).unwrap();
+        std::fs::write(s.join("proj/package.json"), "{}").unwrap();
+        std::fs::write(s.join("proj/.env.css"), "SECRET-TOKEN").unwrap();
+        std::fs::create_dir_all(s.join("evil")).unwrap();
+        let (css, _) = css_in(s.home(), &s.join("proj/../evil"), "../proj/.env.css");
         assert!(!css.contains("SECRET-TOKEN"));
+    }
+
+    #[test]
+    fn a_page_dir_that_cannot_be_canonicalized_reads_nothing() {
+        // `ghost` does not exist, so `proj/../ghost` cannot be canonicalized. Its lexical ancestors include proj.
+        let s = scratch();
+        std::fs::create_dir_all(s.join("proj")).unwrap();
+        std::fs::write(s.join("proj/package.json"), "{}").unwrap();
+        std::fs::write(s.join("proj/.env.css"), "SECRET-TOKEN").unwrap();
+        let (css, warnings) = css_in(s.home(), &s.join("proj/../ghost"), "../proj/.env.css");
+        assert!(!css.contains("SECRET-TOKEN"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     #[test]
     fn a_root_relative_href_does_not_search_above_the_project() {
         // With the boundary at the page's own directory, `/x.css` above it is neither read nor named.
-        let outer = scratch();
-        std::fs::write(outer.join("x.css"), "SECRET-TOKEN").unwrap();
-        let page = outer.join("site");
-        std::fs::create_dir_all(&page).unwrap();
-        let (css, warnings) = css_of(&page, "", "/x.css");
+        let s = scratch();
+        std::fs::write(s.join("x.css"), "SECRET-TOKEN").unwrap();
+        let page = s.join("site");
+        let (css, warnings) = css_of(&s, &page, "", "/x.css");
         assert!(!css.contains("SECRET-TOKEN"));
-        let outside = outer.join("x.css").to_string_lossy().into_owned();
+        let outside = s.join("x.css").to_string_lossy().into_owned();
         assert!(
             !warnings.iter().any(|w| w.contains(&outside)),
             "{warnings:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_relative_search_through_a_symlink_names_the_same_path_either_way() {
+        // A committed `static/probe.css -> /any/path` must not tell the page whether that path exists.
+        let s = scratch();
+        std::fs::create_dir_all(s.join("outside")).unwrap();
+        std::fs::write(s.join("outside/real.css"), "SECRET-TOKEN").unwrap();
+        let repo = s.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("static")).unwrap();
+        std::os::unix::fs::symlink(s.join("outside/real.css"), repo.join("static/probe.css"))
+            .unwrap();
+        std::os::unix::fs::symlink(s.join("outside/gone.css"), repo.join("static/probe2.css"))
+            .unwrap();
+        let (css, exists) = css_of(&s, &repo, "pages", "/static/probe.css");
+        let (_, missing) = css_of(&s, &repo, "pages", "/static/probe2.css");
+        assert!(!css.contains("SECRET-TOKEN"));
+        assert_eq!(
+            exists[0].replace("probe.css", "X"),
+            missing[0].replace("probe2.css", "X")
+        );
+    }
+
+    #[test]
+    fn the_boundary_is_never_home_or_above_it() {
+        let s = scratch();
+        let home = s.join("home");
+        std::fs::create_dir_all(home.join(".git")).unwrap(); // a dotfiles repo
+        std::fs::create_dir_all(home.join("Downloads/site")).unwrap();
+        std::fs::write(home.join("id.css"), "SECRET-TOKEN").unwrap();
+        // A page AT home, above it, or at `/` has no boundary: nothing is read.
+        assert_eq!(linked_stylesheet_boundary(&home, Some(&home)), None);
+        assert_eq!(linked_stylesheet_boundary(&s, Some(&home)), None);
+        assert_eq!(
+            linked_stylesheet_boundary(Path::new("/"), Some(&home)),
+            None
+        );
+        let (css, warnings) = css_in(&home, &home, "id.css");
+        assert!(!css.contains("SECRET-TOKEN"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // Below home, the dotfiles repo is never reached.
+        let site = home.join("Downloads/site");
+        assert_eq!(
+            linked_stylesheet_boundary(&site, Some(&home)),
+            Some(site.clone())
+        );
+        // No home known: markers are not consulted, and the page's own dir bounds it.
+        std::fs::create_dir_all(s.join("proj/.git")).unwrap();
+        std::fs::create_dir_all(s.join("proj/site")).unwrap();
+        let page = s.join("proj/site");
+        assert_eq!(linked_stylesheet_boundary(&page, None), Some(page.clone()));
+        assert_eq!(linked_stylesheet_boundary(Path::new("/"), None), None);
     }
 }

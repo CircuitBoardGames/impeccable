@@ -679,6 +679,7 @@ dependencies = [
  "impeccable-detect",
  "impeccable-html",
  "indexmap",
+ "libc",
  "once_cell",
  "regex",
  "scraper",
