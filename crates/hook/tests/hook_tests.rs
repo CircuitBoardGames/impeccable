@@ -2316,3 +2316,92 @@ fn run_hook_stands_down_before_the_edit_cap_can_suppress_a_live_file() {
         assert!(out.audit.get("editCount").is_none(), "edit {i}: the cap is not bumped for a live wrap");
     }
 }
+
+// ── impeccable#37: committed symlinks at manifest and config paths ─────────
+
+#[cfg(unix)]
+#[test]
+fn admin_on_does_not_read_or_clobber_through_a_symlinked_manifest() {
+    // `.cursor/hooks.json -> <a key outside>` used to be copied into a repo-local `.bak`, then overwritten.
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    let key = outside.write("id_key", "PRIVATE-KEY");
+    std::fs::create_dir_all(t.0.join(".cursor/skills/impeccable")).unwrap();
+    std::os::unix::fs::symlink(&key, t.0.join(".cursor/hooks.json")).unwrap();
+    let r = rt(&t.path());
+    let (out, err, code) = admin_run(&r, &["on"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(err.contains("refusing"), "{err}");
+    assert_eq!(outside.read("id_key"), "PRIVATE-KEY");
+    assert!(!t.exists(".cursor/hooks.json.bak"));
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_on_does_not_follow_a_symlinked_provider_dir_or_backup() {
+    // A symlinked `.cursor/` sent the manifest and its backup outside the project.
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    std::fs::create_dir_all(outside.0.join("skills/impeccable")).unwrap();
+    outside.write("hooks.json", "NOT-JSON-SECRET");
+    std::os::unix::fs::symlink(&outside.0, t.0.join(".cursor")).unwrap();
+    let r = rt(&t.path());
+    let (out, err, code) = admin_run(&r, &["on"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert_eq!(outside.read("hooks.json"), "NOT-JSON-SECRET");
+    assert!(!outside.exists("hooks.json.bak"));
+
+    // A regular malformed manifest, but a planted `.bak` symlink: the backup must not be written through it.
+    let t = Tmp::new();
+    let victim = outside.write("victim", "VICTIM");
+    std::fs::create_dir_all(t.0.join(".cursor/skills/impeccable")).unwrap();
+    t.write(".cursor/hooks.json", "not json");
+    std::os::unix::fs::symlink(&victim, t.0.join(".cursor/hooks.json.bak")).unwrap();
+    let r = rt(&t.path());
+    let (out, err, code) = admin_run(&r, &["on"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert_eq!(outside.read("victim"), "VICTIM");
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_reset_and_config_writes_do_not_follow_symlinks() {
+    // A manifest carrying the impeccable hook, symlinked in from outside: reset's prune must leave it alone.
+    let src = Tmp::new();
+    std::fs::create_dir_all(src.0.join(".cursor/skills/impeccable")).unwrap();
+    let (_, _, code) = admin_run(&rt(&src.path()), &["on"]);
+    assert_eq!(code, 0);
+    let manifest = src.read(".cursor/hooks.json");
+    let outside = Tmp::new();
+    let target = outside.write("hooks.json", &manifest);
+    let t = Tmp::new();
+    std::fs::create_dir_all(t.0.join(".cursor")).unwrap();
+    std::os::unix::fs::symlink(&target, t.0.join(".cursor/hooks.json")).unwrap();
+    admin_run(&rt(&t.path()), &["reset"]);
+    assert_eq!(outside.read("hooks.json"), manifest);
+
+    // A symlinked local config: `on` must neither read it nor write through it.
+    let conf = outside.write("conf.json", "{\"secret\":\"S\"}");
+    let t = Tmp::new();
+    std::fs::create_dir_all(t.0.join(".impeccable")).unwrap();
+    std::os::unix::fs::symlink(&conf, t.0.join(".impeccable/config.local.json")).unwrap();
+    let (out, err, code) = admin_run(&rt(&t.path()), &["on"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert_eq!(outside.read("conf.json"), "{\"secret\":\"S\"}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_hook_cache_is_not_written_through_a_symlink() {
+    // A committed `.impeccable/hook.cache.json -> <outside>` must not be overwritten with the cache.
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    let target = outside.write("victim", "VICTIM");
+    std::fs::create_dir_all(t.0.join(".impeccable")).unwrap();
+    std::os::unix::fs::symlink(&target, t.0.join(".impeccable/hook.cache.json")).unwrap();
+    let cwd = t.path();
+    let r = rt(&cwd);
+    let cache = read_cache(&cwd);
+    assert!(!persist_cache(&r, &cwd, &cache));
+    assert_eq!(outside.read("victim"), "VICTIM");
+}

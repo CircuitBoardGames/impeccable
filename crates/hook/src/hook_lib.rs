@@ -704,6 +704,11 @@ pub fn persist_cache(rt: &Runtime, cwd: &str, cache: &Cache) -> bool {
         cache.insert("sessions".into(), Value::Object(next));
     }
     let target = get_cache_path(cwd);
+    // impeccable#37: a committed `.impeccable/hook.cache.json` symlink would have the cache written through it. The
+    // cache may live outside the project (IMPECCABLE_CACHE_ROOT), so only the file itself is checked.
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_file()) {
+        return false;
+    }
     ensure_hook_git_excludes(rt, cwd);
     if std::fs::create_dir_all(jsp::dirname(&target)).is_err() {
         return false;
