@@ -182,9 +182,9 @@ pub fn apply_deferred_svelte_component_accepts(cwd: &str, env: &Env) -> Value {
     // is left in place, not removed by that path. Nothing is written unless the truncate and rewind both worked,
     // or the new list would land after the old one.
     if handle.set_len(0).and_then(|_| handle.rewind()).is_ok() && !remaining.is_empty() {
-        let _ = write!(
+        let _ = writeln!(
             handle,
-            "{}\n",
+            "{}",
             crate::util::json_pretty(&json!({ "accepts": remaining }))
         );
     }
