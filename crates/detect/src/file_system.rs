@@ -102,7 +102,12 @@ fn walk_dir_within(
     };
     let mut entries: Vec<(String, EntryKind)> = Vec::new();
     for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        // A name that is not UTF-8 is skipped: its lossy form names a different path, which can be a symlink planted
+        // beside it (`a\xff.css` next to `a\u{FFFD}.css -> /etc/passwd`), and the scan would read that instead.
+        // JS-PARITY: Node decodes such names lossily too.
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
         let kind = match entry.file_type() {
             Ok(t) if t.is_dir() => EntryKind::Dir,
             Ok(t) if t.is_file() => EntryKind::File,
@@ -628,6 +633,30 @@ mod tests {
         let files = walk_dir(&root.to_string_lossy());
         let names: Vec<String> = files.iter().map(|f| jsp::basename(f)).collect();
         assert_eq!(names, ["alias.css", "app.css"], "{files:?}");
+        // The root is canonicalized: scanned through a symlink to it, the in-repo symlink still counts as inside.
+        symlink(&root, s.0.join("root-link")).unwrap();
+        let files = walk_dir(&s.0.join("root-link").to_string_lossy());
+        let names: Vec<String> = files.iter().map(|f| jsp::basename(f)).collect();
+        assert_eq!(names, ["alias.css", "app.css"], "{files:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_is_not_read_through_its_lossy_twin() {
+        // `a\xff.css` decodes lossily to `a\u{FFFD}.css`, which is a symlink to a file outside the root.
+        use std::os::unix::ffi::OsStrExt;
+        let s = scratch();
+        std::fs::create_dir_all(s.0.join("outside")).unwrap();
+        std::fs::write(s.0.join("outside/token.css"), "SECRET-TOKEN").unwrap();
+        let root = s.0.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"a\xff.css")), ".a{}").unwrap();
+        std::os::unix::fs::symlink(s.0.join("outside/token.css"), root.join("a\u{FFFD}.css"))
+            .unwrap();
+        std::fs::write(root.join("b.css"), ".b{}").unwrap();
+        let files = walk_dir(&root.to_string_lossy());
+        let names: Vec<String> = files.iter().map(|f| jsp::basename(f)).collect();
+        assert_eq!(names, ["b.css"], "{files:?}");
     }
 
     #[test]
