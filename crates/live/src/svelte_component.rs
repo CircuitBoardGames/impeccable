@@ -654,17 +654,29 @@ pub fn resolve_source_file(source_file: Option<&str>, cwd: &str) -> Result<Strin
     }
     // impeccable#47: the accept writes this file, and the check above is text. A committed `src/page.svelte ->
     // ~/.bashrc` passed it, and the write followed the link out of the project. Resolved on both sides, as the
-    // `/source` route does (#618), the file must still be inside the project.
-    let inside = match (std::fs::canonicalize(cwd), std::fs::canonicalize(&full)) {
-        (Ok(root), Ok(real)) => real
-            .strip_prefix(&root)
-            .is_ok_and(|r| !r.as_os_str().is_empty()),
-        _ => false,
-    };
-    if !inside {
+    // `/source` route does (#618), the file must still be inside the project, and not under `.git/` (a committed
+    // `src/page.svelte -> ../.git/config`), which a checkout cannot commit and the auditLog rule (#81) also refuses.
+    // The resolved path is what is returned, so the read and the write go to the file that was checked.
+    let (Ok(root), Ok(real)) = (std::fs::canonicalize(cwd), std::fs::canonicalize(&full)) else {
         return Err("Svelte-component source file escapes project root".to_string());
+    };
+    let is_git = |n: &std::ffi::OsStr| {
+        n.to_str()
+            .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
+    };
+    match real.strip_prefix(&root) {
+        Ok(r) if !r.as_os_str().is_empty() => {
+            if r.components()
+                .any(|c| matches!(c, std::path::Component::Normal(n) if is_git(n)))
+            {
+                return Err("Svelte-component source file is under .git/".to_string());
+            }
+        }
+        _ => return Err("Svelte-component source file escapes project root".to_string()),
     }
-    Ok(full)
+    real.into_os_string()
+        .into_string()
+        .map_err(|_| "Invalid svelte-component source file".to_string())
 }
 
 /// impeccable#47: the directory a session's variants and `params.json` are read from: the one its manifest was
@@ -2258,7 +2270,7 @@ mod session_id_tests {
 
     #[test]
     fn an_accept_reads_its_variant_from_the_session_not_from_component_dir() {
-        // impeccable#47: `componentDir` is a manifest field; `../../outside` once chose the variant read from disk.
+        // impeccable#47: `componentDir` is a manifest field; `../outside` once chose the variant read from disk.
         let t = scratch();
         let (cwd, m) = accept_session(&t, "../outside");
         let outside = t.0.join("outside");
@@ -2288,7 +2300,107 @@ mod session_id_tests {
         std::os::unix::fs::symlink(&secret, &v1).unwrap();
         let out = inline_svelte_component_accept(&m, "1", None, &cwd).unwrap();
         assert_eq!(out["handled"], Value::Bool(false), "{out}");
+        assert_eq!(out["error"], "Variant 1 not found", "{out}");
         let page = std::fs::read_to_string(jsp::join(&[&cwd, "src/Page.svelte"])).unwrap();
         assert_eq!(page, "<h1>Old</h1>\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_accept_does_not_read_a_symlinked_params_file() {
+        // Like a variant, a `params.json` this tool wrote is a regular file.
+        let t = scratch();
+        let (cwd, m) = accept_session(&t, "node_modules/.impeccable-live/abc");
+        let secret = t.0.join("secret.json");
+        std::fs::write(&secret, r#"{"1":[{"id":"SECRET"}]}"#).unwrap();
+        let dir = component_session_dir("abc", &cwd);
+        std::fs::copy(&secret, jsp::join(&[&dir, "params.json"])).unwrap();
+        assert!(
+            !read_declared_params(&m, "1").is_empty(),
+            "control: a regular params.json is read"
+        );
+        std::fs::remove_file(jsp::join(&[&dir, "params.json"])).unwrap();
+        std::os::unix::fs::symlink(&secret, jsp::join(&[&dir, "params.json"])).unwrap();
+        assert!(read_declared_params(&m, "1").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_accept_follows_links_that_stay_in_the_project() {
+        // Not every link is refused: the project opened through a symlinked path (macOS `/var` is one), and a source
+        // in an in-project linked directory, are both accepted, and written in place.
+        let t = scratch();
+        let (cwd, m) = accept_session(&t, "node_modules/.impeccable-live/abc");
+        let shared = jsp::join(&[&cwd, "shared"]);
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::rename(
+            jsp::join(&[&cwd, "src/Page.svelte"]),
+            jsp::join(&[&shared, "Page.svelte"]),
+        )
+        .unwrap();
+        std::fs::remove_dir(jsp::join(&[&cwd, "src"])).unwrap();
+        std::os::unix::fs::symlink("shared", jsp::join(&[&cwd, "src"])).unwrap();
+        let via = s(&t.0.join("via"));
+        std::os::unix::fs::symlink(&cwd, &via).unwrap();
+        // The path returned, which the accept reads and writes, is the one that was checked: the resolved file.
+        assert_eq!(
+            resolve_source_file(Some("src/Page.svelte"), &via).unwrap(),
+            jsp::join(&[&shared, "Page.svelte"])
+        );
+        let out = inline_svelte_component_accept(&m, "1", None, &via).unwrap();
+        assert_ne!(out["handled"], Value::Bool(false), "{out}");
+        let page = std::fs::read_to_string(jsp::join(&[&shared, "Page.svelte"])).unwrap();
+        assert!(page.contains("<h1>New</h1>"), "{page}");
+        assert!(std::fs::symlink_metadata(jsp::join(&[&cwd, "src"]))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_accept_does_not_write_into_git() {
+        // A committed `src/Page.svelte -> ../.git/config` is inside the project, but a checkout cannot commit `.git/`.
+        let t = scratch();
+        let (cwd, m) = accept_session(&t, "node_modules/.impeccable-live/abc");
+        let git = jsp::join(&[&cwd, ".git"]);
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(jsp::join(&[&git, "config"]), "<h1>Old</h1>\n").unwrap();
+        let page = jsp::join(&[&cwd, "src/Page.svelte"]);
+        std::fs::remove_file(&page).unwrap();
+        std::os::unix::fs::symlink("../.git/config", &page).unwrap();
+        let err = inline_svelte_component_accept(&m, "1", None, &cwd).unwrap_err();
+        assert!(err.contains("under .git/"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(jsp::join(&[&git, "config"])).unwrap(),
+            "<h1>Old</h1>\n"
+        );
+        // As for the auditLog (#81), the name is compared without case: on macOS and Windows `.Git` is `.git`.
+        std::fs::rename(&git, jsp::join(&[&cwd, ".Git"])).unwrap();
+        std::fs::remove_file(&page).unwrap();
+        std::os::unix::fs::symlink("../.Git/config", &page).unwrap();
+        let err = inline_svelte_component_accept(&m, "1", None, &cwd).unwrap_err();
+        assert!(err.contains("under .git/"), "{err}");
+    }
+
+    #[test]
+    fn an_insert_accept_reads_its_variant_from_the_session_not_from_component_dir() {
+        // The insert branch shares the variant read; pinned so a split of the two branches keeps it.
+        let t = scratch();
+        let (cwd, mut m) = accept_session(&t, "../outside");
+        m.insert("mode".into(), Value::String("insert".into()));
+        m.insert("insertLine".into(), Value::from(2));
+        let outside = t.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("v1.svelte"), "<h1>SECRET</h1>\n").unwrap();
+        let out = inline_svelte_component_accept(&m, "1", None, &cwd).unwrap();
+        assert_ne!(out["handled"], Value::Bool(false), "{out}");
+        let page = std::fs::read_to_string(jsp::join(&[&cwd, "src/Page.svelte"])).unwrap();
+        assert!(
+            page.contains("<h1>Old</h1>")
+                && page.contains("<h1>New</h1>")
+                && !page.contains("SECRET"),
+            "{page}"
+        );
     }
 }
