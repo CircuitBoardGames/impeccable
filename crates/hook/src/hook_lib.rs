@@ -2428,8 +2428,15 @@ pub fn write_audit_log(rt: &Runtime, entry: &Map<String, Value>, cwd: &str) -> b
     };
     // impeccable#81: both project config files can be committed by the checkout's author, who would otherwise append
     // a line to `~/.bashrc` on every hook run. A path from either must stay inside the project and is never a
-    // symlink there. `IMPECCABLE_HOOK_LOG` is the user's own environment and may name any path.
-    if from_config && !crate::util::project_file_ok(&base_cwd, &expanded) {
+    // symlink there. Nor is it under `.git/`, which a checkout cannot commit: an appended line in an existing
+    // `.git/hooks/*` runs at the next git command. `IMPECCABLE_HOOK_LOG` is the user's own environment and may name
+    // any path.
+    let in_git_dir = || {
+        std::path::Path::new(&expanded)
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(n) if n.eq_ignore_ascii_case(".git")))
+    };
+    if from_config && (!crate::util::project_file_ok(&base_cwd, &expanded) || in_git_dir()) {
         return false;
     }
     if std::fs::create_dir_all(jsp::dirname(&expanded)).is_err() {

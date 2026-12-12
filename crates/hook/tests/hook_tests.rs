@@ -1660,14 +1660,45 @@ fn a_committed_audit_log_path_cannot_leave_the_project() {
         );
         assert!(!std::path::Path::new(&format!("{}/new.ndjson", outside.path())).exists());
     }
+    // An absolute path through a directory that does not exist yet, then `..`: the text walk stopped inside the
+    // project, and `create_dir_all` made `nx` real before the open (review r1 of 4ed9c733a, finding 1).
+    let (t, entry) = project("config.json", "{}");
+    let target = format!("{}/nx/../../{outside_name}/victim", t.path());
+    t.write(
+        ".impeccable/config.json",
+        &json!({ "hook": { "auditLog": target } }).to_string(),
+    );
+    assert!(!write_audit_log(&r, &entry, "/elsewhere"), "{target}");
+    assert!(!t.exists("nx"), "nothing is created for a refused path");
     assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), "# rc\n");
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "v\n");
-    // The user's own environment variable may still name a path outside the project.
-    let (_t, entry) = project("config.json", "{}");
+    // Inside the project but under `.git/`, which a checkout cannot commit: an existing executable hook would run the
+    // appended line. Any case, for case-insensitive filesystems.
+    for (dir, target) in [
+        (".git/hooks", ".git/hooks/post-commit"),
+        (".git", ".git/config"),
+        (".Git/hooks", ".Git/hooks/pre-push"),
+    ] {
+        let (t, entry) = project(
+            "config.json",
+            &json!({ "hook": { "auditLog": target } }).to_string(),
+        );
+        t.write(target, "#!/bin/sh\n");
+        assert!(t.exists(dir));
+        assert!(!write_audit_log(&r, &entry, "/elsewhere"), "{target}");
+        assert_eq!(t.read(target), "#!/bin/sh\n", "{target}");
+    }
+    // The user's own environment variable may still name a path outside the project, and it wins over a hostile
+    // config.
+    let (_t, entry) = project("config.json", r#"{"hook":{"auditLog":"~/.bashrc"}}"#);
     let log = format!("{}/env.ndjson", outside.path());
-    let r = rt_with("/elsewhere", env(&[("IMPECCABLE_HOOK_LOG", &log)]));
+    let r = rt_with(
+        "/elsewhere",
+        env(&[("IMPECCABLE_HOOK_LOG", &log), ("HOME", &home.path())]),
+    );
     assert!(write_audit_log(&r, &entry, "/elsewhere"));
     assert!(std::path::Path::new(&log).exists());
+    assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), "# rc\n");
 }
 
 // ── hook-before-edit ──────────────────────────────────────────────────────
