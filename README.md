@@ -413,7 +413,7 @@ The installer preserves unrelated hook entries and settings. If a hook manifest 
 
 On an interactive `install`/`update`, Impeccable explains the hook and offers to install it (default yes). Your choice is remembered per-developer in the gitignored `.impeccable/config.local.json`, so you are not asked again; `--no-hooks` skips it for that run without recording anything. Hook lifecycle settings live under the `hook` key of `.impeccable/config.json`; detector ignores live under `detector`, shared by `/impeccable hooks` and `npx impeccable detect`.
 
-For debugging, set `hook.auditLog` in `.impeccable/config.json` to a path inside the project and not under `.git/`, even through a symlink (or the legacy `IMPECCABLE_HOOK_LOG` env var, which may name any path) to write one NDJSON line per hook invocation. Leave it unset for normal use.
+For debugging, set `hook.auditLog` in `.impeccable/config.json` to a path inside the project: not a symlink, and not under `.git/` even through a symlinked directory (or the legacy `IMPECCABLE_HOOK_LOG` env var, which may name any path) to write one NDJSON line per hook invocation. Leave it unset for normal use.
 
 ## Build path: comp-first or code-first
 
