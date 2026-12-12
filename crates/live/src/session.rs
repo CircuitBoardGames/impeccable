@@ -27,10 +27,10 @@ pub struct SessionStore {
     pub root_dir: String,
     pub legacy_root_dir: String,
     pub session_id: Option<String>,
-    /// impeccable#89: whether each store directory is a real one under the project (no link from the project
-    /// root down to it). A store that is not is neither read nor written.
-    root_ok: bool,
-    legacy_ok: bool,
+    /// impeccable#89: the project root the no-link walk starts from. The walk runs again on every operation, not
+    /// once: the live server keeps one store for its whole life, and a `git checkout` while it runs can replace a
+    /// real, ignored `sessions` directory with a committed link.
+    project: String,
 }
 
 pub struct DerivedState {
@@ -85,34 +85,45 @@ pub fn create_live_session_store(cwd: &str, env: &Env, session_id: Option<&str>)
         &impeccable_context::target_args::TargetOptions::default(),
         env,
     );
-    let inside = |rel: &str| crate::svelte_component::session_root_inside(&project, rel);
-    let root_ok = inside(&format!("{}/{}/sessions", IMPECCABLE_DIR, LIVE_DIR));
-    let legacy_ok = inside(".impeccable-live/sessions");
-    if root_ok {
-        let _ = std::fs::create_dir_all(&root_dir);
-    }
-    SessionStore {
+    let store = SessionStore {
         root_dir,
         legacy_root_dir,
         session_id: session_id.map(String::from),
-        root_ok,
-        legacy_ok,
+        project,
+    };
+    if store.root_ok() {
+        let _ = std::fs::create_dir_all(&store.root_dir);
     }
+    store
 }
 
 impl SessionStore {
-    /// The journal to read for `id`, and whether it may be read at all. With neither usable, the primary path (for
-    /// its name only) and `false`: a regular file under a linked store directory is not the tool's to read.
+    /// Whether the primary store is a real directory under the project, measured now.
+    fn root_ok(&self) -> bool {
+        crate::svelte_component::session_root_inside(
+            &self.project,
+            &format!("{}/{}/sessions", IMPECCABLE_DIR, LIVE_DIR),
+        )
+    }
+
+    /// The same, for the legacy store.
+    fn legacy_ok(&self) -> bool {
+        crate::svelte_component::session_root_inside(&self.project, ".impeccable-live/sessions")
+    }
+
+    /// The journal to read for `id`, and whether it may be read at all. With neither usable, no path and `false`: a
+    /// regular file under a linked store directory is not the tool's to read, and a caller that reads
+    /// `DerivedState::journal_path` itself (`live-accept --bake`) must not be handed one.
     fn readable_journal(&self, id: &str) -> Result<(String, bool), String> {
         let primary = journal_path(&self.root_dir, id)?;
-        if self.root_ok && regular_file(&primary) {
+        if self.root_ok() && regular_file(&primary) {
             return Ok((primary, true));
         }
         let legacy = journal_path(&self.legacy_root_dir, id)?;
-        if self.legacy_ok && regular_file(&legacy) {
+        if self.legacy_ok() && regular_file(&legacy) {
             return Ok((legacy, true));
         }
-        Ok((primary, false))
+        Ok((String::new(), false))
     }
 
     /// JS: readState(id, { allowSnapshotFile })
@@ -127,7 +138,8 @@ impl SessionStore {
             });
         }
         let size = file_size(&journal);
-        if allow_snapshot_file {
+        // The snapshot cache lives in the primary store only; with only the legacy journal usable, it is not read.
+        if allow_snapshot_file && self.root_ok() {
             if let Some(sz) = size {
                 if let Some((snapshot, next_seq)) =
                     read_snapshot_file(&snapshot_path(&self.root_dir, id)?, id, sz)
@@ -156,7 +168,7 @@ impl SessionStore {
         snapshot: &Map<String, Value>,
         next_seq: i64,
     ) -> Result<(), String> {
-        if !self.root_ok {
+        if !self.root_ok() {
             return Ok(());
         }
         let sp = snapshot_path(&self.root_dir, id)?;
@@ -179,12 +191,12 @@ impl SessionStore {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if !self.root_ok {
+        if !self.root_ok() {
             return Err("the live session store is a link or not a directory".to_string());
         }
         let jp = journal_path(&self.root_dir, &id)?;
         let legacy = journal_path(&self.legacy_root_dir, &id)?;
-        if nothing_at(&jp) && self.legacy_ok && regular_file(&legacy) {
+        if nothing_at(&jp) && self.legacy_ok() && regular_file(&legacy) {
             let _ = std::fs::create_dir_all(jsp::dirname(&jp));
             let _ = copy_new(&legacy, &jp);
         }
@@ -226,7 +238,7 @@ impl SessionStore {
             journal_path(&self.legacy_root_dir, id),
         ) {
             (Ok(a), Ok(b)) => {
-                (self.root_ok && regular_file(&a)) || (self.legacy_ok && regular_file(&b))
+                (self.root_ok() && regular_file(&a)) || (self.legacy_ok() && regular_file(&b))
             }
             _ => false,
         }
@@ -263,8 +275,8 @@ impl SessionStore {
     pub fn list_active_sessions(&self) -> Vec<Map<String, Value>> {
         let mut ids: Vec<String> = Vec::new();
         for (dir, ok) in [
-            (&self.legacy_root_dir, self.legacy_ok),
-            (&self.root_dir, self.root_ok),
+            (&self.legacy_root_dir, self.legacy_ok()),
+            (&self.root_dir, self.root_ok()),
         ] {
             if !ok || !exists(dir) {
                 continue;
@@ -1005,7 +1017,10 @@ fn copy_new(from: &str, to: &str) -> std::io::Result<u64> {
         .write(true)
         .create_new(true)
         .open(to)?;
-    std::io::copy(&mut src, &mut dst)
+    let n = std::io::copy(&mut src, &mut dst)?;
+    // As `fs::copy`: the copy keeps the source's mode.
+    dst.set_permissions(src.metadata()?.permissions())?;
+    Ok(n)
 }
 
 fn write_snapshot(path: &str, snapshot: &Map<String, Value>, journal_bytes: i64, next_seq: i64) {
@@ -1163,7 +1178,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p.out("bashrc")).unwrap(), "mine");
         assert!(!p.out("new").exists());
         // The session still reads, from its journal.
-        assert!(store.get_snapshot("web", false).unwrap().is_some());
+        let web = store.get_snapshot("web", false).unwrap().unwrap();
+        assert!(
+            web.get("pendingEvent").is_some_and(|v| v.is_object()),
+            "{web:?}"
+        );
         // Control: a session with no link gets its snapshot written.
         assert!(store.append_event(&generate("ctl")).is_ok());
         assert!(p.sessions().join("ctl.snapshot.json").is_file());
@@ -1232,6 +1251,8 @@ mod tests {
             web.get("pendingEvent").is_none_or(|v| v.is_null()),
             "{web:?}"
         );
+        // Nor is its path handed to a caller that reads it itself (`live-accept --bake`).
+        assert_eq!(store.read_state("web", true).unwrap().journal_path, "");
         assert!(store.append_event(&generate("abc")).is_err());
         assert!(!p.out("live/sessions/abc.jsonl").exists());
         let before = std::fs::read_to_string(p.out("live/sessions/web.jsonl")).unwrap();
@@ -1322,5 +1343,77 @@ mod tests {
         std::fs::copy(p.out("snap.json"), p.sessions().join("web.snapshot.json")).unwrap();
         let web = p.store().get_snapshot("web", true).unwrap().unwrap();
         assert_eq!(web.get("marker"), Some(&json!("theirs")));
+    }
+
+    /// r1 H1: the server keeps one store for its life; a checkout while it runs can swap the store for a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_swapped_for_a_link_later_is_not_used() {
+        let p = Proj::new();
+        let store = p.store();
+        assert!(store.append_event(&generate("ctl")).is_ok(), "control");
+        std::fs::create_dir_all(p.out("sessions")).unwrap();
+        std::fs::remove_dir_all(p.sessions()).unwrap();
+        link(&p.out("sessions"), &p.sessions());
+        assert!(store.append_event(&generate("web")).is_err());
+        assert!(!p.out("sessions/web.jsonl").exists());
+        assert!(!p.out("sessions/web.snapshot.json").exists());
+        let _ = store.flush("web");
+        assert!(!p.out("sessions/web.snapshot.json").exists());
+    }
+
+    /// r1 M1: with only the legacy journal usable, the snapshot cache under a linked primary store is not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_under_a_linked_store_is_not_read() {
+        let p = Proj::new();
+        p.journal_text("web");
+        let other = p.0.join("other/.impeccable/live/sessions");
+        let mut snap: Value = serde_json::from_str(
+            &std::fs::read_to_string(other.join("web.snapshot.json")).unwrap(),
+        )
+        .unwrap();
+        snap["marker"] = json!("theirs");
+        std::fs::create_dir_all(p.out("live/sessions")).unwrap();
+        std::fs::write(
+            p.out("live/sessions/web.snapshot.json"),
+            serde_json::to_string(&snap).unwrap(),
+        )
+        .unwrap();
+        let legacy = p.0.join("proj/.impeccable-live/sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::copy(other.join("web.jsonl"), legacy.join("web.jsonl")).unwrap();
+        link(&p.out("live"), &p.0.join("proj/.impeccable/live"));
+        let web = p.store().get_snapshot("web", true).unwrap().unwrap();
+        assert!(
+            web.get("marker").is_none(),
+            "the linked store's snapshot was read"
+        );
+        assert!(
+            web.get("pendingEvent").is_some_and(|v| v.is_object()),
+            "control: the legacy journal is read"
+        );
+    }
+
+    /// r1 L3: the legacy copy keeps the journal's mode, as `fs::copy` did.
+    #[cfg(unix)]
+    #[test]
+    fn the_legacy_copy_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Proj::new();
+        let legacy = p.0.join("proj/.impeccable-live/sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("web.jsonl"), p.journal_text("web")).unwrap();
+        std::fs::set_permissions(
+            legacy.join("web.jsonl"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert!(p.store().append_event(&generate("web")).is_ok());
+        let mode = std::fs::metadata(p.sessions().join("web.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }
