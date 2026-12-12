@@ -1042,7 +1042,7 @@ The Rust post-edit, before-edit, and Stop hooks resolve design rules per target 
 
 #### 0.8 Audit log: `writeAuditLog(env, entry, cwd)`
 
-`baseCwd = entry.cwd (string) || cwd`. Target = `env.IMPECCABLE_HOOK_LOG` (string) else `readConfig(baseCwd).auditLog`; if none → return false (no-op). Expand `~/` with `$HOME || $USERPROFILE || '.'`; relative → `path.resolve(baseCwd, target)`. A target from the config (not the env var) is honoured only if it has no `..` component, resolves inside `baseCwd`, is not a symlink (`project_file_ok`), and has no `.git` component (any case); the config can be committed (impeccable#81). Otherwise no-op. Only the Rust hook reads `auditLog`. `mkdir -p`, append one NDJSON line: `JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n'` (entry's own `ts` overrides). Never throws.
+`baseCwd = entry.cwd (string) || cwd`. Target = `env.IMPECCABLE_HOOK_LOG` (string) else `readConfig(baseCwd).auditLog`; if none → return false (no-op). Expand `~/` with `$HOME || $USERPROFILE || '.'`; relative → `path.resolve(baseCwd, target)`. A target from the config (not the env var) is honoured only if it names a path under `baseCwd` as text (checked before any filesystem call), has no `..` component (a relative path is resolved first), resolves inside `baseCwd` and is not a symlink (`project_file_ok`), and, resolved through any symlinks, is not under `.git/` (any case); the config can be committed (impeccable#81). Otherwise no-op. Only the Rust hook reads `auditLog`. `mkdir -p`, append one NDJSON line: `JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n'` (entry's own `ts` overrides). Never throws.
 
 #### 0.9 Detector loading: `loadDetector()`
 
@@ -1262,7 +1262,7 @@ Node runtime guard in every built command: `node -e "process.exit(Math.min(parse
   "hook": {
     "enabled": true,               // false disables hook.mjs + hook-before-edit.mjs (not manual detect)
     "quiet": false,                // true: no clean/pending acks
-    "auditLog": "path.ndjson",     // NDJSON audit log (inside the project root, not under .git/, no ..)
+    "auditLog": "path.ndjson",     // NDJSON audit log (inside the project root, not under .git/)
     "perEditRules": "immediate",   // or "all"
     "consent": "accepted",         // written by CLI installer / hook-admin on (local file)
     "limits": { "maxFindings": 5, "maxChars": 8000, "maxFileBytes": 131072 },

@@ -1688,6 +1688,36 @@ fn a_committed_audit_log_path_cannot_leave_the_project() {
         assert!(!write_audit_log(&r, &entry, "/elsewhere"), "{target}");
         assert_eq!(t.read(target), "#!/bin/sh\n", "{target}");
     }
+    // A committed symlink to `.git` or `.git/hooks`: the text names no `.git`, the resolved path does (review r2 of
+    // 485d06abd, finding 1).
+    for (link, to, target) in [
+        ("link", ".git", "link/config"),
+        ("hlink", ".git/hooks", "hlink/post-commit"),
+    ] {
+        let (t, entry) = project(
+            "config.json",
+            &json!({ "hook": { "auditLog": target } }).to_string(),
+        );
+        t.write(".git/config", "[core]\n");
+        t.write(".git/hooks/post-commit", "#!/bin/sh\n");
+        std::os::unix::fs::symlink(format!("{}/{to}", t.path()), format!("{}/{link}", t.path()))
+            .unwrap();
+        assert!(!write_audit_log(&r, &entry, "/elsewhere"), "{target}");
+        assert_eq!(t.read(".git/config"), "[core]\n", "{target}");
+        assert_eq!(t.read(".git/hooks/post-commit"), "#!/bin/sh\n", "{target}");
+    }
+    // An absolute path that resolves into the project but does not name it as text, here through a symlink outside:
+    // refused before any lookup, as a UNC or automount path must be (review r2 of 485d06abd, finding 2).
+    let (t, entry) = project("config.json", "{}");
+    let alias = format!("{}/alias", outside.path());
+    std::os::unix::fs::symlink(t.path(), &alias).unwrap();
+    let target = format!("{alias}/log.ndjson");
+    t.write(
+        ".impeccable/config.json",
+        &json!({ "hook": { "auditLog": target } }).to_string(),
+    );
+    assert!(!write_audit_log(&r, &entry, "/elsewhere"), "{target}");
+    assert!(!t.exists("log.ndjson"));
     // The user's own environment variable may still name a path outside the project, and it wins over a hostile
     // config.
     let (_t, entry) = project("config.json", r#"{"hook":{"auditLog":"~/.bashrc"}}"#);

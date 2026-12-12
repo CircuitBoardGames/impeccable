@@ -2404,6 +2404,44 @@ pub fn expand_scan_targets(rt: &Runtime, primaries: &[String], project_cwd: &str
 
 // ── audit log ─────────────────────────────────────────────────────────────
 
+/// impeccable#81: whether an `auditLog` path taken from a project config file may be appended to.
+/// - As text, before any filesystem call, it must lie under the project: merely looking up a UNC path (Windows) or
+///   an automount path (macOS `/net`) reaches the network.
+/// - `project_file_ok`: no `..`, not a symlink, and its nearest existing ancestor resolves inside the project.
+/// - As the kernel will resolve it, it must not be under `.git/`, which a checkout cannot commit: a line appended to
+///   an existing `.git/hooks/*` runs at the next git command, and one in `.git/config` breaks git. Resolved, because
+///   a committed `link -> .git` turns `link/config` into `.git/config`, and canonicalizing also turns Windows short
+///   and trailing-dot names into the real one.
+fn config_audit_log_ok(base_cwd: &str, path: &str) -> bool {
+    use std::path::{Component, Path, PathBuf};
+    if !Path::new(path).starts_with(base_cwd) || !crate::util::project_file_ok(base_cwd, path) {
+        return false;
+    }
+    let Ok(root) = std::fs::canonicalize(base_cwd) else {
+        return false;
+    };
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut at = Path::new(path);
+    let resolved: PathBuf = loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            break missing.iter().rev().fold(real, |p, n| p.join(n));
+        }
+        let (Some(name), Some(parent)) = (at.file_name(), at.parent()) else {
+            return false;
+        };
+        missing.push(name);
+        at = parent;
+    };
+    let is_git = |n: &std::ffi::OsStr| {
+        n.to_str()
+            .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
+    };
+    resolved.strip_prefix(&root).is_ok_and(|rel| {
+        !rel.components()
+            .any(|c| matches!(c, Component::Normal(n) if is_git(n)))
+    })
+}
+
 /// JS: writeAuditLog(env, entry, cwd)
 pub fn write_audit_log(rt: &Runtime, entry: &Map<String, Value>, cwd: &str) -> bool {
     let base_cwd = str_field(entry, "cwd").unwrap_or(cwd).to_string();
@@ -2427,16 +2465,9 @@ pub fn write_audit_log(rt: &Runtime, entry: &Map<String, Value>, cwd: &str) -> b
         rt.resolve(&[&base_cwd, &target])
     };
     // impeccable#81: both project config files can be committed by the checkout's author, who would otherwise append
-    // a line to `~/.bashrc` on every hook run. A path from either must stay inside the project and is never a
-    // symlink there. Nor is it under `.git/`, which a checkout cannot commit: an appended line in an existing
-    // `.git/hooks/*` runs at the next git command. `IMPECCABLE_HOOK_LOG` is the user's own environment and may name
-    // any path.
-    let in_git_dir = || {
-        std::path::Path::new(&expanded)
-            .components()
-            .any(|c| matches!(c, std::path::Component::Normal(n) if n.eq_ignore_ascii_case(".git")))
-    };
-    if from_config && (!crate::util::project_file_ok(&base_cwd, &expanded) || in_git_dir()) {
+    // a line to `~/.bashrc` on every hook run. `IMPECCABLE_HOOK_LOG` is the user's own environment and may name any
+    // path.
+    if from_config && !config_audit_log_ok(&base_cwd, &expanded) {
         return false;
     }
     if std::fs::create_dir_all(jsp::dirname(&expanded)).is_err() {
