@@ -118,10 +118,21 @@ fn write_no_follow(path: &str, text: &str) -> std::io::Result<()> {
 /// tool never writes through such a link, but the scaffold then tells the agent to edit `v1.svelte` and to write
 /// `params.json` in place, and the agent's own write followed a committed `v1.svelte -> ~/.bashrc`. Removing a link
 /// never touches its target.
+/// r2: it does nothing unless `dir` is itself a real directory (its callers also run `session_dir_inside`), and it
+/// works on each entry's own `OsString` path, so a non-UTF-8 name neither escapes it nor stands in for another.
 fn clear_session_links(dir: &str) {
-    for entry in crate::source_search::read_dir_sorted(dir).unwrap_or_default() {
-        if !entry.is_file && !entry.is_dir {
-            let _ = std::fs::remove_file(jsp::join(&[dir, &entry.name]));
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let keep = entry
+            .file_type()
+            .is_ok_and(|t| !t.is_symlink() && (t.is_file() || t.is_dir()));
+        if !keep {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -2928,7 +2939,13 @@ mod session_id_tests {
         std::fs::write(outside.join("x"), "mine").unwrap();
         std::os::unix::fs::symlink(outside.join("x"), jsp::join(&[&dir, "v1.svelte"])).unwrap();
         std::os::unix::fs::symlink(outside.join("y"), jsp::join(&[&dir, "params.json"])).unwrap();
+        std::fs::write(outside.join("m"), "mine").unwrap();
+        std::os::unix::fs::symlink(outside.join("m"), jsp::join(&[&dir, "manifest.json"])).unwrap();
+        std::fs::create_dir_all(outside.join("d")).unwrap();
+        std::os::unix::fs::symlink(outside.join("d"), jsp::join(&[&dir, "linked-dir"])).unwrap();
         std::fs::write(jsp::join(&[&dir, "notes.txt"]), "kept").unwrap();
+        std::fs::create_dir_all(jsp::join(&[&dir, "r1"])).unwrap();
+        std::fs::write(jsp::join(&[&dir, "r1", "v1.svelte"]), "kept").unwrap();
         scaffold_svelte_component_insert_session(
             "web",
             1,
@@ -2947,10 +2964,88 @@ mod session_id_tests {
             "v1.svelte is still a link"
         );
         assert!(kind("params.json").is_err(), "params.json is still a link");
+        assert!(
+            kind("manifest.json").unwrap().is_file(),
+            "manifest.json is still a link"
+        );
+        assert!(kind("linked-dir").is_err(), "a link to a directory is kept");
         assert_eq!(std::fs::read_to_string(outside.join("x")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(outside.join("m")).unwrap(), "mine");
         assert!(!outside.join("y").exists());
-        // Control: a regular file the session holds is not removed.
+        assert!(outside.join("d").is_dir());
+        // Controls: a regular file and a real directory the session holds are kept.
         assert!(kind("notes.txt").unwrap().is_file());
+        assert!(exists(&jsp::join(&[&dir, "r1", "v1.svelte"])));
+    }
+
+    /// r2 M-B: the clearing runs first, so the scaffold tests no longer reach the writers' own refusal of a link.
+    #[cfg(unix)]
+    #[test]
+    fn the_session_writers_never_follow_a_link() {
+        let t = scratch();
+        let outside = t.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("live"), "mine").unwrap();
+        let dir = t.0.join("s");
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = s(&dir.join("live"));
+        let dangling = s(&dir.join("dangling"));
+        std::os::unix::fs::symlink(outside.join("live"), &live).unwrap();
+        std::os::unix::fs::symlink(outside.join("new"), &dangling).unwrap();
+        for path in [&live, &dangling] {
+            assert!(write_no_follow(path, "x").is_err());
+            assert!(write_new(path, "x").is_err());
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.join("live")).unwrap(),
+            "mine"
+        );
+        assert!(!outside.join("new").exists());
+        // Control: both write a path that is free, and `write_no_follow` a regular file.
+        let free = s(&dir.join("free"));
+        assert!(write_new(&free, "a").is_ok());
+        assert!(write_no_follow(&free, "b").is_ok());
+        assert_eq!(std::fs::read_to_string(&free).unwrap(), "b");
+    }
+
+    /// r2 L1: a link whose name is not UTF-8 is removed, and a regular file whose name is its lossy spelling is kept.
+    #[cfg(unix)]
+    #[test]
+    fn the_clearing_works_on_raw_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = scratch();
+        let dir = t.0.join("web");
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join(std::ffi::OsStr::from_bytes(b"v\xff.svelte"));
+        std::os::unix::fs::symlink("/nonexistent", &raw).unwrap();
+        let lossy = dir.join("v\u{FFFD}.svelte");
+        std::fs::write(&lossy, "kept").unwrap();
+        clear_session_links(&s(&dir));
+        assert!(
+            std::fs::symlink_metadata(&raw).is_err(),
+            "the non-UTF-8 link survived"
+        );
+        assert!(lossy.is_file(), "the lossy namesake was removed");
+    }
+
+    /// r2 L2: a session directory that is itself a link is left alone, even if a caller forgot its guard.
+    #[cfg(unix)]
+    #[test]
+    fn the_clearing_does_not_reach_through_a_linked_session_dir() {
+        let t = scratch();
+        let outside = t.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink("/nonexistent", outside.join("theirs")).unwrap();
+        let dir = t.0.join("web");
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        clear_session_links(&s(&dir));
+        assert!(std::fs::symlink_metadata(outside.join("theirs")).is_ok());
+        // Control: through a real directory, the same link is removed.
+        let real = t.0.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink("/nonexistent", real.join("theirs")).unwrap();
+        clear_session_links(&s(&real));
+        assert!(std::fs::symlink_metadata(real.join("theirs")).is_err());
     }
 
     /// impeccable#87 r1 L2: a committed regular file in the next revision's slot does not stall every bump.
