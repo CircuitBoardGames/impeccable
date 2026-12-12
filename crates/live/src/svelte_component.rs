@@ -59,15 +59,31 @@ pub fn component_session_dir(id: &str, cwd: &str) -> String {
 /// the project: the root itself if it exists, else its nearest existing ancestor, which a `create_dir_all` would
 /// extend. A checkout can commit `node_modules/.impeccable-live -> ~` (or the link on `node_modules`, `.impeccable`,
 /// `.impeccable/live`), and the startup sweep then removed every directory it listed there. A dangling link is not
-/// inside. Every reader, remover and writer of a session root asks this first.
+/// inside. Nor is a root that resolves to the project itself or under its `.git/` (a committed
+/// `node_modules/.impeccable-live -> ../.git` is in the project, and the sweep removed `.git/objects`). Every reader,
+/// remover and writer of a session root asks this first.
 pub fn session_root_inside(cwd: &str, root_rel: &str) -> bool {
     let Ok(project) = std::fs::canonicalize(cwd) else {
         return false;
     };
-    let mut at = std::path::PathBuf::from(jsp::join(&[cwd, root_rel]));
+    let root = std::path::PathBuf::from(jsp::join(&[cwd, root_rel]));
+    let mut at = root.clone();
+    let is_git = |n: &std::ffi::OsStr| {
+        n.to_str()
+            .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
+    };
     loop {
         if std::fs::symlink_metadata(&at).is_ok() {
-            return std::fs::canonicalize(&at).is_ok_and(|real| real.starts_with(&project));
+            let Ok(real) = std::fs::canonicalize(&at) else {
+                return false;
+            };
+            let Ok(rel) = real.strip_prefix(&project) else {
+                return false;
+            };
+            return !(at == root && rel.as_os_str().is_empty())
+                && !rel
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::Normal(n) if is_git(n)));
         }
         if !at.pop() {
             return false;
@@ -86,14 +102,30 @@ pub fn ensure_runtime_helper(cwd: &str) -> String {
     if let Some(parent) = std::path::Path::new(&file).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if !exists(&file) {
-        let _ = std::fs::write(&file, "export { mount, unmount } from 'svelte';\n");
-    }
+    // impeccable#85: created, never written through. A committed `__runtime.js -> ~/.gitconfig` whose target is
+    // absent does not `exist`, and a plain write created the target.
+    let _ = write_new(&file, "export { mount, unmount } from 'svelte';\n");
     let probe = jsp::join(&[cwd, SVELTE_PROBE_FILE]);
-    if !exists(&probe) {
-        let _ = std::fs::write(&probe, "export const impeccableLivePreviewProbe = true;\n");
-    }
+    let _ = write_new(&probe, "export const impeccableLivePreviewProbe = true;\n");
     file
+}
+
+/// Creates `path` with `text`, or does nothing if anything is there: a file, a directory, or a link, dangling or not.
+fn write_new(path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+/// impeccable#85: a directory in a session root that the sweep may remove: one holding a `manifest.json` for its own
+/// name, as every session this tool scaffolds does. A root reached through an in-project link (`-> ../src`) lists the
+/// project's own directories, and none of those is a session.
+fn is_session_dir(root: &str, name: &str) -> bool {
+    read_manifest(&jsp::join(&[root, name, "manifest.json"]))
+        .is_ok_and(|m| m.get("id").and_then(|v| v.as_str()) == Some(name))
 }
 
 static SCRIPT_RE: Lazy<Regex> =
@@ -1932,7 +1964,12 @@ pub fn sweep_inactive_svelte_component_sessions(active_ids: &[String], cwd: &str
         };
         let mut kept_here = 0;
         for entry in entries {
-            if !entry.is_dir || entry.name.starts_with("__") {
+            if entry.name.starts_with("__") {
+                continue;
+            }
+            // Anything that is not a session is left, and so is the root that holds it.
+            if !entry.is_dir || !is_session_dir(&root, &entry.name) {
+                kept_here += 1;
                 continue;
             }
             if active_ids.iter().any(|a| !a.is_empty() && *a == entry.name) {
@@ -2467,7 +2504,13 @@ mod session_id_tests {
         let t = scratch();
         let cwd = s(&t.0.join("ctl"));
         for id in ["old", "live"] {
-            std::fs::create_dir_all(jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT, id])).unwrap();
+            let dir = jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT, id]);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                jsp::join(&[&dir, "manifest.json"]),
+                format!(r#"{{"id":"{id}"}}"#),
+            )
+            .unwrap();
         }
         sweep_inactive_svelte_component_sessions(&["live".to_string()], &cwd);
         assert!(!exists(&jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT, "old"])));
@@ -2476,17 +2519,90 @@ mod session_id_tests {
             let t = scratch();
             let (cwd, docs) = link_root(&t, link, target, docs);
             assert!(docs.is_dir(), "{link}: the layout reaches Documents");
+            // A session-shaped directory there too (another project's own session), which only the root check spares.
+            let other = docs.parent().unwrap().join("abc");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("manifest.json"), r#"{"id":"abc"}"#).unwrap();
             sweep_inactive_svelte_component_sessions(&[], &cwd);
             assert!(
                 docs.join("keep.txt").exists(),
                 "{link}: swept outside the project"
+            );
+            assert!(
+                other.is_dir(),
+                "{link}: swept a session outside the project"
             );
         }
     }
 
     #[cfg(unix)]
     #[test]
+    fn the_startup_sweep_removes_only_sessions_even_through_an_in_project_link() {
+        // A root linked to the project's own `.git`, to the project itself, or to `src` lists directories that are
+        // not sessions. Only a directory holding its own manifest is a session; anything else keeps the root.
+        for (link, target) in [
+            ("node_modules/.impeccable-live", "../.git"),
+            (".impeccable/live/previews", "../../.."),
+            ("node_modules/.impeccable-live", "../src"),
+        ] {
+            let t = scratch();
+            let cwd = s(&t.0.join("proj"));
+            for d in [".git/objects", "src/lib"] {
+                std::fs::create_dir_all(jsp::join(&[&cwd, d])).unwrap();
+                std::fs::write(jsp::join(&[&cwd, d, "keep.txt"]), "mine").unwrap();
+            }
+            let at = std::path::Path::new(&cwd).join(link);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, &at).unwrap();
+            sweep_inactive_svelte_component_sessions(&[], &cwd);
+            for d in [".git/objects", "src/lib"] {
+                assert!(
+                    exists(&jsp::join(&[&cwd, d, "keep.txt"])),
+                    "{link} -> {target}: {d}"
+                );
+            }
+        }
+        // In a real root: a session goes, a directory that is not one stays, and so does the root.
+        let t = scratch();
+        let cwd = s(&t.0.join("proj"));
+        let root = jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT]);
+        let old = jsp::join(&[&root, "old"]);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(jsp::join(&[&old, "manifest.json"]), r#"{"id":"old"}"#).unwrap();
+        std::fs::create_dir_all(jsp::join(&[&root, "mine"])).unwrap();
+        let other = jsp::join(&[&root, "other"]);
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(jsp::join(&[&other, "manifest.json"]), r#"{"id":"old"}"#).unwrap();
+        sweep_inactive_svelte_component_sessions(&[], &cwd);
+        assert!(!exists(&old));
+        assert!(exists(&jsp::join(&[&root, "mine"])), "not a session");
+        assert!(exists(&other), "its manifest is another id's");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_helper_is_never_written_through_a_link() {
+        let t = scratch();
+        let cwd = s(&t.0.join("proj"));
+        let root = jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT]);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = t.0.join("gitconfig");
+        std::os::unix::fs::symlink(&target, jsp::join(&[&root, "__runtime.js"])).unwrap();
+        std::os::unix::fs::symlink(t.0.join("probe"), jsp::join(&[&root, "__probe.js"])).unwrap();
+        ensure_runtime_helper(&cwd);
+        assert!(!target.exists() && !t.0.join("probe").exists());
+        // Control: with nothing there, both are created.
+        let ctl = s(&t.0.join("ctl"));
+        ensure_runtime_helper(&ctl);
+        assert!(exists(&jsp::join(&[&ctl, SVELTE_RUNTIME_FILE])));
+        assert!(exists(&jsp::join(&[&ctl, SVELTE_PROBE_FILE])));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn removing_sessions_does_not_follow_a_linked_session_root_out_of_the_project() {
+        // Layouts whose root is itself the link only prove that `remove_dir_all` unlinks it; the ones whose link is
+        // an ancestor (`node_modules`, `.impeccable`) are what the guard is for.
         for (link, target, docs) in linked_root_layouts() {
             let t = scratch();
             let (cwd, docs) = link_root(&t, link, target, docs);
@@ -2579,6 +2695,26 @@ mod session_id_tests {
         std::fs::create_dir_all(jsp::join(&[&cwd, "vendor/nm"])).unwrap();
         std::os::unix::fs::symlink("vendor/nm", jsp::join(&[&cwd, "node_modules"])).unwrap();
         assert!(session_root_inside(&cwd, SVELTE_COMPONENT_ROOT));
+        // So is the project opened through a link.
+        let via = s(&t.0.join("via"));
+        std::os::unix::fs::symlink(&cwd, &via).unwrap();
+        assert!(session_root_inside(&via, SVELTE_COMPONENT_ROOT));
+        // Not the project itself, nor anything under `.git/`, though both are in the project.
+        std::fs::remove_file(jsp::join(&[&cwd, "node_modules"])).unwrap();
+        std::fs::create_dir_all(jsp::join(&[&cwd, ".git"])).unwrap();
+        // A real `.GIT` too: on a case-sensitive filesystem a link to a missing one dangles and proves nothing.
+        std::fs::create_dir_all(jsp::join(&[&cwd, ".GIT"])).unwrap();
+        std::fs::create_dir_all(jsp::join(&[&cwd, "node_modules"])).unwrap();
+        let root = jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT]);
+        for (target, what) in [
+            ("..", "the project"),
+            ("../.git", "the .git dir"),
+            ("../.GIT", ".GIT"),
+        ] {
+            let _ = std::fs::remove_file(&root);
+            std::os::unix::fs::symlink(target, &root).unwrap();
+            assert!(!session_root_inside(&cwd, SVELTE_COMPONENT_ROOT), "{what}");
+        }
     }
 
     #[cfg(unix)]
