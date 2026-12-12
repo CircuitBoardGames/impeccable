@@ -101,21 +101,31 @@ pub fn create_live_session_store(cwd: &str, env: &Env, session_id: Option<&str>)
 }
 
 impl SessionStore {
-    fn readable_journal_path(&self, id: &str) -> Result<String, String> {
+    /// The journal to read for `id`, and whether it may be read at all. With neither usable, the primary path (for
+    /// its name only) and `false`: a regular file under a linked store directory is not the tool's to read.
+    fn readable_journal(&self, id: &str) -> Result<(String, bool), String> {
         let primary = journal_path(&self.root_dir, id)?;
         if self.root_ok && regular_file(&primary) {
-            return Ok(primary);
+            return Ok((primary, true));
         }
         let legacy = journal_path(&self.legacy_root_dir, id)?;
         if self.legacy_ok && regular_file(&legacy) {
-            return Ok(legacy);
+            return Ok((legacy, true));
         }
-        Ok(primary)
+        Ok((primary, false))
     }
 
     /// JS: readState(id, { allowSnapshotFile })
     pub fn read_state(&self, id: &str, allow_snapshot_file: bool) -> Result<DerivedState, String> {
-        let journal = self.readable_journal_path(id)?;
+        let (journal, usable) = self.readable_journal(id)?;
+        if !usable {
+            return Ok(DerivedState {
+                snapshot: base_snapshot(id),
+                next_seq: 1,
+                journal_path: journal,
+                size: -1,
+            });
+        }
         let size = file_size(&journal);
         if allow_snapshot_file {
             if let Some(sz) = size {
@@ -150,7 +160,7 @@ impl SessionStore {
             return Ok(());
         }
         let sp = snapshot_path(&self.root_dir, id)?;
-        let journal = self.readable_journal_path(id)?;
+        let (journal, _) = self.readable_journal(id)?;
         let size = file_size(&journal).unwrap_or(-1);
         write_snapshot(&sp, snapshot, size, next_seq);
         Ok(())
@@ -1216,6 +1226,12 @@ mod tests {
         let store = p.store();
         assert!(store.list_active_sessions().is_empty());
         assert!(!store.has("web"));
+        // A regular journal under the linked store is not read either.
+        let web = store.get_snapshot("web", true).unwrap().unwrap();
+        assert!(
+            web.get("pendingEvent").is_none_or(|v| v.is_null()),
+            "{web:?}"
+        );
         assert!(store.append_event(&generate("abc")).is_err());
         assert!(!p.out("live/sessions/abc.jsonl").exists());
         let before = std::fs::read_to_string(p.out("live/sessions/web.jsonl")).unwrap();
@@ -1269,6 +1285,11 @@ mod tests {
         let store = p.store();
         assert!(store.list_active_sessions().is_empty());
         assert!(!store.has("web"));
+        let web = store.get_snapshot("web", true).unwrap().unwrap();
+        assert!(
+            web.get("pendingEvent").is_none_or(|v| v.is_null()),
+            "{web:?}"
+        );
         assert!(store.append_event(&generate("web")).is_ok());
         let web = std::fs::read_to_string(p.sessions().join("web.jsonl")).unwrap();
         assert_eq!(
