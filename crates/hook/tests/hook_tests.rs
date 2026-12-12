@@ -1602,6 +1602,72 @@ fn write_audit_log_targets() {
     let r3 = rt_with("/elsewhere", env(&[("HOME", &cwd)]));
     assert!(write_audit_log(&r3, &entry, "/elsewhere"));
     assert!(t.exists("h.ndjson"));
+    // A config's own relative path, inside the project, as the README documents.
+    t.write(
+        ".impeccable/config.json",
+        r#"{"hook":{"auditLog":"logs/hook.ndjson"}}"#,
+    );
+    assert!(write_audit_log(&r2, &entry, "/elsewhere"));
+    assert!(t.exists("logs/hook.ndjson"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_committed_audit_log_path_cannot_leave_the_project() {
+    // impeccable#81: `.impeccable/config.json`, or a committed `config.local.json`, is the checkout author's. It
+    // must not append to `~/.bashrc` or any other file outside the project on every hook run.
+    let home = Tmp::new();
+    let outside = Tmp::new();
+    let bashrc = format!("{}/.bashrc", home.path());
+    let victim = format!("{}/victim", outside.path());
+    std::fs::write(&bashrc, "# rc\n").unwrap();
+    std::fs::write(&victim, "v\n").unwrap();
+    let outside_name = outside.path().rsplit('/').next().unwrap().to_string();
+    let r = rt_with("/elsewhere", env(&[("HOME", &home.path())]));
+    let project = |file: &str, body: &str| {
+        let t = Tmp::new();
+        t.write(&format!(".impeccable/{file}"), body);
+        let mut entry = Map::new();
+        entry.insert("cwd".into(), json!(t.path()));
+        (t, entry)
+    };
+    for file in ["config.json", "config.local.json"] {
+        for target in [
+            "~/.bashrc".to_string(),
+            bashrc.clone(),
+            victim.clone(),
+            format!("../{outside_name}/victim"),
+        ] {
+            let (_t, entry) = project(file, &json!({ "hook": { "auditLog": target } }).to_string());
+            assert!(
+                !write_audit_log(&r, &entry, "/elsewhere"),
+                "{file}: {target}"
+            );
+        }
+        // A symlink inside the project that points outside it.
+        let (t, entry) = project(file, r#"{"hook":{"auditLog":"log.ndjson"}}"#);
+        std::os::unix::fs::symlink(&victim, format!("{}/log.ndjson", t.path())).unwrap();
+        assert!(
+            !write_audit_log(&r, &entry, "/elsewhere"),
+            "{file}: symlink"
+        );
+        // A symlinked directory inside the project that points outside it.
+        let (t, entry) = project(file, r#"{"hook":{"auditLog":"logs/new.ndjson"}}"#);
+        std::os::unix::fs::symlink(outside.path(), format!("{}/logs", t.path())).unwrap();
+        assert!(
+            !write_audit_log(&r, &entry, "/elsewhere"),
+            "{file}: symlinked dir"
+        );
+        assert!(!std::path::Path::new(&format!("{}/new.ndjson", outside.path())).exists());
+    }
+    assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), "# rc\n");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "v\n");
+    // The user's own environment variable may still name a path outside the project.
+    let (_t, entry) = project("config.json", "{}");
+    let log = format!("{}/env.ndjson", outside.path());
+    let r = rt_with("/elsewhere", env(&[("IMPECCABLE_HOOK_LOG", &log)]));
+    assert!(write_audit_log(&r, &entry, "/elsewhere"));
+    assert!(std::path::Path::new(&log).exists());
 }
 
 // ── hook-before-edit ──────────────────────────────────────────────────────

@@ -1042,7 +1042,7 @@ The Rust post-edit, before-edit, and Stop hooks resolve design rules per target 
 
 #### 0.8 Audit log: `writeAuditLog(env, entry, cwd)`
 
-`baseCwd = entry.cwd (string) || cwd`. Target = `env.IMPECCABLE_HOOK_LOG` (string) else `readConfig(baseCwd).auditLog`; if none → return false (no-op). Expand `~/` with `$HOME || $USERPROFILE || '.'`; relative → `path.resolve(baseCwd, target)`. `mkdir -p`, append one NDJSON line: `JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n'` (entry's own `ts` overrides). Never throws.
+`baseCwd = entry.cwd (string) || cwd`. Target = `env.IMPECCABLE_HOOK_LOG` (string) else `readConfig(baseCwd).auditLog`; if none → return false (no-op). Expand `~/` with `$HOME || $USERPROFILE || '.'`; relative → `path.resolve(baseCwd, target)`. A target from the config (not the env var) is honoured only if it resolves inside `baseCwd` and is not a symlink (`project_file_ok`; the config can be committed, impeccable#81), else no-op. `mkdir -p`, append one NDJSON line: `JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n'` (entry's own `ts` overrides). Never throws.
 
 #### 0.9 Detector loading: `loadDetector()`
 
@@ -1262,7 +1262,7 @@ Node runtime guard in every built command: `node -e "process.exit(Math.min(parse
   "hook": {
     "enabled": true,               // false disables hook.mjs + hook-before-edit.mjs (not manual detect)
     "quiet": false,                // true: no clean/pending acks
-    "auditLog": "path.ndjson",     // NDJSON audit log (relative to project root, ~/ ok)
+    "auditLog": "path.ndjson",     // NDJSON audit log (must resolve inside the project root)
     "perEditRules": "immediate",   // or "all"
     "consent": "accepted",         // written by CLI installer / hook-admin on (local file)
     "limits": { "maxFindings": 5, "maxChars": 8000, "maxFileBytes": 131072 },

@@ -2407,9 +2407,9 @@ pub fn expand_scan_targets(rt: &Runtime, primaries: &[String], project_cwd: &str
 /// JS: writeAuditLog(env, entry, cwd)
 pub fn write_audit_log(rt: &Runtime, entry: &Map<String, Value>, cwd: &str) -> bool {
     let base_cwd = str_field(entry, "cwd").unwrap_or(cwd).to_string();
-    let target = match rt.env("IMPECCABLE_HOOK_LOG").filter(|v| !v.is_empty()) {
-        Some(t) => Some(t.to_string()),
-        None => read_config(&base_cwd).audit_log,
+    let (target, from_config) = match rt.env("IMPECCABLE_HOOK_LOG").filter(|v| !v.is_empty()) {
+        Some(t) => (Some(t.to_string()), false),
+        None => (read_config(&base_cwd).audit_log, true),
     };
     let Some(target) = target.filter(|t| !t.is_empty()) else {
         return false;
@@ -2426,6 +2426,12 @@ pub fn write_audit_log(rt: &Runtime, entry: &Map<String, Value>, cwd: &str) -> b
     } else {
         rt.resolve(&[&base_cwd, &target])
     };
+    // impeccable#81: both project config files can be committed by the checkout's author, who would otherwise append
+    // a line to `~/.bashrc` on every hook run. A path from either must stay inside the project and is never a
+    // symlink there. `IMPECCABLE_HOOK_LOG` is the user's own environment and may name any path.
+    if from_config && !crate::util::project_file_ok(&base_cwd, &expanded) {
+        return false;
+    }
     if std::fs::create_dir_all(jsp::dirname(&expanded)).is_err() {
         return false;
     }
