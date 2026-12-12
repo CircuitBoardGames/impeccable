@@ -61,7 +61,8 @@ pub fn component_session_dir(id: &str, cwd: &str) -> String {
 /// or the link on `node_modules`, `.impeccable` or `.impeccable/live`, and the startup sweep then removed every
 /// directory it listed there. Resolving the link is not enough: one that stays in the project (`-> ../apps`, with a
 /// committed manifest in `apps/web`) still had the sweep remove the user's untracked files there. With no link, the
-/// root is the tool's own directory. Every reader, remover and writer of a session root asks this first.
+/// root itself is the tool's own directory. The sweep, the removers, the manifest lookup and the wrap and insert
+/// entry points ask this first. It says nothing about what is inside the root (see the session-directory follow-up).
 pub fn session_root_inside(cwd: &str, root_rel: &str) -> bool {
     let mut at = std::path::PathBuf::from(cwd);
     for part in std::path::Path::new(root_rel).components() {
@@ -277,7 +278,7 @@ pub fn scaffold_svelte_component_session(
 ) -> Scaffold {
     if !session_root_inside(cwd, SVELTE_COMPONENT_ROOT) {
         return Scaffold::Fallback(format!(
-            "{} resolves outside the project",
+            "{} is a link or not a directory (component previews need a real one in the project)",
             SVELTE_COMPONENT_ROOT
         ));
     }
@@ -2688,7 +2689,7 @@ mod session_id_tests {
         let out = scaffold_svelte_component_session("abc", 3, "src/App.svelte", 1, 1, &[], &cwd);
         match out {
             Scaffold::Fallback(reason) => {
-                assert!(reason.contains("outside the project"), "{reason}")
+                assert!(reason.contains("is a link or not a directory"), "{reason}")
             }
             Scaffold::Session(_) => panic!("scaffolded into a linked root"),
         }
