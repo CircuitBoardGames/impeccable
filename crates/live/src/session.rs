@@ -2,7 +2,9 @@
 //! (`<id>.jsonl`) with a derived snapshot (`<id>.snapshot.json`), replayed
 //! through the same reducer the server uses.
 
-use crate::paths::{legacy_live_sessions_dir, live_sessions_dir, safe_session_id};
+use crate::paths::{
+    legacy_live_sessions_dir, live_sessions_dir, safe_session_id, IMPECCABLE_DIR, LIVE_DIR,
+};
 use crate::util::{
     date_parse_ms, exists, iso_now, js_number, jsp, now_ms, read_dir_names_raw, safe_read, Env,
 };
@@ -25,6 +27,10 @@ pub struct SessionStore {
     pub root_dir: String,
     pub legacy_root_dir: String,
     pub session_id: Option<String>,
+    /// impeccable#89: whether each store directory is a real one under the project (no link from the project
+    /// root down to it). A store that is not is neither read nor written.
+    root_ok: bool,
+    legacy_ok: bool,
 }
 
 pub struct DerivedState {
@@ -48,30 +54,60 @@ fn snapshot_path(root: &str, id: &str) -> Result<String, String> {
     ]))
 }
 
+/// impeccable#89: the size of a regular file; a link's target is not measured.
 fn file_size(p: &str) -> Option<i64> {
-    std::fs::metadata(p).ok().map(|m| m.len() as i64)
+    std::fs::symlink_metadata(p)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.len() as i64)
+}
+
+/// impeccable#89: a checkout can commit `.impeccable/live/sessions/web.snapshot.json -> ~/.bashrc` (or a journal
+/// link) beside a journal that makes `web` active; the store wrote through it. Journals and snapshots are read and
+/// written only as regular files.
+fn regular_file(p: &str) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// Nothing at all at `p`, not even a dangling link.
+fn nothing_at(p: &str) -> bool {
+    std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// JS: createLiveSessionStore({ cwd, sessionId })
 pub fn create_live_session_store(cwd: &str, env: &Env, session_id: Option<&str>) -> SessionStore {
     let root_dir = live_sessions_dir(cwd, env);
     let legacy_root_dir = legacy_live_sessions_dir(cwd, env);
-    let _ = std::fs::create_dir_all(&root_dir);
+    // impeccable#89: the #85 walk, from the project root down to each store directory. A committed
+    // `.impeccable/live/sessions -> ~` (or the link on `.impeccable` or `live`) is not used.
+    let project = impeccable_context::context::resolve_project_root(
+        cwd,
+        &impeccable_context::target_args::TargetOptions::default(),
+        env,
+    );
+    let inside = |rel: &str| crate::svelte_component::session_root_inside(&project, rel);
+    let root_ok = inside(&format!("{}/{}/sessions", IMPECCABLE_DIR, LIVE_DIR));
+    let legacy_ok = inside(".impeccable-live/sessions");
+    if root_ok {
+        let _ = std::fs::create_dir_all(&root_dir);
+    }
     SessionStore {
         root_dir,
         legacy_root_dir,
         session_id: session_id.map(String::from),
+        root_ok,
+        legacy_ok,
     }
 }
 
 impl SessionStore {
     fn readable_journal_path(&self, id: &str) -> Result<String, String> {
         let primary = journal_path(&self.root_dir, id)?;
-        if exists(&primary) {
+        if self.root_ok && regular_file(&primary) {
             return Ok(primary);
         }
         let legacy = journal_path(&self.legacy_root_dir, id)?;
-        if exists(&legacy) {
+        if self.legacy_ok && regular_file(&legacy) {
             return Ok(legacy);
         }
         Ok(primary)
@@ -110,6 +146,9 @@ impl SessionStore {
         snapshot: &Map<String, Value>,
         next_seq: i64,
     ) -> Result<(), String> {
+        if !self.root_ok {
+            return Ok(());
+        }
         let sp = snapshot_path(&self.root_dir, id)?;
         let journal = self.readable_journal_path(id)?;
         let size = file_size(&journal).unwrap_or(-1);
@@ -130,11 +169,17 @@ impl SessionStore {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if !self.root_ok {
+            return Err("the live session store is a link or not a directory".to_string());
+        }
         let jp = journal_path(&self.root_dir, &id)?;
         let legacy = journal_path(&self.legacy_root_dir, &id)?;
-        if !exists(&jp) && exists(&legacy) {
+        if nothing_at(&jp) && self.legacy_ok && regular_file(&legacy) {
             let _ = std::fs::create_dir_all(jsp::dirname(&jp));
-            let _ = std::fs::copy(&legacy, &jp);
+            let _ = copy_new(&legacy, &jp);
+        }
+        if !nothing_at(&jp) && !regular_file(&jp) {
+            return Err(format!("{} is not a regular file", jp));
         }
         let prior = self.read_state(&id, true)?;
         let entry = json!({
@@ -170,7 +215,9 @@ impl SessionStore {
             journal_path(&self.root_dir, id),
             journal_path(&self.legacy_root_dir, id),
         ) {
-            (Ok(a), Ok(b)) => exists(&a) || exists(&b),
+            (Ok(a), Ok(b)) => {
+                (self.root_ok && regular_file(&a)) || (self.legacy_ok && regular_file(&b))
+            }
             _ => false,
         }
     }
@@ -205,12 +252,18 @@ impl SessionStore {
     /// sorted, non-terminal.
     pub fn list_active_sessions(&self) -> Vec<Map<String, Value>> {
         let mut ids: Vec<String> = Vec::new();
-        for dir in [&self.legacy_root_dir, &self.root_dir] {
-            if !exists(dir) {
+        for (dir, ok) in [
+            (&self.legacy_root_dir, self.legacy_ok),
+            (&self.root_dir, self.root_ok),
+        ] {
+            if !ok || !exists(dir) {
                 continue;
             }
             for name in read_dir_names_raw(dir).unwrap_or_default() {
                 if let Some(id) = name.strip_suffix(".jsonl") {
+                    if !regular_file(&jsp::join(&[dir, &name])) {
+                        continue;
+                    }
                     if !ids.iter().any(|x| x == id) {
                         ids.push(id.to_string());
                     }
@@ -229,6 +282,9 @@ fn read_snapshot_file(
     id: &str,
     journal_bytes: i64,
 ) -> Option<(Map<String, Value>, i64)> {
+    if !regular_file(path) {
+        return None;
+    }
     let text = safe_read(path)?;
     let parsed: Value = serde_json::from_str(&text).ok()?;
     let mut obj = parsed.as_object()?.clone();
@@ -350,6 +406,9 @@ pub fn rebuild_snapshot_from_journal(journal_path: &str, id: &str) -> (Map<Strin
     let mut snapshot = base_snapshot(id);
     let mut diagnostics: Vec<Value> = Vec::new();
     let mut next_seq: i64 = 1;
+    if !regular_file(journal_path) {
+        return (snapshot, next_seq);
+    }
     let Some(text) = safe_read(journal_path) else {
         return (snapshot, next_seq);
     };
@@ -929,7 +988,22 @@ pub fn apply_event(snapshot: &Map<String, Value>, entry: &Value) -> Map<String, 
     next
 }
 
+/// Copies `from` to a new file `to`; nothing is written if anything, a dangling link included, is at `to`.
+fn copy_new(from: &str, to: &str) -> std::io::Result<u64> {
+    let mut src = std::fs::File::open(from)?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut src, &mut dst)
+}
+
 fn write_snapshot(path: &str, snapshot: &Map<String, Value>, journal_bytes: i64, next_seq: i64) {
+    // impeccable#89: a snapshot is a cache; one that is not a regular file is left alone and rebuilt from the
+    // journal on every read.
+    if !nothing_at(path) && !regular_file(path) {
+        return;
+    }
     let mut payload = snapshot.clone();
     payload.insert(META_JOURNAL_BYTES.to_string(), json!(journal_bytes));
     payload.insert(META_NEXT_SEQ.to_string(), json!(next_seq));
@@ -976,10 +1050,7 @@ mod tests {
         replay(
             id,
             &[
-                journal_entry(
-                    1,
-                    json!({ "id": id, "type": "accept", "variantId": 2 }),
-                ),
+                journal_entry(1, json!({ "id": id, "type": "accept", "variantId": 2 })),
                 journal_entry(
                     2,
                     json!({ "id": id, "type": "agent_done", "carbonize": true, "file": "index.html" }),
@@ -992,14 +1063,243 @@ mod tests {
     #[test]
     fn complete_drops_carbonize_cleanup_required() {
         let snap = accept_carbonize_done("ab12cd34", "complete");
-        assert_eq!(snap.get("phase").and_then(|p| p.as_str()), Some("completed"));
+        assert_eq!(
+            snap.get("phase").and_then(|p| p.as_str()),
+            Some("completed")
+        );
         assert!(!has_diag(&snap, "carbonize_cleanup_required"));
     }
 
     #[test]
     fn discarded_drops_carbonize_cleanup_required() {
         let snap = accept_carbonize_done("ab12cd34", "discarded");
-        assert_eq!(snap.get("phase").and_then(|p| p.as_str()), Some("discarded"));
+        assert_eq!(
+            snap.get("phase").and_then(|p| p.as_str()),
+            Some("discarded")
+        );
         assert!(!has_diag(&snap, "carbonize_cleanup_required"));
+    }
+
+    /// impeccable#89: a project in a temp directory, removed when the test ends.
+    #[cfg(unix)]
+    struct Proj(std::path::PathBuf);
+    #[cfg(unix)]
+    impl Drop for Proj {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    #[cfg(unix)]
+    impl Proj {
+        fn new() -> Proj {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let d = std::env::temp_dir().join(format!(
+                "impeccable-store-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(d.join("proj")).unwrap();
+            std::fs::create_dir_all(d.join("outside")).unwrap();
+            std::fs::write(d.join("proj/package.json"), "{\"name\":\"t\"}").unwrap();
+            Proj(std::fs::canonicalize(&d).unwrap())
+        }
+        fn cwd(&self) -> String {
+            self.0.join("proj").to_string_lossy().into_owned()
+        }
+        fn out(&self, name: &str) -> std::path::PathBuf {
+            self.0.join("outside").join(name)
+        }
+        fn sessions(&self) -> std::path::PathBuf {
+            self.0.join("proj/.impeccable/live/sessions")
+        }
+        fn store(&self) -> SessionStore {
+            create_live_session_store(&self.cwd(), &Env::new(), None)
+        }
+        /// A valid journal for `id`, written by a store in a second project, so a link can point at real content.
+        fn journal_text(&self, id: &str) -> String {
+            let other = self.0.join("other");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("package.json"), "{}").unwrap();
+            create_live_session_store(&other.to_string_lossy(), &Env::new(), None)
+                .append_event(&generate(id))
+                .unwrap();
+            std::fs::read_to_string(other.join(format!(".impeccable/live/sessions/{}.jsonl", id)))
+                .unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    fn generate(id: &str) -> Value {
+        json!({ "type": "generate", "id": id, "count": 2, "pageUrl": "/", "action": "bolder" })
+    }
+
+    #[cfg(unix)]
+    fn link(target: &std::path::Path, at: &std::path::Path) {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_link_is_never_written_through() {
+        let p = Proj::new();
+        std::fs::write(p.out("bashrc"), "mine").unwrap();
+        link(&p.out("bashrc"), &p.sessions().join("web.snapshot.json"));
+        link(&p.out("new"), &p.sessions().join("abc.snapshot.json"));
+        let store = p.store();
+        assert!(store.append_event(&generate("web")).is_ok());
+        assert!(store.append_event(&generate("abc")).is_ok());
+        assert_eq!(std::fs::read_to_string(p.out("bashrc")).unwrap(), "mine");
+        assert!(!p.out("new").exists());
+        // The session still reads, from its journal.
+        assert!(store.get_snapshot("web", false).unwrap().is_some());
+        // Control: a session with no link gets its snapshot written.
+        assert!(store.append_event(&generate("ctl")).is_ok());
+        assert!(p.sessions().join("ctl.snapshot.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_link_is_never_appended_through() {
+        let p = Proj::new();
+        std::fs::write(p.out("x"), "mine").unwrap();
+        link(&p.out("x"), &p.sessions().join("web.jsonl"));
+        link(&p.out("y"), &p.sessions().join("abc.jsonl"));
+        let store = p.store();
+        assert!(store.append_event(&generate("web")).is_err());
+        assert!(store.append_event(&generate("abc")).is_err());
+        assert_eq!(std::fs::read_to_string(p.out("x")).unwrap(), "mine");
+        assert!(!p.out("y").exists());
+        // Control: a journal with no link is appended to.
+        assert!(store.append_event(&generate("ctl")).is_ok());
+        assert!(p.sessions().join("ctl.jsonl").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_legacy_copy_never_writes_through_a_link() {
+        let p = Proj::new();
+        let legacy = p.0.join("proj/.impeccable-live/sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let text = p.journal_text("web");
+        std::fs::write(legacy.join("web.jsonl"), &text).unwrap();
+        // A dangling primary journal: the copy created its target.
+        link(&p.out("z"), &p.sessions().join("web.jsonl"));
+        // A legacy journal that is a link is not copied in.
+        std::fs::write(p.out("secret.jsonl"), p.journal_text("abc")).unwrap();
+        link(&p.out("secret.jsonl"), &legacy.join("abc.jsonl"));
+        let store = p.store();
+        assert!(store.append_event(&generate("web")).is_err());
+        assert!(!p.out("z").exists());
+        assert!(store.append_event(&generate("abc")).is_ok());
+        let abc = std::fs::read_to_string(p.sessions().join("abc.jsonl")).unwrap();
+        assert_eq!(
+            abc.lines().count(),
+            1,
+            "the linked legacy journal was copied in"
+        );
+        // Control: a regular legacy journal is copied in, then appended to.
+        std::fs::write(legacy.join("ctl.jsonl"), p.journal_text("ctl")).unwrap();
+        assert!(store.append_event(&generate("ctl")).is_ok());
+        let ctl = std::fs::read_to_string(p.sessions().join("ctl.jsonl")).unwrap();
+        assert_eq!(ctl.lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_store_is_not_used() {
+        let p = Proj::new();
+        std::fs::create_dir_all(p.out("live/sessions")).unwrap();
+        std::fs::write(p.out("live/sessions/web.jsonl"), p.journal_text("web")).unwrap();
+        link(&p.out("live"), &p.0.join("proj/.impeccable/live"));
+        let store = p.store();
+        assert!(store.list_active_sessions().is_empty());
+        assert!(!store.has("web"));
+        assert!(store.append_event(&generate("abc")).is_err());
+        assert!(!p.out("live/sessions/abc.jsonl").exists());
+        let before = std::fs::read_to_string(p.out("live/sessions/web.jsonl")).unwrap();
+        let _ = store.append_event(&generate("web"));
+        let _ = store.flush("web");
+        assert_eq!(
+            std::fs::read_to_string(p.out("live/sessions/web.jsonl")).unwrap(),
+            before
+        );
+        assert!(!p.out("live/sessions/web.snapshot.json").exists());
+        // Control: the same journal in a real store is listed.
+        std::fs::remove_file(p.0.join("proj/.impeccable/live")).unwrap();
+        std::fs::create_dir_all(p.sessions()).unwrap();
+        std::fs::write(p.sessions().join("web.jsonl"), &before).unwrap();
+        assert_eq!(p.store().list_active_sessions().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_link_names_no_active_session() {
+        let p = Proj::new();
+        std::fs::write(p.out("j.jsonl"), p.journal_text("abc")).unwrap();
+        link(&p.out("j.jsonl"), &p.sessions().join("abc.jsonl"));
+        std::fs::write(p.sessions().join("ctl.jsonl"), p.journal_text("ctl")).unwrap();
+        let store = p.store();
+        let ids: Vec<String> = store
+            .list_active_sessions()
+            .iter()
+            .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        assert_eq!(ids, vec!["ctl".to_string()]);
+        assert!(!store.has("abc"));
+        assert!(store.has("ctl"));
+        // Nor is its content read: the session is empty.
+        let abc = store.get_snapshot("abc", true).unwrap().unwrap();
+        assert!(
+            abc.get("pendingEvent").is_none_or(|v| v.is_null()),
+            "{abc:?}"
+        );
+        let ctl = store.get_snapshot("ctl", true).unwrap().unwrap();
+        assert!(ctl.get("pendingEvent").is_some_and(|v| v.is_object()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_legacy_store_is_not_used() {
+        let p = Proj::new();
+        std::fs::create_dir_all(p.out("legacy/sessions")).unwrap();
+        std::fs::write(p.out("legacy/sessions/web.jsonl"), p.journal_text("web")).unwrap();
+        link(&p.out("legacy"), &p.0.join("proj/.impeccable-live"));
+        let store = p.store();
+        assert!(store.list_active_sessions().is_empty());
+        assert!(!store.has("web"));
+        assert!(store.append_event(&generate("web")).is_ok());
+        let web = std::fs::read_to_string(p.sessions().join("web.jsonl")).unwrap();
+        assert_eq!(
+            web.lines().count(),
+            1,
+            "the linked legacy journal was copied in"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_link_is_never_read() {
+        let p = Proj::new();
+        // A real journal and snapshot for `web`, made elsewhere; the snapshot is marked, then linked in.
+        p.journal_text("web");
+        let other = p.0.join("other/.impeccable/live/sessions");
+        let mut snap: Value = serde_json::from_str(
+            &std::fs::read_to_string(other.join("web.snapshot.json")).unwrap(),
+        )
+        .unwrap();
+        snap["marker"] = json!("theirs");
+        std::fs::write(p.out("snap.json"), serde_json::to_string(&snap).unwrap()).unwrap();
+        std::fs::create_dir_all(p.sessions()).unwrap();
+        std::fs::copy(other.join("web.jsonl"), p.sessions().join("web.jsonl")).unwrap();
+        link(&p.out("snap.json"), &p.sessions().join("web.snapshot.json"));
+        let web = p.store().get_snapshot("web", true).unwrap().unwrap();
+        assert!(web.get("marker").is_none(), "the linked snapshot was read");
+        // Control: the same snapshot as a regular file is read.
+        std::fs::remove_file(p.sessions().join("web.snapshot.json")).unwrap();
+        std::fs::copy(p.out("snap.json"), p.sessions().join("web.snapshot.json")).unwrap();
+        let web = p.store().get_snapshot("web", true).unwrap().unwrap();
+        assert_eq!(web.get("marker"), Some(&json!("theirs")));
     }
 }
