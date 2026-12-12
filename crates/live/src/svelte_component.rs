@@ -13,7 +13,7 @@ use crate::accept_verify::verify_accepted_source;
 use crate::paths::safe_session_id;
 use crate::svelte_ast::{analyze_svelte_markup, build_props_script_v2, restore_svelte_markup};
 use crate::svelte_bridge::{load_svelte_compiler, SharedBridge};
-use crate::util::{exists, is_dir, json_pretty, jsp, safe_read, write_file, Env};
+use crate::util::{exists, is_dir, json_pretty, jsp, safe_read, Env};
 use crate::wrap_common::leading_ws;
 use impeccable_core::js::{trim, WS};
 use once_cell::sync::Lazy;
@@ -103,6 +103,22 @@ fn write_new(path: &str, text: &str) -> std::io::Result<()> {
         .create_new(true)
         .open(path)?
         .write_all(text.as_bytes())
+}
+
+/// impeccable#87: writes a session file, unless what is there is not a regular file. A checkout can commit a real
+/// session directory (its journals make the id active) holding `manifest.json -> ~/.bashrc`.
+fn write_no_follow(path: &str, text: &str) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    std::fs::write(path, text)
+}
+
+/// impeccable#87: `session_root_inside` for a session's own directory, `<root>/<id>`: a committed
+/// `node_modules/.impeccable-live/web -> ~` is a link under a real root.
+pub fn session_dir_inside(cwd: &str, id: &str) -> bool {
+    let id = safe_session_id(id).unwrap_or(INVALID_SESSION_DIR);
+    session_root_inside(cwd, &format!("{}/{}", SVELTE_COMPONENT_ROOT, id))
 }
 
 static SCRIPT_RE: Lazy<Regex> =
@@ -276,9 +292,9 @@ pub fn scaffold_svelte_component_session(
     original_lines: &[String],
     cwd: &str,
 ) -> Scaffold {
-    if !session_root_inside(cwd, SVELTE_COMPONENT_ROOT) {
+    if !session_dir_inside(cwd, id) {
         return Scaffold::Fallback(format!(
-            "{} is a link or not a directory (component previews need a real one in the project)",
+            "{} or its session directory is a link or not a directory (component previews need real ones in the project)",
             SVELTE_COMPONENT_ROOT
         ));
     }
@@ -328,7 +344,7 @@ pub fn scaffold_svelte_component_session(
         manifest.insert(k.into(), v);
     }
     let manifest = Value::Object(manifest);
-    let _ = write_file(
+    let _ = write_no_follow(
         &jsp::join(&[&dir, "manifest.json"]),
         &format!("{}\n", json_pretty(&manifest)),
     );
@@ -336,12 +352,10 @@ pub fn scaffold_svelte_component_session(
     let mut n = 1;
     while n <= count {
         let variant_file = jsp::join(&[&dir, &format!("v{}.svelte", n)]);
-        if !exists(&variant_file) {
-            let _ = std::fs::write(
-                &variant_file,
-                build_variant_stub_v2(n, &analysis.markup_with_props, &contract, &seeded_css),
-            );
-        }
+        let _ = write_new(
+            &variant_file,
+            &build_variant_stub_v2(n, &analysis.markup_with_props, &contract, &seeded_css),
+        );
         n += 1;
     }
 
@@ -573,16 +587,14 @@ pub fn scaffold_svelte_component_insert_session(
         manifest.insert(k.into(), v);
     }
     let manifest = Value::Object(manifest);
-    let _ = write_file(
+    let _ = write_no_follow(
         &jsp::join(&[&dir, "manifest.json"]),
         &format!("{}\n", json_pretty(&manifest)),
     );
     let mut n = 1;
     while n <= count {
         let variant_file = jsp::join(&[&dir, &format!("v{}.svelte", n)]);
-        if !exists(&variant_file) {
-            let _ = std::fs::write(&variant_file, build_insert_variant_stub(n));
-        }
+        let _ = write_new(&variant_file, &build_insert_variant_stub(n));
         n += 1;
     }
     let component_dir = manifest
@@ -632,14 +644,16 @@ pub fn find_svelte_component_manifest(
     }
     let owns = |m: &Map<String, Value>| m.get("id").and_then(|v| v.as_str()) == Some(id);
     let direct = manifest_path_for_session(id, cwd);
-    if session_root_inside(cwd, SVELTE_COMPONENT_ROOT) && exists(&direct) {
+    if session_dir_inside(cwd, id) && exists(&direct) {
         let m = read_manifest(&direct)?;
         if owns(&m) {
             return Ok(Some(m));
         }
     }
     let legacy = jsp::join(&[cwd, LEGACY_SVELTE_COMPONENT_ROOT, id, "manifest.json"]);
-    if session_root_inside(cwd, LEGACY_SVELTE_COMPONENT_ROOT) && exists(&legacy) {
+    if session_root_inside(cwd, &format!("{}/{}", LEGACY_SVELTE_COMPONENT_ROOT, id))
+        && exists(&legacy)
+    {
         let m = read_manifest(&legacy)?;
         if owns(&m) {
             return Ok(Some(m));
@@ -1880,7 +1894,10 @@ pub fn bump_svelte_component_preview_revision(id: &str, cwd: &str) -> Option<Val
     let revision = crate::util::js_number(manifest.get("revision")).unwrap_or(0.0) as i64 + 1;
     let rev_dir_name = format!("r{}", revision);
     let rev_dir = jsp::join(&[&session_dir, &rev_dir_name]);
-    std::fs::create_dir_all(&rev_dir).ok()?;
+    // impeccable#87: a fresh directory, so no copy lands through a committed `r2 -> ~` or a link inside one.
+    // `remove_dir_all` removes a link itself, not its target.
+    let _ = std::fs::remove_dir_all(&rev_dir);
+    std::fs::create_dir(&rev_dir).ok()?;
     let entries = crate::source_search::read_dir_sorted(&session_dir).unwrap_or_default();
     for entry in &entries {
         if !entry.is_file || entry.name == "manifest.json" {
@@ -1907,9 +1924,9 @@ pub fn bump_svelte_component_preview_revision(id: &str, cwd: &str) -> Option<Val
         Value::String(format!("{}/{}", rel_session_dir, rev_dir_name)),
     );
     updated.insert("revisionDirAbs".into(), Value::String(fwd(&rev_dir)));
-    std::fs::write(
+    write_no_follow(
         &manifest_path,
-        format!("{}\n", json_pretty(&Value::Object(updated.clone()))),
+        &format!("{}\n", json_pretty(&Value::Object(updated.clone()))),
     )
     .ok()?;
     Some(json!({ "revision": revision, "revisionDir": updated.get("revisionDir") }))
@@ -2722,5 +2739,163 @@ mod session_id_tests {
         assert!(exists(&manifest_path_for_session("abc", &ctl)));
         assert_eq!(insert(&cwd), 0);
         assert!(!docs.parent().unwrap().join("abc").exists());
+    }
+
+    /// impeccable#87: a committed real session directory `<root>/web` (a committed journal can make `web` active).
+    #[cfg(unix)]
+    fn committed_session(t: &Scratch) -> (String, String, std::path::PathBuf) {
+        let cwd = s(&t.0.join("proj"));
+        let dir = component_session_dir("web", &cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = t.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        (cwd, dir, outside)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scaffold_does_not_write_through_links_in_a_session_dir() {
+        let t = scratch();
+        let (cwd, dir, outside) = committed_session(&t);
+        std::fs::write(outside.join("bashrc"), "mine").unwrap();
+        std::os::unix::fs::symlink(outside.join("bashrc"), jsp::join(&[&dir, "manifest.json"]))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.join("created"), jsp::join(&[&dir, "v1.svelte"]))
+            .unwrap();
+        scaffold_svelte_component_insert_session(
+            "web",
+            2,
+            "src/App.svelte",
+            1,
+            "after",
+            1,
+            1,
+            &[],
+            &cwd,
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("bashrc")).unwrap(),
+            "mine"
+        );
+        assert!(!outside.join("created").exists());
+        // Control: the regular files beside them are written.
+        assert!(exists(&jsp::join(&[&dir, "v2.svelte"])));
+        let ctl = s(&t.0.join("ctl"));
+        scaffold_svelte_component_insert_session(
+            "web",
+            1,
+            "src/App.svelte",
+            1,
+            "after",
+            1,
+            1,
+            &[],
+            &ctl,
+        );
+        assert!(exists(&manifest_path_for_session("web", &ctl)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_dir_that_is_a_link_is_not_used() {
+        let t = scratch();
+        let (cwd, dir, outside) = committed_session(&t);
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::write(outside.join("manifest.json"), r#"{"id":"web"}"#).unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        assert!(!session_dir_inside(&cwd, "web"));
+        assert!(find_svelte_component_manifest("web", &cwd)
+            .unwrap()
+            .is_none());
+        match scaffold_svelte_component_session("web", 1, "src/App.svelte", 1, 1, &[], &cwd) {
+            Scaffold::Fallback(reason) => assert!(reason.contains("session directory"), "{reason}"),
+            Scaffold::Session(_) => panic!("scaffolded into a linked session dir"),
+        }
+        // Nor does an insert with that id.
+        std::fs::create_dir_all(jsp::join(&[&cwd, "src"])).unwrap();
+        std::fs::write(
+            jsp::join(&[&cwd, "src/App.svelte"]),
+            "<div id=\"x\">Hi</div>\n",
+        )
+        .unwrap();
+        let (mut io, _) = impeccable_common::Io::captured("", cwd.as_str().into(), Env::new());
+        let argv: Vec<String> = [
+            "--id",
+            "web",
+            "--position",
+            "after",
+            "--element-id",
+            "x",
+            "--file",
+            "src/App.svelte",
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+        assert_eq!(crate::live_insert::run(&argv, &mut io), 0);
+        assert!(
+            !outside.join("v1.svelte").exists(),
+            "an insert wrote through the link"
+        );
+        // The legacy root, likewise.
+        let legacy = jsp::join(&[&cwd, LEGACY_SVELTE_COMPONENT_ROOT]);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::os::unix::fs::symlink(&outside, jsp::join(&[&legacy, "web"])).unwrap();
+        std::fs::remove_file(&dir).unwrap();
+        assert!(find_svelte_component_manifest("web", &cwd)
+            .unwrap()
+            .is_none());
+        // Control: the same manifest in a real directory is found, under either root.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(
+            outside.join("manifest.json"),
+            jsp::join(&[&dir, "manifest.json"]),
+        )
+        .unwrap();
+        assert!(session_dir_inside(&cwd, "web"));
+        assert!(find_svelte_component_manifest("web", &cwd)
+            .unwrap()
+            .is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(jsp::join(&[&legacy, "web"])).unwrap();
+        std::fs::create_dir_all(jsp::join(&[&legacy, "web"])).unwrap();
+        std::fs::copy(
+            outside.join("manifest.json"),
+            jsp::join(&[&legacy, "web", "manifest.json"]),
+        )
+        .unwrap();
+        assert!(find_svelte_component_manifest("web", &cwd)
+            .unwrap()
+            .is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_revision_bump_does_not_write_through_links_in_a_session_dir() {
+        let t = scratch();
+        let (cwd, dir, outside) = committed_session(&t);
+        std::fs::write(
+            jsp::join(&[&dir, "manifest.json"]),
+            r#"{"id":"web","revision":1}"#,
+        )
+        .unwrap();
+        std::fs::write(jsp::join(&[&dir, "v1.svelte"]), "<h1>Mine</h1>\n").unwrap();
+        // A committed `r2 -> outside/rev`: the copies would land there.
+        std::fs::create_dir_all(outside.join("rev")).unwrap();
+        std::os::unix::fs::symlink(outside.join("rev"), jsp::join(&[&dir, "r2"])).unwrap();
+        let out = bump_svelte_component_preview_revision("web", &cwd);
+        assert!(out.is_some(), "control: the bump itself works");
+        assert!(!outside.join("rev/v1.svelte").exists());
+        assert!(exists(&jsp::join(&[&dir, "r2", "v1.svelte"])));
+        // A committed `manifest.json -> outside/m.json` is read, but never written back through.
+        std::fs::write(outside.join("m.json"), r#"{"id":"web","revision":5}"#).unwrap();
+        std::fs::remove_file(jsp::join(&[&dir, "manifest.json"])).unwrap();
+        std::os::unix::fs::symlink(outside.join("m.json"), jsp::join(&[&dir, "manifest.json"]))
+            .unwrap();
+        assert!(bump_svelte_component_preview_revision("web", &cwd).is_none());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("m.json")).unwrap(),
+            r#"{"id":"web","revision":5}"#
+        );
     }
 }
