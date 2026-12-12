@@ -114,6 +114,18 @@ fn write_no_follow(path: &str, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+/// impeccable#87 r1: unlinks every entry of a session directory that is neither a regular file nor a directory. The
+/// tool never writes through such a link, but the scaffold then tells the agent to edit `v1.svelte` and to write
+/// `params.json` in place, and the agent's own write followed a committed `v1.svelte -> ~/.bashrc`. Removing a link
+/// never touches its target.
+fn clear_session_links(dir: &str) {
+    for entry in crate::source_search::read_dir_sorted(dir).unwrap_or_default() {
+        if !entry.is_file && !entry.is_dir {
+            let _ = std::fs::remove_file(jsp::join(&[dir, &entry.name]));
+        }
+    }
+}
+
 /// impeccable#87: `session_root_inside` for a session's own directory, `<root>/<id>`: a committed
 /// `node_modules/.impeccable-live/web -> ~` is a link under a real root.
 pub fn session_dir_inside(cwd: &str, id: &str) -> bool {
@@ -317,6 +329,7 @@ pub fn scaffold_svelte_component_session(
     ensure_runtime_helper(cwd);
     let dir = component_session_dir(id, cwd);
     let _ = std::fs::create_dir_all(&dir);
+    clear_session_links(&dir);
 
     let contract = analysis.contract;
     let route_source = safe_read(&jsp::resolve(cwd, &[source_file])).unwrap_or_default();
@@ -563,6 +576,7 @@ pub fn scaffold_svelte_component_insert_session(
     ensure_runtime_helper(cwd);
     let dir = component_session_dir(id, cwd);
     let _ = std::fs::create_dir_all(&dir);
+    clear_session_links(&dir);
     let anchor_markup = anchor_lines.join("\n");
     let mut manifest = Map::new();
     manifest.insert("id".into(), Value::String(id.to_string()));
@@ -1843,18 +1857,18 @@ pub fn compile_check_variants(id: &str, cwd: &str) -> Value {
         return empty;
     };
     static VARIANT_FILE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^v\d+\.svelte$").unwrap());
-    let component_dir = manifest
-        .get("componentDir")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    // impeccable#87 r1: the path the agent is told to fix is the directory checked here, not the committed
+    // manifest's `componentDir`, and a variant is read only as a regular file.
+    let component_dir = fwd(&jsp::relative("/", cwd, &session_dir));
     let mut failures = Vec::new();
     let mut checked = 0;
     for entry in entries {
-        if !VARIANT_FILE_RE.is_match(&entry.name) {
+        if !VARIANT_FILE_RE.is_match(&entry.name) || !entry.is_file {
             continue;
         }
         checked += 1;
-        let source = safe_read(&jsp::join(&[&session_dir, &entry.name])).unwrap_or_default();
+        let source =
+            read_session_file(&jsp::join(&[&session_dir, &entry.name])).unwrap_or_default();
         let result = bridge.lock().unwrap().compile(&source);
         if let Err(err) = result {
             let first_line = err.message.split('\n').next().unwrap_or("");
@@ -1891,12 +1905,17 @@ pub fn bump_svelte_component_preview_revision(id: &str, cwd: &str) -> Option<Val
         .and_then(|v| v.as_str())?
         .to_string();
     let session_dir = jsp::dirname(&manifest_path);
-    let revision = crate::util::js_number(manifest.get("revision")).unwrap_or(0.0) as i64 + 1;
+    // impeccable#87 r1: a committed `"revision": 9.3e18` saturates to `i64::MAX`; `+ 1` panicked in a debug build.
+    let revision =
+        (crate::util::js_number(manifest.get("revision")).unwrap_or(0.0) as i64).saturating_add(1);
     let rev_dir_name = format!("r{}", revision);
     let rev_dir = jsp::join(&[&session_dir, &rev_dir_name]);
     // impeccable#87: a fresh directory, so no copy lands through a committed `r2 -> ~` or a link inside one.
-    // `remove_dir_all` removes a link itself, not its target.
-    let _ = std::fs::remove_dir_all(&rev_dir);
+    // `remove_dir_all` removes a link itself, not its target; a committed regular file `r2` is removed too (r1),
+    // or `create_dir` failed on it at every bump.
+    if std::fs::remove_dir_all(&rev_dir).is_err() {
+        let _ = std::fs::remove_file(&rev_dir);
+    }
     std::fs::create_dir(&rev_dir).ok()?;
     let entries = crate::source_search::read_dir_sorted(&session_dir).unwrap_or_default();
     for entry in &entries {
@@ -2754,7 +2773,7 @@ mod session_id_tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_scaffold_does_not_write_through_links_in_a_session_dir() {
+    fn an_insert_scaffold_does_not_write_through_links_in_a_session_dir() {
         let t = scratch();
         let (cwd, dir, outside) = committed_session(&t);
         std::fs::write(outside.join("bashrc"), "mine").unwrap();
@@ -2897,5 +2916,72 @@ mod session_id_tests {
             std::fs::read_to_string(outside.join("m.json")).unwrap(),
             r#"{"id":"web","revision":5}"#
         );
+    }
+
+    /// impeccable#87 r1 H1: the scaffold tells the agent to edit `v1.svelte` and write `params.json` in place, so a
+    /// committed link there is removed and the stub is a regular file in the session directory.
+    #[cfg(unix)]
+    #[test]
+    fn an_insert_scaffold_leaves_no_link_for_the_agent_to_write_through() {
+        let t = scratch();
+        let (cwd, dir, outside) = committed_session(&t);
+        std::fs::write(outside.join("x"), "mine").unwrap();
+        std::os::unix::fs::symlink(outside.join("x"), jsp::join(&[&dir, "v1.svelte"])).unwrap();
+        std::os::unix::fs::symlink(outside.join("y"), jsp::join(&[&dir, "params.json"])).unwrap();
+        std::fs::write(jsp::join(&[&dir, "notes.txt"]), "kept").unwrap();
+        scaffold_svelte_component_insert_session(
+            "web",
+            1,
+            "src/App.svelte",
+            1,
+            "after",
+            1,
+            1,
+            &[],
+            &cwd,
+        );
+        let kind =
+            |name: &str| std::fs::symlink_metadata(jsp::join(&[&dir, name])).map(|m| m.file_type());
+        assert!(
+            kind("v1.svelte").unwrap().is_file(),
+            "v1.svelte is still a link"
+        );
+        assert!(kind("params.json").is_err(), "params.json is still a link");
+        assert_eq!(std::fs::read_to_string(outside.join("x")).unwrap(), "mine");
+        assert!(!outside.join("y").exists());
+        // Control: a regular file the session holds is not removed.
+        assert!(kind("notes.txt").unwrap().is_file());
+    }
+
+    /// impeccable#87 r1 L2: a committed regular file in the next revision's slot does not stall every bump.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_the_next_revision_slot_does_not_stall_the_bump() {
+        let t = scratch();
+        let (cwd, dir, _outside) = committed_session(&t);
+        std::fs::write(
+            jsp::join(&[&dir, "manifest.json"]),
+            r#"{"id":"web","revision":1}"#,
+        )
+        .unwrap();
+        std::fs::write(jsp::join(&[&dir, "v1.svelte"]), "<h1>Mine</h1>\n").unwrap();
+        std::fs::write(jsp::join(&[&dir, "r2"]), "not a dir").unwrap();
+        assert!(bump_svelte_component_preview_revision("web", &cwd).is_some());
+        assert!(exists(&jsp::join(&[&dir, "r2", "v1.svelte"])));
+    }
+
+    /// impeccable#87 r1 L5: a committed huge revision saturates instead of overflowing.
+    #[cfg(unix)]
+    #[test]
+    fn a_huge_revision_does_not_overflow_the_bump() {
+        let t = scratch();
+        let (cwd, dir, _outside) = committed_session(&t);
+        std::fs::write(
+            jsp::join(&[&dir, "manifest.json"]),
+            r#"{"id":"web","revision":9.3e18}"#,
+        )
+        .unwrap();
+        let out = bump_svelte_component_preview_revision("web", &cwd).unwrap();
+        assert_eq!(out["revision"], json!(i64::MAX));
     }
 }
