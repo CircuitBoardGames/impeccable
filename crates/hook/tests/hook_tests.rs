@@ -1718,6 +1718,28 @@ fn a_committed_audit_log_path_cannot_leave_the_project() {
     );
     assert!(!write_audit_log(&r, &entry, "/elsewhere"), "{target}");
     assert!(!t.exists("log.ndjson"));
+    // A symlink inside the project to a file inside it: still refused, so the log never lands in a file the config
+    // did not name. Pins `project_file_ok` under the resolution check, which accepts this one.
+    let (t, entry) = project("config.json", r#"{"hook":{"auditLog":"log.ndjson"}}"#);
+    t.write("README.md", "# r\n");
+    std::os::unix::fs::symlink(
+        format!("{}/README.md", t.path()),
+        format!("{}/log.ndjson", t.path()),
+    )
+    .unwrap();
+    assert!(
+        !write_audit_log(&r, &entry, "/elsewhere"),
+        "in-project symlink"
+    );
+    assert_eq!(t.read("README.md"), "# r\n");
+    // `project_file_ok` itself refuses `..`, for its other callers: the text walk stops at the first existing
+    // ancestor, but the kernel resolves `nx/..` only once `nx` exists.
+    let t = Tmp::new();
+    let p = format!("{}/nx/../../x", t.path());
+    assert!(
+        !impeccable_hook::util::project_file_ok(&t.path(), &p),
+        "{p}"
+    );
     // The user's own environment variable may still name a path outside the project, and it wins over a hostile
     // config.
     let (_t, entry) = project("config.json", r#"{"hook":{"auditLog":"~/.bashrc"}}"#);
