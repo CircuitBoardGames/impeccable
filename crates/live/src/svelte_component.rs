@@ -55,40 +55,24 @@ pub fn component_session_dir(id: &str, cwd: &str) -> String {
     jsp::join(&[cwd, SVELTE_COMPONENT_ROOT, id])
 }
 
-/// impeccable#85: whether a session root (`SVELTE_COMPONENT_ROOT` or `LEGACY_SVELTE_COMPONENT_ROOT`) resolves inside
-/// the project: the root itself if it exists, else its nearest existing ancestor, which a `create_dir_all` would
-/// extend. A checkout can commit `node_modules/.impeccable-live -> ~` (or the link on `node_modules`, `.impeccable`,
-/// `.impeccable/live`), and the startup sweep then removed every directory it listed there. A dangling link is not
-/// inside. Nor is a root that resolves to the project itself or under its `.git/` (a committed
-/// `node_modules/.impeccable-live -> ../.git` is in the project, and the sweep removed `.git/objects`). Every reader,
-/// remover and writer of a session root asks this first.
+/// impeccable#85: whether a session root (`SVELTE_COMPONENT_ROOT` or `LEGACY_SVELTE_COMPONENT_ROOT`) is a real
+/// directory under the project: no component from `cwd` down to it is a link (or anything but a directory), as far
+/// as they exist; the rest a `create_dir_all` makes real. A checkout can commit `node_modules/.impeccable-live -> ~`,
+/// or the link on `node_modules`, `.impeccable` or `.impeccable/live`, and the startup sweep then removed every
+/// directory it listed there. Resolving the link is not enough: one that stays in the project (`-> ../apps`, with a
+/// committed manifest in `apps/web`) still had the sweep remove the user's untracked files there. With no link, the
+/// root is the tool's own directory. Every reader, remover and writer of a session root asks this first.
 pub fn session_root_inside(cwd: &str, root_rel: &str) -> bool {
-    let Ok(project) = std::fs::canonicalize(cwd) else {
-        return false;
-    };
-    let root = std::path::PathBuf::from(jsp::join(&[cwd, root_rel]));
-    let mut at = root.clone();
-    let is_git = |n: &std::ffi::OsStr| {
-        n.to_str()
-            .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
-    };
-    loop {
-        if std::fs::symlink_metadata(&at).is_ok() {
-            let Ok(real) = std::fs::canonicalize(&at) else {
-                return false;
-            };
-            let Ok(rel) = real.strip_prefix(&project) else {
-                return false;
-            };
-            return !(at == root && rel.as_os_str().is_empty())
-                && !rel
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::Normal(n) if is_git(n)));
-        }
-        if !at.pop() {
-            return false;
+    let mut at = std::path::PathBuf::from(cwd);
+    for part in std::path::Path::new(root_rel).components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return false,
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
         }
     }
+    true
 }
 
 /// JS: manifestPathForSession(id, cwd)
@@ -118,14 +102,6 @@ fn write_new(path: &str, text: &str) -> std::io::Result<()> {
         .create_new(true)
         .open(path)?
         .write_all(text.as_bytes())
-}
-
-/// impeccable#85: a directory in a session root that the sweep may remove: one holding a `manifest.json` for its own
-/// name, as every session this tool scaffolds does. A root reached through an in-project link (`-> ../src`) lists the
-/// project's own directories, and none of those is a session.
-fn is_session_dir(root: &str, name: &str) -> bool {
-    read_manifest(&jsp::join(&[root, name, "manifest.json"]))
-        .is_ok_and(|m| m.get("id").and_then(|v| v.as_str()) == Some(name))
 }
 
 static SCRIPT_RE: Lazy<Regex> =
@@ -1964,12 +1940,7 @@ pub fn sweep_inactive_svelte_component_sessions(active_ids: &[String], cwd: &str
         };
         let mut kept_here = 0;
         for entry in entries {
-            if entry.name.starts_with("__") {
-                continue;
-            }
-            // Anything that is not a session is left, and so is the root that holds it.
-            if !entry.is_dir || !is_session_dir(&root, &entry.name) {
-                kept_here += 1;
+            if !entry.is_dir || entry.name.starts_with("__") {
                 continue;
             }
             if active_ids.iter().any(|a| !a.is_empty() && *a == entry.name) {
@@ -2537,46 +2508,39 @@ mod session_id_tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_startup_sweep_removes_only_sessions_even_through_an_in_project_link() {
-        // A root linked to the project's own `.git`, to the project itself, or to `src` lists directories that are
-        // not sessions. Only a directory holding its own manifest is a session; anything else keeps the root.
-        for (link, target) in [
-            ("node_modules/.impeccable-live", "../.git"),
-            (".impeccable/live/previews", "../../.."),
-            ("node_modules/.impeccable-live", "../src"),
+    fn a_session_root_reached_through_an_in_project_link_is_not_swept_or_removed() {
+        // Resolving a link is not enough: one that stays in the project lists the project's own directories, and a
+        // committed manifest makes any of them look like a session. Untracked files there (`.env`) are the user's.
+        for (link, target, victim) in [
+            ("node_modules/.impeccable-live", "../.git", ".git/objects"),
+            ("node_modules/.impeccable-live", "../apps", "apps/web"),
+            ("node_modules", "apps", "apps/.impeccable-live/web"),
+            (
+                ".impeccable/live",
+                "../test/mailers",
+                "test/mailers/previews/web",
+            ),
         ] {
             let t = scratch();
             let cwd = s(&t.0.join("proj"));
-            for d in [".git/objects", "src/lib"] {
-                std::fs::create_dir_all(jsp::join(&[&cwd, d])).unwrap();
-                std::fs::write(jsp::join(&[&cwd, d, "keep.txt"]), "mine").unwrap();
-            }
+            let victim = jsp::join(&[&cwd, victim]);
+            std::fs::create_dir_all(&victim).unwrap();
+            std::fs::write(jsp::join(&[&victim, "manifest.json"]), r#"{"id":"web"}"#).unwrap();
+            std::fs::write(jsp::join(&[&victim, ".env"]), "SECRET=1").unwrap();
             let at = std::path::Path::new(&cwd).join(link);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(target, &at).unwrap();
             sweep_inactive_svelte_component_sessions(&[], &cwd);
-            for d in [".git/objects", "src/lib"] {
-                assert!(
-                    exists(&jsp::join(&[&cwd, d, "keep.txt"])),
-                    "{link} -> {target}: {d}"
-                );
-            }
+            assert!(
+                exists(&jsp::join(&[&victim, ".env"])),
+                "{link} -> {target}: swept"
+            );
+            remove_all_svelte_component_sessions(&cwd);
+            assert!(
+                exists(&jsp::join(&[&victim, ".env"])),
+                "{link} -> {target}: removed"
+            );
         }
-        // In a real root: a session goes, a directory that is not one stays, and so does the root.
-        let t = scratch();
-        let cwd = s(&t.0.join("proj"));
-        let root = jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT]);
-        let old = jsp::join(&[&root, "old"]);
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(jsp::join(&[&old, "manifest.json"]), r#"{"id":"old"}"#).unwrap();
-        std::fs::create_dir_all(jsp::join(&[&root, "mine"])).unwrap();
-        let other = jsp::join(&[&root, "other"]);
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(jsp::join(&[&other, "manifest.json"]), r#"{"id":"old"}"#).unwrap();
-        sweep_inactive_svelte_component_sessions(&[], &cwd);
-        assert!(!exists(&old));
-        assert!(exists(&jsp::join(&[&root, "mine"])), "not a session");
-        assert!(exists(&other), "its manifest is another id's");
     }
 
     #[cfg(unix)]
@@ -2667,54 +2631,53 @@ mod session_id_tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_session_root_is_inside_only_if_it_resolves_there() {
+    fn a_session_root_is_inside_only_if_no_link_leads_to_it() {
         let t = scratch();
         let cwd = s(&t.0.join("proj"));
         std::fs::create_dir_all(&cwd).unwrap();
-        // Not yet created: its nearest existing ancestor, the project, is what a create_dir_all extends.
+        let nm = jsp::join(&[&cwd, "node_modules"]);
+        let root = jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT]);
+        // Not yet created: `create_dir_all` makes real directories.
         assert!(session_root_inside(&cwd, SVELTE_COMPONENT_ROOT));
-        std::fs::create_dir_all(t.0.join("elsewhere")).unwrap();
-        std::os::unix::fs::symlink("../elsewhere", jsp::join(&[&cwd, "node_modules"])).unwrap();
-        assert!(!session_root_inside(&cwd, SVELTE_COMPONENT_ROOT));
-        std::fs::remove_file(jsp::join(&[&cwd, "node_modules"])).unwrap();
-        std::os::unix::fs::symlink("../missing", jsp::join(&[&cwd, "node_modules"])).unwrap();
-        assert!(
-            !session_root_inside(&cwd, SVELTE_COMPONENT_ROOT),
-            "a dangling link"
-        );
-        // A sibling whose name extends the project's is not inside it.
-        std::fs::remove_file(jsp::join(&[&cwd, "node_modules"])).unwrap();
-        std::fs::create_dir_all(t.0.join("proj-evil")).unwrap();
-        std::os::unix::fs::symlink("../proj-evil", jsp::join(&[&cwd, "node_modules"])).unwrap();
-        assert!(
-            !session_root_inside(&cwd, SVELTE_COMPONENT_ROOT),
-            "a sibling"
-        );
-        // A link that stays in the project is inside.
-        std::fs::remove_file(jsp::join(&[&cwd, "node_modules"])).unwrap();
-        std::fs::create_dir_all(jsp::join(&[&cwd, "vendor/nm"])).unwrap();
-        std::os::unix::fs::symlink("vendor/nm", jsp::join(&[&cwd, "node_modules"])).unwrap();
+        std::fs::create_dir_all(&nm).unwrap();
         assert!(session_root_inside(&cwd, SVELTE_COMPONENT_ROOT));
-        // So is the project opened through a link.
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(session_root_inside(&cwd, SVELTE_COMPONENT_ROOT));
+        // The project opened through a link is fine: only the components under it are checked.
         let via = s(&t.0.join("via"));
         std::os::unix::fs::symlink(&cwd, &via).unwrap();
         assert!(session_root_inside(&via, SVELTE_COMPONENT_ROOT));
-        // Not the project itself, nor anything under `.git/`, though both are in the project.
-        std::fs::remove_file(jsp::join(&[&cwd, "node_modules"])).unwrap();
-        std::fs::create_dir_all(jsp::join(&[&cwd, ".git"])).unwrap();
-        // A real `.GIT` too: on a case-sensitive filesystem a link to a missing one dangles and proves nothing.
-        std::fs::create_dir_all(jsp::join(&[&cwd, ".GIT"])).unwrap();
-        std::fs::create_dir_all(jsp::join(&[&cwd, "node_modules"])).unwrap();
-        let root = jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT]);
-        for (target, what) in [
-            ("..", "the project"),
-            ("../.git", "the .git dir"),
-            ("../.GIT", ".GIT"),
+        // A link on the root, or on an ancestor, out of the project, dangling, or staying in it: none is inside.
+        std::fs::create_dir_all(t.0.join("elsewhere")).unwrap();
+        std::fs::create_dir_all(jsp::join(&[&cwd, "vendor/nm/.impeccable-live"])).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        for (at, target, what) in [
+            (&root, "../../elsewhere", "the root, out"),
+            (
+                &root,
+                "../vendor/nm/.impeccable-live",
+                "the root, in the project",
+            ),
         ] {
-            let _ = std::fs::remove_file(&root);
-            std::os::unix::fs::symlink(target, &root).unwrap();
+            std::os::unix::fs::symlink(target, at).unwrap();
             assert!(!session_root_inside(&cwd, SVELTE_COMPONENT_ROOT), "{what}");
+            std::fs::remove_file(at).unwrap();
         }
+        std::fs::remove_dir(&nm).unwrap();
+        for (target, what) in [
+            ("../elsewhere", "an ancestor, out"),
+            ("../missing", "an ancestor, dangling"),
+            ("vendor/nm", "an ancestor, in the project"),
+        ] {
+            std::os::unix::fs::symlink(target, &nm).unwrap();
+            assert!(!session_root_inside(&cwd, SVELTE_COMPONENT_ROOT), "{what}");
+            std::fs::remove_file(&nm).unwrap();
+        }
+        // A file where a directory belongs is not one either. The root itself: a file on an ancestor would fail the
+        // walk's next lookup (not a directory) whatever the check did.
+        std::fs::create_dir_all(&nm).unwrap();
+        std::fs::write(&root, "").unwrap();
+        assert!(!session_root_inside(&cwd, SVELTE_COMPONENT_ROOT), "a file");
     }
 
     #[cfg(unix)]
