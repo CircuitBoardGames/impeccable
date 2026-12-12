@@ -652,7 +652,40 @@ pub fn resolve_source_file(source_file: Option<&str>, cwd: &str) -> Result<Strin
     if !exists(&full) {
         return Err(format!("Svelte-component source file not found: {}", sf));
     }
+    // impeccable#47: the accept writes this file, and the check above is text. A committed `src/page.svelte ->
+    // ~/.bashrc` passed it, and the write followed the link out of the project. Resolved on both sides, as the
+    // `/source` route does (#618), the file must still be inside the project.
+    let inside = match (std::fs::canonicalize(cwd), std::fs::canonicalize(&full)) {
+        (Ok(root), Ok(real)) => real
+            .strip_prefix(&root)
+            .is_ok_and(|r| !r.as_os_str().is_empty()),
+        _ => false,
+    };
+    if !inside {
+        return Err("Svelte-component source file escapes project root".to_string());
+    }
     Ok(full)
+}
+
+/// impeccable#47: the directory a session's variants and `params.json` are read from: the one its manifest was
+/// found in (`read_manifest` sets `manifestPath`; since #46 that is under a session root, with a matching id). Not
+/// the manifest's own `componentDir`, which is a field like any other and once named any directory on disk.
+fn session_dir_of(manifest: &Map<String, Value>) -> Option<String> {
+    manifest
+        .get("manifestPath")
+        .and_then(|v| v.as_str())
+        .map(jsp::dirname)
+}
+
+/// A session file the accept reads, if it is a regular file: a variant or `params.json` that is a symlink is not
+/// one this tool wrote, and its target would be spliced into the source.
+fn read_session_file(path: &str) -> Option<String> {
+    let regular = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
+    if regular {
+        safe_read(path)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,13 +1291,12 @@ pub fn find_lost_selectors(before: &str, after: &str, pruned: &[String]) -> Vec<
         .collect()
 }
 
-fn read_declared_params(manifest: &Map<String, Value>, variant_num: &str, cwd: &str) -> Vec<Value> {
-    let dir = manifest
-        .get("componentDir")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let path = jsp::join(&[cwd, dir, "params.json"]);
-    let Some(text) = safe_read(&path) else {
+fn read_declared_params(manifest: &Map<String, Value>, variant_num: &str) -> Vec<Value> {
+    let Some(dir) = session_dir_of(manifest) else {
+        return Vec::new();
+    };
+    let path = jsp::join(&[&dir, "params.json"]);
+    let Some(text) = read_session_file(&path) else {
         return Vec::new();
     };
     let Ok(raw) = serde_json::from_str::<Value>(&text) else {
@@ -1375,19 +1407,20 @@ pub fn inline_svelte_component_accept(
 ) -> Result<Value, String> {
     let source_file =
         resolve_source_file(manifest.get("sourceFile").and_then(|v| v.as_str()), cwd)?;
-    let component_dir = manifest
-        .get("componentDir")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let variant_path = jsp::join(&[cwd, component_dir, &format!("v{}.svelte", variant_num)]);
-    if !exists(&variant_path) {
+    let Some(session_dir) = session_dir_of(manifest) else {
         return Ok(failure(
             format!("Variant {} not found", variant_num),
             manifest,
         ));
-    }
-    let (markup, css_lines) =
-        parse_svelte_component_file(&safe_read(&variant_path).unwrap_or_default());
+    };
+    let variant_path = jsp::join(&[&session_dir, &format!("v{}.svelte", variant_num)]);
+    let Some(variant_text) = read_session_file(&variant_path) else {
+        return Ok(failure(
+            format!("Variant {} not found", variant_num),
+            manifest,
+        ));
+    };
+    let (markup, css_lines) = parse_svelte_component_file(&variant_text);
     if manifest.get("mode").and_then(|v| v.as_str()) == Some("insert") {
         return Ok(inline_svelte_component_insert_accept(
             manifest,
@@ -1493,7 +1526,7 @@ pub fn inline_svelte_component_accept(
         None => BTreeSet::new(),
     };
 
-    let declared_params = read_declared_params(manifest, variant_num, cwd);
+    let declared_params = read_declared_params(manifest, variant_num);
     let mut variant_css = css_lines.join("\n");
     if variant_css.contains("data-impeccable-variant")
         || variant_css.contains("impeccable-variant-ready")
@@ -1697,7 +1730,7 @@ fn inline_svelte_component_insert_accept(
         variant_css = sanitize_accepted_svelte_css(css_lines, variant_num, param_values, &root_tag)
             .join("\n");
     }
-    let declared = read_declared_params(manifest, variant_num, cwd);
+    let declared = read_declared_params(manifest, variant_num);
     let empty = Map::new();
     let baked = bake_param_values(&variant_css, &declared, param_values.unwrap_or(&empty));
     if !trim(&baked).is_empty() {
@@ -2175,5 +2208,87 @@ mod session_id_tests {
                 "{name}: a safe id is refused"
             );
         }
+    }
+
+    /// A real session under the project: `src/Page.svelte` line 1 is replaced by `v1.svelte`.
+    fn accept_session(t: &Scratch, component_dir: &str) -> (String, Map<String, Value>) {
+        let cwd = s(&t.0.join("proj"));
+        std::fs::create_dir_all(jsp::join(&[&cwd, "src"])).unwrap();
+        std::fs::write(jsp::join(&[&cwd, "src/Page.svelte"]), "<h1>Old</h1>\n").unwrap();
+        let dir = component_session_dir("abc", &cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "id": "abc", "sourceFile": "src/Page.svelte", "sourceStartLine": 1, "sourceEndLine": 1,
+            "componentDir": component_dir,
+        });
+        std::fs::write(jsp::join(&[&dir, "manifest.json"]), manifest.to_string()).unwrap();
+        std::fs::write(jsp::join(&[&dir, "v1.svelte"]), "<h1>New</h1>\n").unwrap();
+        let m = find_svelte_component_manifest("abc", &cwd)
+            .unwrap()
+            .unwrap();
+        (cwd, m)
+    }
+
+    #[test]
+    fn an_accept_writes_the_variant_into_its_source() {
+        // Control for the impeccable#47 tests: the same session, nothing hostile, is accepted.
+        let t = scratch();
+        let (cwd, m) = accept_session(&t, "node_modules/.impeccable-live/abc");
+        let out = inline_svelte_component_accept(&m, "1", None, &cwd).unwrap();
+        assert_ne!(out["handled"], Value::Bool(false), "{out}");
+        let page = std::fs::read_to_string(jsp::join(&[&cwd, "src/Page.svelte"])).unwrap();
+        assert!(page.contains("<h1>New</h1>"), "{page}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_accept_does_not_write_through_a_source_symlink_out_of_the_project() {
+        // impeccable#47: a committed `src/Page.svelte -> ~/.bashrc` passed the text check, and the write followed it.
+        let t = scratch();
+        let (cwd, m) = accept_session(&t, "node_modules/.impeccable-live/abc");
+        let victim = t.0.join("victim.svelte");
+        std::fs::write(&victim, "<h1>Old</h1>\n").unwrap();
+        let page = jsp::join(&[&cwd, "src/Page.svelte"]);
+        std::fs::remove_file(&page).unwrap();
+        std::os::unix::fs::symlink(&victim, &page).unwrap();
+        let err = inline_svelte_component_accept(&m, "1", None, &cwd).unwrap_err();
+        assert!(err.contains("escapes project root"), "{err}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "<h1>Old</h1>\n");
+    }
+
+    #[test]
+    fn an_accept_reads_its_variant_from_the_session_not_from_component_dir() {
+        // impeccable#47: `componentDir` is a manifest field; `../../outside` once chose the variant read from disk.
+        let t = scratch();
+        let (cwd, m) = accept_session(&t, "../outside");
+        let outside = t.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("v1.svelte"), "<h1>SECRET</h1>\n").unwrap();
+        std::fs::write(outside.join("params.json"), r#"{"1":[{"id":"SECRET"}]}"#).unwrap();
+        let out = inline_svelte_component_accept(&m, "1", None, &cwd).unwrap();
+        assert_ne!(out["handled"], Value::Bool(false), "{out}");
+        let page = std::fs::read_to_string(jsp::join(&[&cwd, "src/Page.svelte"])).unwrap();
+        assert!(
+            page.contains("<h1>New</h1>") && !page.contains("SECRET"),
+            "{page}"
+        );
+        assert!(read_declared_params(&m, "1").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_accept_does_not_read_a_symlinked_variant() {
+        // A variant this tool wrote is a regular file; a link's target would be spliced into the source.
+        let t = scratch();
+        let (cwd, m) = accept_session(&t, "node_modules/.impeccable-live/abc");
+        let secret = t.0.join("secret.svelte");
+        std::fs::write(&secret, "<h1>SECRET</h1>\n").unwrap();
+        let v1 = jsp::join(&[&component_session_dir("abc", &cwd), "v1.svelte"]);
+        std::fs::remove_file(&v1).unwrap();
+        std::os::unix::fs::symlink(&secret, &v1).unwrap();
+        let out = inline_svelte_component_accept(&m, "1", None, &cwd).unwrap();
+        assert_eq!(out["handled"], Value::Bool(false), "{out}");
+        let page = std::fs::read_to_string(jsp::join(&[&cwd, "src/Page.svelte"])).unwrap();
+        assert_eq!(page, "<h1>Old</h1>\n");
     }
 }
