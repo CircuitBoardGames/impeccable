@@ -55,6 +55,26 @@ pub fn component_session_dir(id: &str, cwd: &str) -> String {
     jsp::join(&[cwd, SVELTE_COMPONENT_ROOT, id])
 }
 
+/// impeccable#85: whether a session root (`SVELTE_COMPONENT_ROOT` or `LEGACY_SVELTE_COMPONENT_ROOT`) resolves inside
+/// the project: the root itself if it exists, else its nearest existing ancestor, which a `create_dir_all` would
+/// extend. A checkout can commit `node_modules/.impeccable-live -> ~` (or the link on `node_modules`, `.impeccable`,
+/// `.impeccable/live`), and the startup sweep then removed every directory it listed there. A dangling link is not
+/// inside. Every reader, remover and writer of a session root asks this first.
+pub fn session_root_inside(cwd: &str, root_rel: &str) -> bool {
+    let Ok(project) = std::fs::canonicalize(cwd) else {
+        return false;
+    };
+    let mut at = std::path::PathBuf::from(jsp::join(&[cwd, root_rel]));
+    loop {
+        if std::fs::symlink_metadata(&at).is_ok() {
+            return std::fs::canonicalize(&at).is_ok_and(|real| real.starts_with(&project));
+        }
+        if !at.pop() {
+            return false;
+        }
+    }
+}
+
 /// JS: manifestPathForSession(id, cwd)
 pub fn manifest_path_for_session(id: &str, cwd: &str) -> String {
     jsp::join(&[&component_session_dir(id, cwd), "manifest.json"])
@@ -247,6 +267,12 @@ pub fn scaffold_svelte_component_session(
     original_lines: &[String],
     cwd: &str,
 ) -> Scaffold {
+    if !session_root_inside(cwd, SVELTE_COMPONENT_ROOT) {
+        return Scaffold::Fallback(format!(
+            "{} resolves outside the project",
+            SVELTE_COMPONENT_ROOT
+        ));
+    }
     let original_markup = original_lines.join("\n");
     let Some(bridge) = load_svelte_compiler(cwd) else {
         return Scaffold::Fallback(
@@ -597,14 +623,14 @@ pub fn find_svelte_component_manifest(
     }
     let owns = |m: &Map<String, Value>| m.get("id").and_then(|v| v.as_str()) == Some(id);
     let direct = manifest_path_for_session(id, cwd);
-    if exists(&direct) {
+    if session_root_inside(cwd, SVELTE_COMPONENT_ROOT) && exists(&direct) {
         let m = read_manifest(&direct)?;
         if owns(&m) {
             return Ok(Some(m));
         }
     }
     let legacy = jsp::join(&[cwd, LEGACY_SVELTE_COMPONENT_ROOT, id, "manifest.json"]);
-    if exists(&legacy) {
+    if session_root_inside(cwd, LEGACY_SVELTE_COMPONENT_ROOT) && exists(&legacy) {
         let m = read_manifest(&legacy)?;
         if owns(&m) {
             return Ok(Some(m));
@@ -612,7 +638,7 @@ pub fn find_svelte_component_manifest(
     }
     for root_rel in [SVELTE_COMPONENT_ROOT, LEGACY_SVELTE_COMPONENT_ROOT] {
         let root = jsp::join(&[cwd, root_rel]);
-        if !exists(&root) {
+        if !exists(&root) || !session_root_inside(cwd, root_rel) {
             continue;
         }
         let Some(entries) = crate::source_search::read_dir_sorted(&root) else {
@@ -1770,7 +1796,7 @@ fn inline_svelte_component_insert_accept(
 /// JS: removeSvelteComponentSession(id, cwd)
 pub fn remove_svelte_component_session(id: &str, cwd: &str) {
     // impeccable#46: callers pass the manifest's own id. An unsafe one removes nothing.
-    if safe_session_id(id).is_err() {
+    if safe_session_id(id).is_err() || !session_root_inside(cwd, SVELTE_COMPONENT_ROOT) {
         return;
     }
     let dir = component_session_dir(id, cwd);
@@ -1884,7 +1910,7 @@ pub fn bump_svelte_component_preview_revision(id: &str, cwd: &str) -> Option<Val
 pub fn remove_all_svelte_component_sessions(cwd: &str) {
     for root_rel in [SVELTE_COMPONENT_ROOT, LEGACY_SVELTE_COMPONENT_ROOT] {
         let root = jsp::join(&[cwd, root_rel]);
-        if exists(&root) {
+        if exists(&root) && session_root_inside(cwd, root_rel) {
             let _ = std::fs::remove_dir_all(&root);
         }
     }
@@ -1897,7 +1923,8 @@ pub fn sweep_inactive_svelte_component_sessions(active_ids: &[String], cwd: &str
     let mut removed_root = false;
     for root_rel in [SVELTE_COMPONENT_ROOT, LEGACY_SVELTE_COMPONENT_ROOT] {
         let root = jsp::join(&[cwd, root_rel]);
-        if !exists(&root) {
+        // impeccable#85: a committed link here once had every directory it reached removed, at server start.
+        if !exists(&root) || !session_root_inside(cwd, root_rel) {
             continue;
         }
         let Some(entries) = crate::source_search::read_dir_sorted(&root) else {
@@ -2402,5 +2429,198 @@ mod session_id_tests {
                 && !page.contains("SECRET"),
             "{page}"
         );
+    }
+
+    /// impeccable#85: the project at `t/proj`, and outside it `t/home` with a directory the user would lose.
+    #[cfg(unix)]
+    fn linked_root_layouts() -> Vec<(&'static str, &'static str, &'static str)> {
+        // (link inside the project, its target relative to the link, where `Documents` sits in t/)
+        vec![
+            ("node_modules/.impeccable-live", "../../home", "home"),
+            ("node_modules", "../home", "home/.impeccable-live"),
+            (".impeccable", "../home", "home/live/previews"),
+            (".impeccable/live/previews", "../../../home", "home"),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn link_root(
+        t: &Scratch,
+        link: &str,
+        target: &str,
+        docs: &str,
+    ) -> (String, std::path::PathBuf) {
+        let cwd = s(&t.0.join("proj"));
+        let docs = t.0.join(docs).join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("keep.txt"), "mine").unwrap();
+        let at = std::path::Path::new(&cwd).join(link);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, &at).unwrap();
+        (cwd, docs)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_startup_sweep_does_not_follow_a_linked_session_root_out_of_the_project() {
+        // Control: an inactive session under a real in-project root is swept, an active one is kept.
+        let t = scratch();
+        let cwd = s(&t.0.join("ctl"));
+        for id in ["old", "live"] {
+            std::fs::create_dir_all(jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT, id])).unwrap();
+        }
+        sweep_inactive_svelte_component_sessions(&["live".to_string()], &cwd);
+        assert!(!exists(&jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT, "old"])));
+        assert!(exists(&jsp::join(&[&cwd, SVELTE_COMPONENT_ROOT, "live"])));
+        for (link, target, docs) in linked_root_layouts() {
+            let t = scratch();
+            let (cwd, docs) = link_root(&t, link, target, docs);
+            assert!(docs.is_dir(), "{link}: the layout reaches Documents");
+            sweep_inactive_svelte_component_sessions(&[], &cwd);
+            assert!(
+                docs.join("keep.txt").exists(),
+                "{link}: swept outside the project"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_sessions_does_not_follow_a_linked_session_root_out_of_the_project() {
+        for (link, target, docs) in linked_root_layouts() {
+            let t = scratch();
+            let (cwd, docs) = link_root(&t, link, target, docs);
+            remove_all_svelte_component_sessions(&cwd);
+            assert!(docs.join("keep.txt").exists(), "{link}: remove-all");
+        }
+        // A session id is random, so the per-session remover can only reach a directory with that name.
+        let t = scratch();
+        let (cwd, _) = link_root(&t, "node_modules", "../home", "home/.impeccable-live");
+        let victim = t.0.join("home/.impeccable-live/abc");
+        std::fs::create_dir_all(&victim).unwrap();
+        remove_svelte_component_session("abc", &cwd);
+        assert!(victim.is_dir());
+        // Control: the same remover, under a real root, removes it.
+        let ctl = s(&t.0.join("ctl"));
+        let dir = component_session_dir("abc", &ctl);
+        std::fs::create_dir_all(&dir).unwrap();
+        remove_svelte_component_session("abc", &ctl);
+        assert!(!exists(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_not_read_through_a_linked_session_root() {
+        let write_session = |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("manifest.json"), r#"{"id":"abc"}"#).unwrap();
+        };
+        // Control: found under a real root, at its own path and by the scan (a directory not named after the id).
+        let t = scratch();
+        let ctl = s(&t.0.join("ctl"));
+        write_session(
+            &std::path::Path::new(&ctl)
+                .join(SVELTE_COMPONENT_ROOT)
+                .join("abc"),
+        );
+        write_session(
+            &std::path::Path::new(&ctl)
+                .join(LEGACY_SVELTE_COMPONENT_ROOT)
+                .join("zz"),
+        );
+        assert!(find_svelte_component_manifest("abc", &ctl)
+            .unwrap()
+            .is_some());
+        std::fs::remove_dir_all(std::path::Path::new(&ctl).join(SVELTE_COMPONENT_ROOT)).unwrap();
+        assert!(find_svelte_component_manifest("abc", &ctl)
+            .unwrap()
+            .is_some());
+        for (link, target, docs) in linked_root_layouts() {
+            let t = scratch();
+            let (cwd, docs) = link_root(&t, link, target, docs);
+            write_session(&docs.parent().unwrap().join("abc"));
+            write_session(&docs.parent().unwrap().join("zz"));
+            assert!(
+                find_svelte_component_manifest("abc", &cwd)
+                    .unwrap()
+                    .is_none(),
+                "{link}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_root_is_inside_only_if_it_resolves_there() {
+        let t = scratch();
+        let cwd = s(&t.0.join("proj"));
+        std::fs::create_dir_all(&cwd).unwrap();
+        // Not yet created: its nearest existing ancestor, the project, is what a create_dir_all extends.
+        assert!(session_root_inside(&cwd, SVELTE_COMPONENT_ROOT));
+        std::fs::create_dir_all(t.0.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("../elsewhere", jsp::join(&[&cwd, "node_modules"])).unwrap();
+        assert!(!session_root_inside(&cwd, SVELTE_COMPONENT_ROOT));
+        std::fs::remove_file(jsp::join(&[&cwd, "node_modules"])).unwrap();
+        std::os::unix::fs::symlink("../missing", jsp::join(&[&cwd, "node_modules"])).unwrap();
+        assert!(
+            !session_root_inside(&cwd, SVELTE_COMPONENT_ROOT),
+            "a dangling link"
+        );
+        // A sibling whose name extends the project's is not inside it.
+        std::fs::remove_file(jsp::join(&[&cwd, "node_modules"])).unwrap();
+        std::fs::create_dir_all(t.0.join("proj-evil")).unwrap();
+        std::os::unix::fs::symlink("../proj-evil", jsp::join(&[&cwd, "node_modules"])).unwrap();
+        assert!(
+            !session_root_inside(&cwd, SVELTE_COMPONENT_ROOT),
+            "a sibling"
+        );
+        // A link that stays in the project is inside.
+        std::fs::remove_file(jsp::join(&[&cwd, "node_modules"])).unwrap();
+        std::fs::create_dir_all(jsp::join(&[&cwd, "vendor/nm"])).unwrap();
+        std::os::unix::fs::symlink("vendor/nm", jsp::join(&[&cwd, "node_modules"])).unwrap();
+        assert!(session_root_inside(&cwd, SVELTE_COMPONENT_ROOT));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrap_and_insert_do_not_scaffold_into_a_linked_session_root() {
+        let t = scratch();
+        let (cwd, docs) = link_root(&t, "node_modules", "../home", "home/.impeccable-live");
+        let out = scaffold_svelte_component_session("abc", 3, "src/App.svelte", 1, 1, &[], &cwd);
+        match out {
+            Scaffold::Fallback(reason) => {
+                assert!(reason.contains("outside the project"), "{reason}")
+            }
+            Scaffold::Session(_) => panic!("scaffolded into a linked root"),
+        }
+        let insert = |cwd: &str| {
+            std::fs::create_dir_all(jsp::join(&[cwd, "src"])).unwrap();
+            std::fs::write(
+                jsp::join(&[cwd, "src/App.svelte"]),
+                "<div id=\"x\">Hi</div>\n",
+            )
+            .unwrap();
+            let (mut io, _) = impeccable_common::Io::captured("", cwd.into(), Env::new());
+            let argv: Vec<String> = [
+                "--id",
+                "abc",
+                "--position",
+                "after",
+                "--element-id",
+                "x",
+                "--file",
+                "src/App.svelte",
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+            crate::live_insert::run(&argv, &mut io)
+        };
+        // Control: under a real root, the insert scaffolds a session.
+        let ctl = s(&t.0.join("ctl"));
+        assert_eq!(insert(&ctl), 0);
+        assert!(exists(&manifest_path_for_session("abc", &ctl)));
+        assert_eq!(insert(&cwd), 0);
+        assert!(!docs.parent().unwrap().join("abc").exists());
     }
 }

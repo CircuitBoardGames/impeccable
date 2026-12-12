@@ -6,7 +6,7 @@ use crate::roots::enter_live_root;
 use crate::source_search::is_generated_file;
 use crate::svelte_component::{
     build_svelte_component_css_authoring, scaffold_svelte_component_insert_session,
-    should_use_svelte_component_injection,
+    session_root_inside, should_use_svelte_component_injection, SVELTE_COMPONENT_ROOT,
 };
 use crate::util::{eprintln, json_compact, jsp, println, safe_read};
 use crate::wrap_common::*;
@@ -276,7 +276,11 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
     };
     let rel_target_file = jsp::to_posix(&jsp::relative("/", &cwd, &target_abs));
 
-    if should_use_svelte_component_injection(&target_file, &env) {
+    // impeccable#85: a session root that resolves outside the project is not written to; the insert falls back to
+    // the in-source wrapper, as with IMPECCABLE_LIVE_SVELTE_COMPONENT=0.
+    if should_use_svelte_component_injection(&target_file, &env)
+        && session_root_inside(&cwd, SVELTE_COMPONENT_ROOT)
+    {
         let anchor_end = end_line.min(lines.len() - 1);
         let session = scaffold_svelte_component_insert_session(
             &id,
