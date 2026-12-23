@@ -169,8 +169,18 @@ fn read_live_served_pages(
         }
     }
 
+    let mut with_files = live.clone();
+    if let Some(o) = with_files.as_object_mut() {
+        o.insert(
+            "files".into(),
+            Value::Array(files.iter().map(|f| Value::String(f.clone())).collect()),
+        );
+    }
+    let (served, refused) = page_files(app_root, &LiveConfig { raw: with_files });
+
+    // An entry that is refused (impeccable#104) is no page, and its folder would take the common ancestor from the rest.
     let mut roots: Vec<String> = Vec::new();
-    for glob in &files {
+    for glob in files.iter().filter(|glob| !refused.contains(glob)) {
         let wildcard_at = glob.find(['*', '?', '{']);
         let head = match wildcard_at {
             Some(i) => &glob[..i],
@@ -185,15 +195,7 @@ fn read_live_served_pages(
         }
     }
 
-    let mut with_files = live.clone();
-    if let Some(o) = with_files.as_object_mut() {
-        o.insert(
-            "files".into(),
-            Value::Array(files.iter().map(|f| Value::String(f.clone())).collect()),
-        );
-    }
-    let mut page_files: Vec<String> = page_files(app_root, &LiveConfig { raw: with_files })
-        .0
+    let mut page_files: Vec<String> = served
         .into_iter()
         .filter(|rel| {
             // resolveFiles passes literal entries through even when they do
@@ -367,6 +369,17 @@ mod tests {
         let out = collect(&app.path(), None);
         assert_eq!(strs(&out, "pageFiles"), vec!["prototype/index.html", "prototype/library/buttons.html"]);
         assert_eq!(strs(&out, "roots"), vec!["prototype/"]);
+    }
+
+    #[test]
+    fn an_entry_outside_the_project_lends_no_root() {
+        let tmp = Tmp::new();
+        tmp.write("app/prototype/index.html", "<html></html>");
+        tmp.write("other/index.html", "<html></html>");
+        tmp.write("app/.impeccable/live/config.json", &live_config(json!(["../other/index.html", "../other/*.html", "prototype/*.html"])));
+        let out = collect(&format!("{}/app", tmp.path()), None);
+        assert_eq!(strs(&out, "roots"), vec!["prototype/"]);
+        assert_eq!(strs(&out, "pageFiles"), vec!["prototype/index.html"]);
     }
 
     #[test]
