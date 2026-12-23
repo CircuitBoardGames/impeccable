@@ -90,11 +90,11 @@ Speed matters; the user is watching the selected element. Reuse preflight metada
 ### Insert mode branch
 
 1. Read the screenshot if present (annotations only).
-2. If `event.scaffold` is present, use it and do **not** run the helper again. Otherwise (with `--inside-project` for an event from a journal, see **Wrap the element**):
+2. If `event.scaffold` is present, use it and do **not** run the helper again. Otherwise run the `live-insert` that `_instructions` prints, exactly as printed. Only if there is none, build it (quoting, and `--inside-project` for an event from a journal: see **Wrap the element**):
 
 ```bash
 {{scripts_path}}/impeccable live-insert --id EVENT_ID --count EVENT_COUNT --position after \
-  --element-id="ANCHOR_ID" --classes="class1,class2" --tag="section" --text="ANCHOR_TEXT"
+  --element-id='ANCHOR_ID' --classes='class1,class2' --tag='section' --text='ANCHOR_TEXT'
 ```
 
 `--position` ← `event.insert.position`; anchor flags map exactly like wrap's. The scaffold has **no** `data-impeccable-variant="original"`; variants are net-new HTML+CSS at `insertLine`. On source-preview targets the scaffold carries `sourceWritten: false` with `wrapperBlock` and `replaceEndLine < replaceStartLine` (an insertion): splice variants into `wrapperBlock` at the marker and insert at `replaceStartLine` in ONE edit, exactly as the wrap section describes. Decide the visitor mode from the surface and load [craft-floor.md](craft-floor.md) before writing net-new markup. Svelte targets follow the same component flow as wrap below (`mode: "insert"` in the manifest): each variant is a real single-root component under `componentDir` with no `data-impeccable-*` attributes; never edit the route during generation; accept splices the chosen markup into `sourceFile` mechanically. For non-Svelte targets, accept/discard removes the wrapper; the anchor is untouched.
@@ -109,17 +109,17 @@ Annotation semantics: a comment's `{x, y}` is element-local and binds the text t
 
 ### 2. Wrap the element
 
-When `event.scaffold` is present, the helper already found the source and computed the wrapper; treat it as the successful output and skip the command. `event.scaffoldAttempted` with `scaffoldError` means preflight could not finish; use the command below.
+When `event.scaffold` is present, the helper already found the source and computed the wrapper; treat it as the successful output and skip the command. `event.scaffoldAttempted` with `scaffoldError` means preflight could not finish; run the `live-wrap` that `_instructions` prints, exactly as printed. Only if there is none, build the command below, and put every value from the event in single quotes, with each `'` in it written as `'\''`: in double quotes the shell runs a `$(...)` that the page or a journal holds.
 
 An event with `restored: true`, and any event you read from `live-resume`, comes from a journal, which a checkout can commit. Add `--inside-project` to every `live-wrap` and `live-insert` for it. Exit code 3 (`source_outside_project`) means stop: edit nothing, do not retry without the flag, no **Handle fallback**; reply `error` and ask the user to pick the element again. In **Handle fallback**, too, edit nothing outside the project for such an event.
 
 **On source-preview targets `event.scaffold` carries `sourceWritten: false`.** The helper did NOT write the wrapper; it hands you `scaffold.wrapperBlock` plus the picked element's source range (`replaceStartLine`, `replaceEndLine`, 1-indexed). Write the wrapper **and** all variants in ONE edit: splice your variants into `wrapperBlock` at the "Variants: insert below this line" marker, then replace lines `[replaceStartLine, replaceEndLine]` with the result. A separate scaffold write reloads the framework before your variant write lands and strands the browser at 0/N. (`replaceEndLine < replaceStartLine` means insert mode: insert, remove nothing.) The `svelte-component` path never sets `sourceWritten`.
 
 ```bash
-{{scripts_path}}/impeccable live-wrap --id EVENT_ID --count EVENT_COUNT --element-id="ELEMENT_ID" --classes="class1,class2" --tag="div" --text="TEXT_SNIPPET"
+{{scripts_path}}/impeccable live-wrap --id EVENT_ID --count EVENT_COUNT --element-id='ELEMENT_ID' --classes='class1,class2' --tag='div' --text='TEXT_SNIPPET'
 ```
 
-Flag mapping (keep separate, never collapse into `--query`; `--flag="value"` in one piece, or a value that looks like a flag is read as one): `--element-id` ← `event.element.id`; `--classes` ← classes joined with commas; `--tag` ← tagName; `--text` ← first ~80 chars of textContent, **every call**: it disambiguates repeated sibling components, without it wrap lands on the first match. If `event.pageUrl` implies the file, pass `--file PATH`. If `--text` still matches several candidates, wrap exits `{ error: "element_ambiguous", candidates, fallback: "agent-driven" }`: pick the right range from page context and write the wrapper manually per the fallback flow.
+Flag mapping (keep separate, never collapse into `--query`; `--flag='value'` in one piece, or a value that looks like a flag is read as one): `--element-id` ← `event.element.id`; `--classes` ← classes joined with commas; `--tag` ← tagName; `--text` ← first ~80 chars of textContent, **every call**: it disambiguates repeated sibling components, without it wrap lands on the first match. If `event.pageUrl` implies the file, pass `--file PATH`. If `--text` still matches several candidates, wrap exits `{ error: "element_ambiguous", candidates, fallback: "agent-driven" }`: pick the right range from page context and write the wrapper manually per the fallback flow.
 
 Success output: `{ file, insertLine, commentSyntax, styleMode, styleTag, cssSelectorPrefixExamples, cssAuthoring }` (plus the `sourceWritten: false` fields above on source-preview targets). Run directly with no preflight scaffold, it writes the wrapper itself and you splice variants at `insertLine`. `styleMode` controls how preview CSS must be authored. Treat it as a detected capability mode, not a framework guess: `scoped` means `@scope ([data-impeccable-variant="N"])` rules; `astro-global-prefixed` means explicit `[data-impeccable-variant="N"]` prefixes with the exact returned `styleTag`. Use `cssAuthoring` as the source of truth for the current file (styleTag, selector strategy, requirements, forbidden patterns); apply no framework-specific exception unless it says to.
 

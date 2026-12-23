@@ -355,16 +355,12 @@ fn a_source_found_through_a_link_out_of_the_project_is_refused() {
     }
 }
 
-/// The `live-wrap` or `live-insert` the agent is told to run, filled in as the text asks.
+/// The `live-wrap` or `live-insert` the agent is told to run, as printed.
 fn printed_command(ev: &Value) -> String {
     let line = text(ev).lines().find(|l| l.contains(" live-wrap --id") || l.contains(" live-insert --id"));
     let line = line.unwrap_or_else(|| panic!("no command: {ev}"));
     let line = &line[line.find(env!("CARGO_BIN_EXE_impeccable")).unwrap()..];
-    if let Some(end) = line.find(" with the anchor flags") {
-        return format!("{} --element-id=\"hero\" --text=\"Hi\"", &line[..end]);
-    }
-    let end = line.find("\"<first ").unwrap_or_else(|| panic!("no --text: {ev}"));
-    format!("{}\"Hi\"", &line[..end])
+    line[..line.find(" exactly as printed").unwrap_or_else(|| panic!("no end: {ev}"))].to_string()
 }
 
 /// The preflight can end in more ways than a refusal, and the agent then runs the search itself.
@@ -418,6 +414,67 @@ fn the_command_for_a_restored_event_stays_in_the_project() {
         let ev = p.restored(&event);
         assert!(text(&ev).starts_with("Edit nothing"), "{name}: {ev}");
     }
+}
+
+/// impeccable#91, #99: the values of the printed command are the page's, or a journal's, and a shell reads them.
+#[test]
+fn the_printed_command_runs_nothing_and_finds_its_element() {
+    const NASTY: &str = "say \"hi\" $(touch PWNED) `touch PWNED` \\ it's; touch PWNED #";
+    // The text is cut after 80 characters, here between two of more than one byte; before, most of it is indentation.
+    let long = format!("{}$(touch PWNED)", "\u{fc}\u{1f389} ".repeat(40));
+    for (name, id, source_id, text, source_text) in [
+        ("quotes", NASTY.to_string(), NASTY, NASTY.to_string(), NASTY.to_string()),
+        // An id with a line break is not found, its class is.
+        ("line", format!("{NASTY}\n$(touch PWNED)"), "other", NASTY.replace(' ', "\n"), NASTY.replace(' ', "\n")),
+        ("long", "hero".to_string(), "other", long.replace(' ', &format!("\n{}", " ".repeat(90))), long),
+    ] {
+        let extra = json!({ "id": id, "classes": ["big"], "textContent": format!("\u{0}{text}") });
+        let element = with(generate()["element"].clone(), extra);
+        let decoy = "<h1 class=\"big\">Another one, before it</h1>";
+        let page = format!("<body>\n{decoy}\n<h1 id=\"{source_id}\" class=\"big\">{source_text}</h1>\n</body>\n");
+        for event in [
+            with(generate(), json!({ "element": element })),
+            with(insert(), json!({ "insert": { "position": "after", "anchor": element } })),
+        ] {
+            for live in [false, true] {
+                let is_insert = event["mode"] == "insert";
+                let what = format!("{name}, insert {is_insert}, live {live}");
+                let mut p = Project::new(&format!("shell-{name}-{is_insert}-{live}"));
+                put(&p.app("index.html"), &page);
+                // The NUL ends the preflight: no process can be given it.
+                let ev = if live {
+                    p.start();
+                    let answer = p.request("POST", "/events", &event);
+                    assert!(answer.starts_with("HTTP/1.1 200"), "{what}: {answer}");
+                    p.poll()
+                } else {
+                    p.restored(&event)
+                };
+                assert_eq!(ev.get("restored").is_none(), live, "{what}: {ev}");
+                let command = printed_command(&ev);
+                assert_eq!(command.contains("PWNED"), name != "long", "{what}: {command}");
+                let out = Command::new("sh").args(["-c", &command]).current_dir(p.app("")).output().unwrap();
+                assert!(!p.app("PWNED").exists(), "{what}: {command}");
+                assert!(out.status.success(), "{what}: {command}: {}", String::from_utf8_lossy(&out.stderr));
+                let after = std::fs::read_to_string(p.app("index.html")).unwrap();
+                let (before, _) = after.split_once("impeccable-variants-start").expect(&what);
+                assert!(before.contains(decoy), "{what}: {after}");
+                assert_eq!(before.contains(&source_text), is_insert, "{what}: {command}\n{after}");
+            }
+        }
+    }
+}
+
+/// `live-wrap` stops when edits are staged and it is not told the page; the agent would have to paste the address.
+#[test]
+fn the_printed_command_names_the_page() {
+    let mut p = Project::html("shell-page");
+    let ev = p.restored(&with(generate(), json!({ "pageUrl": "/$(touch PWNED)\u{0}" })));
+    let command = printed_command(&ev);
+    assert!(command.ends_with(r#" --page-url="/\$(touch PWNED) ""#), "{command}");
+    let out = Command::new("sh").args(["-c", &command]).current_dir(p.app("")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!p.app("PWNED").exists(), "{command}");
 }
 
 /// The server remembers the source of a locator, and passes it as `--file` for the next event with the same one.

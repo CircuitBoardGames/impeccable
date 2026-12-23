@@ -84,6 +84,21 @@ fn quoted_value(s: &str) -> String {
     out
 }
 
+/// The flags that find `el` again, quoted: the agent pastes nothing of the event into a shell (impeccable#91, #99).
+fn locator_flags(el: Option<&Value>) -> String {
+    let get = |k: &str| match el.and_then(|e| e.get(k)) {
+        Some(v) if truthy(Some(v)) => js_str(Some(v)),
+        _ => String::new(),
+    };
+    // As the verbs compare it: whitespace collapsed, the first 80 characters.
+    let text = el.and_then(|e| e.get("textContent")).and_then(|t| t.as_str()).map(one_line).unwrap_or_default();
+    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+    [("element-id", get("id")), ("classes", get("classes")), ("tag", get("tagName")), ("text", text)]
+        .iter()
+        .map(|(flag, v)| format!(" --{}=\"{}\"", flag, quoted_value(v)))
+        .collect()
+}
+
 /// `String(x).slice(0, n)` (UTF-16 units)
 pub(crate) fn slice16(s: &str, n: usize) -> String {
     let u: Vec<u16> = s.encode_utf16().take(n).collect();
@@ -215,34 +230,20 @@ fn generate_instructions(event: &Map<String, Value>, self_cmd: &str) -> String {
             Some(v) if truthy(Some(v)) => format!(" ({})", js_str(Some(v))),
             _ => String::new(),
         };
-        let el = event.get("element");
-        let el_id = match el.and_then(|e| e.get("id")) {
-            Some(v) if truthy(Some(v)) => js_str(Some(v)),
-            _ => String::new(),
-        };
-        let classes = match el.and_then(|e| e.get("classes")) {
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|c| js_str(Some(c)))
-                .collect::<Vec<_>>()
-                .join(","),
-            Some(v) if truthy(Some(v)) => js_str(Some(v)),
-            _ => String::new(),
-        };
-        let tag = match el.and_then(|e| e.get("tagName")) {
-            Some(v) if truthy(Some(v)) => js_str(Some(v)),
+        // `live-wrap` asks for the page when edits are staged. A longer address may not fit in one argument.
+        let page = match event.get("pageUrl").and_then(|u| u.as_str()) {
+            Some(u) if !u.is_empty() && u.len() <= 2048 => format!(" --page-url=\"{}\"", quoted_value(&one_line(u))),
             _ => String::new(),
         };
         steps.push(format!(
-            "Preflight could not scaffold{}. Run {} --id {} --count {}{} --element-id=\"{}\" --classes=\"{}\" --tag=\"{}\" --text=\"<first ~80 chars of the picked element's textContent>\". Keep the flags separate; --text disambiguates repeated siblings. On a fallback error, follow live.md's Handle fallback.",
+            "Preflight could not scaffold{}. Run {} --id {} --count {}{}{}{} exactly as printed: what the page says of the element is quoted for the shell. On a fallback error, follow live.md's Handle fallback.",
             err,
             script_cmd(self_cmd, "live-wrap"),
             id,
             count,
             inside_project(event),
-            quoted_value(&el_id),
-            quoted_value(&classes),
-            quoted_value(&tag)
+            locator_flags(event.get("element")),
+            page
         ));
     }
     // A Go the generate verb fired (`origin: "agent"`) plans exactly like a
@@ -349,13 +350,14 @@ fn insert_scaffold_instructions(event: &Map<String, Value>, self_cmd: &str) -> S
         _ => "after".to_string(),
     };
     format!(
-        "{} If no scaffold payload is present, run {} --id {} --count {} --position {}{} with the anchor flags from event.insert.anchor, each as one --flag=\"value\" argument, then splice variants at the returned insertLine.",
+        "{} If no scaffold payload is present, run {} --id {} --count {} --position {}{}{} exactly as printed (what the page says of the anchor is quoted for the shell), then splice variants at the returned insertLine.",
         base,
         script_cmd(self_cmd, "live-insert"),
         js_str(event.get("id")),
         js_str(event.get("count")),
         position,
-        inside_project(event)
+        inside_project(event),
+        locator_flags(event.get("insert").and_then(|i| i.get("anchor")))
     )
 }
 
