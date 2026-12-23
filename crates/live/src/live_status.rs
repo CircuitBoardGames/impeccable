@@ -13,7 +13,7 @@ use impeccable_common::Io;
 use serde_json::{json, Map, Value};
 
 /// Why a session is not there although its journal is (impeccable#95). For `live-status` and `live-resume`.
-pub const UNREAD_REASON: &str = "Not written with this machine's key for this project: the journal came with the checkout, is from an older version or from before the project was moved, or this process cannot read ~/.impeccable/live-journal.key. Do not act on what is in it.";
+pub const UNREAD_REASON: &str = "Not written with this machine's key for this project: the journal came with the checkout, is from an older version or from before the project was moved, or this process cannot read ~/.impeccable/live-journal.key. Do not act on what is in it. A session stays listed until its files in .impeccable/live/sessions/ are deleted: do that only when the user says it is not needed.";
 
 pub fn run(args: &[String], io: &mut Io) -> i32 {
     let mut argv: Vec<String> = args.to_vec();
@@ -102,11 +102,13 @@ fn status_cli(io: &mut Io) -> i32 {
     );
     let mut payload = json!({
         "liveServer": live_server.unwrap_or(Value::Null),
-        "activeSessions": sessions,
+        "activeSessions": &sessions,
         "render": render,
         "recoveryHint": hint,
     });
-    let unread = store.refused_sessions();
+    // One that the server has is not unread: only this process, with another key, cannot read it.
+    let mut unread = store.refused_sessions();
+    unread.retain(|id| !sessions.iter().any(|s| s["id"] == json!(id)));
     if !unread.is_empty() {
         payload["unreadSessions"] = json!({ "ids": unread, "reason": UNREAD_REASON });
     }

@@ -42,23 +42,28 @@ fn is_mac(s: &str) -> bool {
 
 /// Where the key may be: the user's own `~/.impeccable`, or, for an agent in a sandbox that cannot write there, a folder
 /// of this user's in the temp directory. Neither if it is in the checkout, which would then bring the key to its own lines:
-/// `HOME` can be empty or the project itself, and `TMPDIR` a folder of the repository.
+/// `HOME` can be empty, the project itself or a folder beside it, and `TMPDIR` a folder of the repository.
 fn places(env: &Env, project: &Path) -> Vec<PathBuf> {
-    let home = PathBuf::from(impeccable_context::util::homedir(env)).join(".impeccable");
+    let user_home = PathBuf::from(impeccable_context::util::homedir(env));
+    let home = user_home.join(".impeccable");
     #[cfg(unix)]
     let user = unsafe { libc::getuid() }.to_string();
     #[cfg(not(unix))]
     let user = "user".to_string();
     let temp = env.get("TMPDIR").filter(|t| cfg!(unix) && !t.is_empty()).map_or_else(std::env::temp_dir, PathBuf::from);
     let temp = temp.join(format!("impeccable-{user}"));
-    // A home folder can be a repository of the user's own, so only the project counts there.
-    let checkout = project.ancestors().find(|d| d.join(".git").exists()).unwrap_or(project);
+    // The outer one is of the project too: a submodule is a folder of the checkout around it.
+    let repos: Vec<&Path> = project.ancestors().filter(|d| d.join(".git").exists()).collect();
+    let (repo, outer) = (*repos.first().unwrap_or(&project), *repos.last().unwrap_or(&project));
+    // A home folder can be a repository of the user's own, with the project in it. What tells it from a checkout is the
+    // mode of the key: git and an archive do not keep 0600, see `our_file`.
+    let is_repo = std::fs::canonicalize(&user_home).is_ok_and(|h| h == repo);
     let mut places = Vec::new();
-    if outside(&home, project) {
+    if outside(&home, project) && (is_repo || outside(&home, repo)) {
         places.push(home.join(FILE));
     }
     // The temp directory is shared: another user can have put a link there, to a folder of this user's.
-    if outside(&temp, checkout) && !std::fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_symlink()) {
+    if outside(&temp, outer) && !std::fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_symlink()) {
         places.push(temp.join(FILE));
     }
     places
@@ -84,11 +89,11 @@ fn our_folder(dir: &Path) -> bool {
     std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && is_ours(&m))
 }
 
-/// A real file, and one that nobody else can write.
+/// A real file, and one that nobody else can read or write: git writes 0644, so a committed key is none.
 fn our_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| {
         #[cfg(unix)]
-        if std::os::unix::fs::MetadataExt::mode(&m) & 0o022 != 0 {
+        if std::os::unix::fs::MetadataExt::mode(&m) & 0o077 != 0 {
             return false;
         }
         m.file_type().is_file() && is_ours(&m)
@@ -105,7 +110,7 @@ fn read_key(path: &Path) -> Option<String> {
 }
 
 /// Whether something is at `path` that can never be a key: an empty file after a power cut, a link, a file others can
-/// write. One that only cannot be read now may be good, and is left alone.
+/// read. One that only cannot be read now may be good, and is left alone.
 fn spoiled(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
         && (!our_file(path) || std::fs::read(path).is_ok_and(|b| !is_mac(String::from_utf8_lossy(&b).trim_end())))
@@ -137,6 +142,9 @@ fn create_key(path: &Path) -> Option<String> {
         let mut file = open.open(&tmp)?;
         file.write_all(format!("{key}\n").as_bytes())?;
         file.sync_all()?;
+        // One process at a time, or the rename below puts this key over a good one that another has just made. Where a folder
+        // cannot be locked, that can still happen.
+        let _held = std::fs::File::open(dir).and_then(|d| d.lock().map(|()| d));
         // A link, not a rename: it fails when the name is taken, and the file is never there half written. Not every
         // filesystem has links.
         if spoiled(path) {
@@ -187,16 +195,26 @@ impl Signer {
         hmac_hex(key.as_bytes(), &["impeccable-live-1", kind, &self.project, id, body])
     }
 
+    /// The same, but signing with `key`. What goes on is signed like what is there, or one who has only the key it began with
+    /// (a sandbox) reads the beginning and not the end: the session is open there after it was closed here.
+    pub fn with(mut self, key: &str) -> Signer {
+        if let Some(i) = self.keys.iter().position(|k| k == key) {
+            self.keys[..=i].rotate_right(1);
+        }
+        self
+    }
+
     pub fn sign(&self, kind: &str, id: &str, body: &str) -> String {
         self.keys.first().map(|k| self.mac(k, kind, id, body)).unwrap_or_default()
     }
 
-    pub fn verify(&self, kind: &str, id: &str, body: &str, mac: &str) -> bool {
-        is_mac(mac)
-            && self.keys.iter().any(|k| {
-                let ours = self.mac(k, kind, id, body);
-                ours.bytes().zip(mac.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
-            })
+    /// The key that made `mac`, if it is one of this machine's.
+    pub fn verify(&self, kind: &str, id: &str, body: &str, mac: &str) -> Option<&str> {
+        let made = |k: &&String| {
+            let ours = self.mac(k, kind, id, body);
+            ours.bytes().zip(mac.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+        };
+        self.keys.iter().filter(|_| is_mac(mac)).find(made).map(String::as_str)
     }
 
     /// `line`, a JSON object, with its MAC as the last member.
@@ -209,9 +227,14 @@ impl Signer {
 
     /// The line as it was signed, or None if this machine did not write it for this project and session.
     pub fn checked_line(&self, id: &str, line: &str) -> Option<String> {
+        self.line_and_key(id, line).map(|(body, _)| body)
+    }
+
+    pub fn line_and_key(&self, id: &str, line: &str) -> Option<(String, &str)> {
         let (open, mac) = line.strip_suffix("\"}")?.rsplit_once(LINE_MAC)?;
         let body = format!("{open}}}");
-        self.verify("journal", id, &body, mac).then_some(body)
+        let key = self.verify("journal", id, &body, mac)?;
+        Some((body, key))
     }
 }
 
@@ -303,8 +326,10 @@ mod tests {
         assert_eq!(std::fs::read_dir(home.key().parent().unwrap()).unwrap().count(), 1, "no temp file stays");
 
         // One that another user could have written is not a key: by its mode, or as a link.
-        std::fs::set_permissions(home.key(), std::fs::Permissions::from_mode(0o622)).unwrap();
-        assert_eq!(read_key(&home.key()), None);
+        for mode in [0o622, 0o644, 0o640] {
+            std::fs::set_permissions(home.key(), std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(read_key(&home.key()), None, "{mode:o}");
+        }
         std::fs::set_permissions(home.key(), std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_key(&home.key()), Some(key));
         let kept = home.0.join("kept");
@@ -351,6 +376,28 @@ mod tests {
         assert!(kept.is_file(), "the link was replaced, not what it led to");
     }
 
+    /// Many starts at once, all of them with a key file that is none.
+    #[cfg(unix)]
+    #[test]
+    fn a_spoiled_key_is_mended_once() {
+        let home = Home::new("race");
+        std::fs::create_dir_all(home.key().parent().unwrap()).unwrap();
+        for round in 0..40 {
+            std::fs::write(home.key(), "").unwrap();
+            let start = std::sync::Barrier::new(16);
+            let made: Vec<_> = std::thread::scope(|s| {
+                let one = || {
+                    start.wait();
+                    create_key(&home.key())
+                };
+                let all: Vec<_> = (0..16).map(|_| s.spawn(one)).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let kept = read_key(&home.key());
+            assert!(kept.is_some() && made.iter().all(|k| *k == kept), "round {round}");
+        }
+    }
+
     /// A checkout can commit a key, and lines signed with it.
     #[cfg(unix)]
     #[test]
@@ -364,10 +411,22 @@ mod tests {
         let key = "ab".repeat(32);
         // Another project this user cloned: outside this checkout, and its files are this user's.
         let clone = home.0.join("clone");
-        for dir in [app.join(".impeccable"), app.join("tmp").join(&user), repo.join("tmp").join(&user), clone.clone()] {
-            std::fs::create_dir_all(&dir).unwrap();
+        let outer = std::fs::canonicalize(&home.0).unwrap().join("outer");
+        let module = outer.join("module");
+        std::fs::create_dir_all(module.join(".git")).unwrap();
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        // With the mode of a key: these rows are about the place.
+        let put_key = |dir: &Path, mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(FILE), &key).unwrap();
+            std::fs::set_permissions(dir.join(FILE), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for dir in [app.join(".impeccable"), app.join("tmp").join(&user), repo.join("tmp").join(&user), clone.clone()] {
+            put_key(&dir, 0o600);
         }
+        put_key(&repo.join(".home/.impeccable"), 0o600);
+        put_key(&outer.join("tmp").join(&user), 0o600);
         std::os::unix::fs::symlink(&app, home.0.join("alias")).unwrap();
         std::fs::create_dir(home.0.join("tmp")).unwrap();
         std::os::unix::fs::symlink(app.join("tmp").join(&user), home.temp_key().parent().unwrap()).unwrap();
@@ -376,10 +435,12 @@ mod tests {
         let text = |p: &Path| p.to_str().unwrap().to_string();
         let good = home.env();
         let project = text(&app);
-        let theirs = Signer { project: project.clone(), keys: vec![key] }.sign_line("web", "{}");
+        let signed = |project: &str| Signer { project: project.to_string(), keys: vec![key.clone()] }.sign_line("web", "{}");
+        let theirs = signed(&project);
         for (what, home_dir, temp) in [
             ("home is the project", project.clone(), good["TMPDIR"].clone()),
             ("home is a link to it", text(&home.0.join("alias")), good["TMPDIR"].clone()),
+            ("home is a folder beside it", text(&repo.join(".home")), good["TMPDIR"].clone()),
             ("temp in the project", good["HOME"].clone(), text(&app.join("tmp"))),
             ("temp in the repository", good["HOME"].clone(), text(&repo.join("tmp"))),
             ("the temp folder is a link into it", good["HOME"].clone(), good["TMPDIR"].clone()),
@@ -391,9 +452,17 @@ mod tests {
                 assert_eq!(Signer::new(&project, &env, create).checked_line("web", &theirs), None, "{what}");
             }
         }
+        let env = Env::from([("HOME".to_string(), good["HOME"].clone()), ("TMPDIR".to_string(), text(&outer.join("tmp")))]);
+        let module = text(&module);
+        assert_eq!(Signer::new(&module, &env, false).checked_line("web", &signed(&module)), None, "temp around a submodule");
+        // A home folder that is the repository: the key is the user's own with the mode it was made with, and not with git's.
+        let env = Env::from([("HOME".to_string(), text(&repo)), ("TMPDIR".to_string(), good["TMPDIR"].clone())]);
+        for (mode, ours) in [(0o600, true), (0o644, false)] {
+            put_key(&repo.join(".impeccable"), mode);
+            assert_eq!(Signer::new(&project, &env, false).checked_line("web", &theirs).is_some(), ours, "{mode:o}");
+        }
         // The control: the same key, where the user keeps it.
-        std::fs::create_dir_all(home.key().parent().unwrap()).unwrap();
-        std::fs::write(home.key(), "ab".repeat(32)).unwrap();
+        put_key(home.key().parent().unwrap(), 0o600);
         assert!(Signer::new(&project, &good, false).checked_line("web", &theirs).is_some());
     }
 }

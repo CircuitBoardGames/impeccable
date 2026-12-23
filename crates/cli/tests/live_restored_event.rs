@@ -25,6 +25,7 @@ impl Drop for Project {
     fn drop(&mut self) {
         self.kill();
         let _ = std::fs::remove_dir_all(&self.tmp);
+        let _ = std::fs::remove_dir_all(self.home());
     }
 }
 
@@ -93,8 +94,9 @@ impl Project {
         self.lines(ID, &[line]);
     }
 
+    /// Beside `<tmp>`: a home folder inside the repository may hold no key.
     fn home(&self) -> PathBuf {
-        self.tmp.join("home")
+        self.tmp.with_extension("home")
     }
 
     fn signer(&self, app: &Path, home: &Path) -> Signer {
@@ -965,7 +967,11 @@ fn a_journal_this_machine_did_not_write_gives_no_orders() {
             if up {
                 p.start();
             }
-            assert_eq!(p.json(&["live-resume"])["active"], json!(ours), "{name}");
+            for args in [&["live-resume"][..], &["live-resume", "--id", ID]] {
+                let answer = p.json(args);
+                assert_eq!(answer["active"], json!(ours), "{name} {args:?}");
+                assert_eq!(answer["unreadSessions"].is_null(), ours, "{name} {args:?}");
+            }
             // `live-status` names a session that is not read, but not as an active one, and no verb shows its text.
             let status = p.json(&["live-status"]);
             assert_eq!(status["activeSessions"].to_string().contains(ID), ours, "{name} {up}");
@@ -999,6 +1005,44 @@ fn a_restart_restores_what_the_page_sent() {
     std::fs::remove_file(key).unwrap();
     p.start();
     assert_eq!(p.poll()["type"], json!("timeout"));
+}
+
+/// What `live-status` says to a process with another key is what the server says: the session is active, and not unread.
+#[test]
+fn a_session_the_server_has_is_not_unread() {
+    let mut p = Project::html("sandbox");
+    p.journal(&json!({ "id": ID, "type": "steer", "message": "calmer", "pageUrl": "/" }));
+    let from_sandbox = |p: &Project| -> Value {
+        let mut c = p.cmd(&["live-status"]);
+        let out = c.env("HOME", p.tmp.join("home2")).env("TMPDIR", p.tmp.join("t2")).output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(from_sandbox(&p)["unreadSessions"]["ids"], json!([ID]), "control: it cannot read it");
+    p.start();
+    let status = from_sandbox(&p);
+    assert_eq!(status["activeSessions"][0]["id"], json!(ID));
+    assert!(status["unreadSessions"].is_null(), "{status}");
+}
+
+/// A `discard` that cannot be written is not said to be done: the session is open again after a restart.
+#[cfg(unix)]
+#[test]
+fn a_discard_that_is_not_journaled_is_an_error() {
+    let mut p = Project::html("undone");
+    p.journal(&json!({ "id": ID, "type": "steer", "message": "calmer", "pageUrl": "/" }));
+    p.start();
+    let discard = json!({ "id": ID, "type": "discard", "orphaned": true });
+    // Read from the legacy store, and a link is in the way of the copy. A mode would not stop a test that runs as root.
+    let journal = p.app(&format!(".impeccable/live/sessions/{ID}.jsonl"));
+    let legacy = p.app(&format!(".impeccable-live/sessions/{ID}.jsonl"));
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::rename(&journal, &legacy).unwrap();
+    std::os::unix::fs::symlink("nowhere", &journal).unwrap();
+    let answer = p.request("POST", "/events", &discard);
+    assert!(answer.starts_with("HTTP/1.1 500") && answer.contains("session_store_append_failed"), "{answer}");
+    std::fs::remove_file(&journal).unwrap();
+    let answer = p.request("POST", "/events", &discard);
+    assert!(answer.starts_with("HTTP/1.1 200"), "control: {answer}");
 }
 
 /// impeccable#95: the variants of a session that is no longer read may be all the user has left of it. The sweep at start

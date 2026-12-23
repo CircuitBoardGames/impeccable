@@ -307,6 +307,7 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
     let store = create_live_session_store(&cwd, &env, id.as_deref());
     let self_cmd = self_cmd(io);
     let snapshot = match &id {
+        Some(id) if store.refused(id) => None,
         Some(id) => match store.get_snapshot(id, false) {
             Ok(s) => s,
             Err(e) => {
