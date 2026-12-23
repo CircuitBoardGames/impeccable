@@ -123,11 +123,15 @@ impl Project {
     }
 
     fn start(&mut self) {
+        self.start_with(&[]);
+    }
+
+    fn start_with(&mut self, env: &[(&str, &str)]) {
         // A killed server leaves its record behind.
         let ready = self.app(".impeccable/live/server.json");
         let _ = std::fs::remove_file(&ready);
         let log = std::fs::File::create(self.tmp.join("server.log")).unwrap();
-        let child = self.cmd(&["live-server"]).stdout(Stdio::null()).stderr(log).spawn().unwrap();
+        let child = self.cmd(&["live-server"]).envs(env.iter().copied()).stdout(Stdio::null()).stderr(log).spawn().unwrap();
         self.server = Some(child);
         for _ in 0..400 {
             if ready.exists() {
@@ -165,7 +169,8 @@ impl Project {
         s.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
         write!(
             s,
-            "{method} {target}?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {target}{}token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            if target.contains('?') { '&' } else { '?' },
             info["token"].as_str().unwrap(),
             body.len()
         )
@@ -1005,6 +1010,76 @@ fn a_restart_restores_what_the_page_sent() {
     std::fs::remove_file(key).unwrap();
     p.start();
     assert_eq!(p.poll()["type"], json!("timeout"));
+}
+
+/// impeccable#103: the page says "rolled back" to any 200, and what could not be written back is kept and named.
+#[cfg(unix)]
+#[test]
+fn a_rollback_that_is_not_complete_is_an_error_and_keeps_the_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut p = Project::html("incomplete");
+    let edit = json!({ "id": "e1", "pageUrl": "/", "ops": [{ "ref": "h1", "tag": "h1", "originalText": "Hi", "newText": "Ho", "sourceHint": { "file": "index.html" } }] });
+    let stage = |p: &Project| put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [edit] }).to_string());
+    let at = p.app(".impeccable/live/manual-edit-apply-transaction.json");
+    let transaction = |p: &Project, file: &str| {
+        let files = json!([{ "file": file, "exists": true, "content": "ORIGINALTEXT" }]);
+        let mut t = json!({ "version": 1, "id": "t1", "pageUrl": "/", "entryIds": ["e1"], "files": files });
+        t["mac"] = json!(p.signer(&p.app(""), &p.home()).sign("transaction", "", &t.to_string()));
+        put(&at, &t.to_string());
+    };
+    stage(&p);
+    std::fs::create_dir(p.app("web")).unwrap();
+    p.start_with(&[
+        ("IMPECCABLE_LIVE_COPY_AGENT", "mock"),
+        ("IMPECCABLE_LIVE_COPY_AGENT_MOCK_RESULT", r#"{"status":"error","message":"no","files":["index.html"]}"#),
+    ]);
+    let decide = |p: &Project| p.request("POST", "/manual-edit-repair-decision", &json!({ "action": "rollback", "pageUrl": "/" }));
+    let answer = decide(&p);
+    assert!(answer.starts_with("HTTP/1.1 409") && answer.contains("manual_edit_transaction_missing"), "{answer}");
+    assert!(p.json(&["live-status"])["keptApplies"].is_null());
+    transaction(&p, "index.html");
+    let page = std::fs::read_to_string(p.app("index.html")).unwrap();
+    let answer = decide(&p);
+    assert!(answer.starts_with("HTTP/1.1 200") && !answer.contains("\"error\""), "control: {answer}");
+    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), "ORIGINALTEXT", "control");
+    // A folder is where the file was.
+    transaction(&p, "web");
+    let answer = decide(&p);
+    assert!(answer.starts_with("HTTP/1.1 409") && answer.contains("manual_edit_rollback_incomplete"), "{answer}");
+    let kept = |p: &Project| -> Vec<String> {
+        let files = p.json(&["live-status"])["keptApplies"]["files"].clone();
+        files.as_array().into_iter().flatten().map(|f| f.as_str().unwrap().to_string()).collect()
+    };
+    let first = kept(&p);
+    assert!(first.len() == 1 && answer.contains(&first[0]), "{first:?}: {answer}");
+    assert!(std::fs::read_to_string(p.app(&first[0])).unwrap().contains("ORIGINALTEXT"));
+    // Nor does going on with one page's repair take the transaction of another.
+    transaction(&p, "web");
+    let answer = p.request("POST", "/manual-edit-commit?repair=1&pageUrl=%2Ftwo", &json!({}));
+    assert!(answer.starts_with("HTTP/1.1 409") && answer.contains("manual_edit_repair_transaction_missing") && at.exists(), "{answer}");
+    // After a discard the edits are gone, and the page is told of the source.
+    let answer = p.request("POST", "/manual-edit-discard", &json!({}));
+    let first = kept(&p);
+    assert!(first.len() == 2 && answer.contains("restore_failed") && first.iter().any(|f| answer.contains(f.as_str())), "{answer}");
+    stage(&p);
+    // The common end of an apply: the agent answers with an error, and the file cannot be written back.
+    put(&p.app("index.html"), &page);
+    let read_only = std::fs::Permissions::from_mode(0o400);
+    std::fs::set_permissions(p.app("index.html"), read_only).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(p.app("index.html")).is_ok() {
+        return; // The superuser writes it all the same.
+    }
+    let answer = p.request("POST", "/manual-edit-commit", &json!({}));
+    assert!(answer.contains("restore_failed") && answer.contains("\"keptIn\""), "{answer}");
+    let second = kept(&p);
+    assert!(second.len() == 3 && !at.exists(), "{second:?}");
+    let new = second.iter().find(|f| !first.contains(f)).unwrap();
+    assert!(answer.contains(new.as_str()) && std::fs::read_to_string(p.app(new)).unwrap().contains("<h1"), "{answer}");
+    // The control: one that is written back leaves nothing.
+    std::fs::set_permissions(p.app("index.html"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let answer = p.request("POST", "/manual-edit-commit", &json!({}));
+    assert!(!answer.contains("restore_failed") && !answer.contains("keptIn"), "{answer}");
+    assert!(kept(&p).len() == 3 && !at.exists());
 }
 
 /// Where no folder can hold a key, the server says that nothing will be restored: at its start, and to `live` and

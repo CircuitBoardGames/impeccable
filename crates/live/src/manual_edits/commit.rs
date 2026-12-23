@@ -1402,7 +1402,11 @@ fn rollback_changed_files(
         // The agent says it changed a file that is not the project's (impeccable#103), or of a package beside it: it is not
         // touched, and that is said.
         if file.as_str().is_some_and(|f| !f.is_empty()) && normalize_rollback_path(cwd, file).is_none() {
-            rollback_failures.push(json!({ "file": file, "reason": "outside_project" }));
+            let named = file.as_str().unwrap_or_default();
+            let generated = crate::source_search::may_name(named, cwd) && is_generated_file(&jsp::resolve(cwd, &[named]), cwd);
+            let beside = jsp::relative("/", cwd, &jsp::resolve(cwd, &[named])).starts_with("..");
+            let reason = if generated && !beside { "generated" } else { "outside_project" };
+            rollback_failures.push(json!({ "file": file, "reason": reason }));
         }
         if let Some(relative) = normalize_rollback_path(cwd, file) {
             if !by_file.contains_key(&relative) {
@@ -2411,6 +2415,11 @@ mod link_tests {
         let (_, failures) = rollback_changed_files(&cwd, &Map::new(), &[json!("index.html"), json!("src/index.html")], &[]);
         let expected = json!([{ "file": "src/index.html", "reason": "outside_project" }, { "file": "index.html", "reason": "no_snapshot" }]);
         assert_eq!(json!(failures), expected);
+        // One of the project that is made from another is not rolled back either, for another reason.
+        std::fs::create_dir(tmp.join("app/dist")).unwrap();
+        std::fs::write(tmp.join("app/dist/x.html"), "<!-- @generated -->").unwrap();
+        let (_, failures) = rollback_changed_files(&cwd, &Map::new(), &[json!("dist/x.html")], &[]);
+        assert_eq!(json!(failures), json!([{ "file": "dist/x.html", "reason": "generated" }]));
         // A package beside this one, in the same repository: it may be named, and is not rolled back.
         for d in ["ui", "site"] {
             std::fs::create_dir(tmp.join("app").join(d)).unwrap();

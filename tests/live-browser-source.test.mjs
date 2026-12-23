@@ -241,6 +241,15 @@ describe('live-browser source contracts', () => {
       /function onPendingRollbackClick\(\)[\s\S]*?\/manual-edit-repair-decision[\s\S]*?action: 'rollback'/,
       'Rollback should be an explicit user decision through the repair-decision endpoint',
     );
+    const decisions = SOURCE.slice(SOURCE.indexOf('async function onPendingKeepFixingClick'), SOURCE.indexOf('function manualEditEventForCurrentPage'));
+    assert.equal(
+      decisions.match(/if \(!res\.ok\) \{[\s\S]{0,140}?if \(endManualApplyDecision\(/g)?.length,
+      2,
+      'Keep fixing and Rollback should both say what the server could not do, and offer Apply again',
+    );
+    for (const error of ['manual_edit_rollback_incomplete', 'manual_edit_transaction_missing', 'manual_edit_transaction_not_read', 'manual_edit_repair_transaction_missing']) {
+      assert.ok(decisions.includes(error + ':'), error);
+    }
     const applyStart = SOURCE.indexOf('async function onPendingPillClick');
     const applyEnd = SOURCE.indexOf('async function onPendingTrashClick', applyStart);
     const applyFn = SOURCE.slice(applyStart, applyEnd);

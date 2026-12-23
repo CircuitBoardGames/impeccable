@@ -4238,7 +4238,10 @@
         'http://localhost:' + PORT + '/manual-edit-commit?token=' + encodeURIComponent(TOKEN) + '&pageUrl=' + encodeURIComponent(location.pathname) + '&async=1&repair=1',
         { method: 'POST', keepalive: true },
       );
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        if (endManualApplyDecision(await res.json().catch(() => ({})), count)) return;
+        throw new Error('HTTP ' + res.status);
+      }
       if (pendingKeepFixingBtn) pendingKeepFixingBtn.style.display = 'none';
       if (pendingRollbackBtn) pendingRollbackBtn.style.display = 'none';
       if (pendingTrashBtn) pendingTrashBtn.style.display = 'inline-flex';
@@ -4247,6 +4250,24 @@
       showToast('Repair retry failed - see console', 4000);
       showManualApplyDecision({ remainingCount: count, repair: readStoredManualApplyState() });
     }
+  }
+
+  // The server has nothing (more) to roll back or to repair: say so, and offer Apply and Discard again. False for any other error.
+  function endManualApplyDecision(answer, count) {
+    const files = (answer.rollback?.rollbackFailures || []).map((failure) => failure.file).join(', ');
+    const kept = answer.rollback?.keptIn;
+    const text = {
+      manual_edit_rollback_incomplete: 'Not rolled back: ' + files + (kept ? '. The text from before is in ' + kept : ''),
+      manual_edit_transaction_missing: 'Nothing was rolled back: the copy from before this Apply is gone. Check the source files.',
+      manual_edit_transaction_not_read: 'Nothing was rolled back: ' + answer.file + ' was not written on this machine. Check the source files.',
+      manual_edit_repair_transaction_missing: 'Cannot go on fixing: the copy from before this Apply is gone. Check the source files.',
+    }[answer.error];
+    if (!text) return false;
+    console.warn('[impeccable] manual Apply decision:', answer);
+    setPendingApplyLoading(false);
+    updatePendingCounter(numberOrNull(answer.remainingCount) ?? count);
+    showToast(text, 12000);
+    return true;
   }
 
   async function onPendingRollbackClick() {
@@ -4261,7 +4282,11 @@
           body: JSON.stringify({ token: TOKEN, pageUrl: location.pathname, action: 'rollback' }),
         },
       );
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        const count = parseInt(pendingPillEl?.dataset.count || '0', 10) || 0;
+        if (endManualApplyDecision(await res.json().catch(() => ({})), count)) return;
+        throw new Error('HTTP ' + res.status);
+      }
       const result = await res.json().catch(() => ({}));
       clearStoredManualApplyState();
       updatePendingCounter(numberOrNull(result.remainingCount) || 0);

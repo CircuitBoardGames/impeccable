@@ -227,43 +227,68 @@ pub fn find_source_file(
 /// git repository the project is in, and not under `.git/`. Below these folders the searches follow no link. A project
 /// with no `.git` of its own, inside a repository (an archive unpacked in a home folder that is one), counts as part of it.
 pub fn may_search(dir: &str, cwd: &str) -> bool {
+    place_in_repo(dir, cwd).is_some_and(|rel| {
+        !rel.components()
+            .any(|c| crate::svelte_component::is_git_name(c.as_os_str()))
+    })
+}
+
+/// The nearest folder around `p` that is a repository: a submodule, or another checkout inside this one, is one of its own.
+fn repo_of(p: &std::path::Path) -> Option<std::path::PathBuf> {
+    p.ancestors()
+        .find(|d| std::fs::symlink_metadata(d.join(".git")).is_ok())
+        .map(|d| d.to_path_buf())
+}
+
+/// Where `dir` is in the project or in its repository, its links followed. None if it is in neither.
+fn place_in_repo(dir: &str, cwd: &str) -> Option<std::path::PathBuf> {
     let (Ok(root), Ok(real)) = (std::fs::canonicalize(cwd), std::fs::canonicalize(dir)) else {
-        return false;
-    };
-    // The nearest one: a submodule, or another checkout inside this one, is a repository of its own.
-    let repo_of = |p: &std::path::Path| {
-        p.ancestors()
-            .find(|d| std::fs::symlink_metadata(d.join(".git")).is_ok())
-            .map(|d| d.to_path_buf())
+        return None;
     };
     let base = if real.starts_with(&root) {
         root
     } else {
         match (repo_of(&root), repo_of(&real)) {
             (Some(ours), Some(theirs)) if ours == theirs => ours,
-            _ => return false,
+            _ => return None,
         }
     };
-    real.strip_prefix(&base).is_ok_and(|rel| {
-        !rel.components()
-            .any(|c| crate::svelte_component::is_git_name(c.as_os_str()))
-    })
+    real.strip_prefix(&base).ok().map(|rel| rel.to_path_buf())
+}
+
+/// Whether a path component names one of `NEVER_SOURCE_DIRS`, on a filesystem that ignores case or trailing dots too.
+fn is_never_source(name: &str) -> bool {
+    let name = name.trim_end_matches(['.', ' ']);
+    NEVER_SOURCE_DIRS.iter().any(|never| never.eq_ignore_ascii_case(name))
 }
 
 /// impeccable#103: whether a file named by the page or by the agent may be named to the agent, read, and rolled back:
 /// the rule above, for a file that may be missing. The page's author chooses the name, so it is judged as the filesystem
-/// reads it (`src/../x`, with `src` a link, is beside the link's target) and as text, which is how the rest reads it.
+/// reads it (`src/../x`, with `src` a link, is beside the link's target) and as text, which is how the rest reads it. The
+/// live state is no source, by any name: a rollback that writes it back takes the edits staged since, and `server.json` has
+/// the token.
 pub fn may_name(file: &str, cwd: &str) -> bool {
     let at = std::path::Path::new(cwd).join(file);
     let text = jsp::resolve(cwd, &[file]);
+    // By its text first: on Windows, to ask the disk about `\\host\share` is to sign in there, and `/net/host` can be alike.
+    let named = std::path::Path::new(&text);
+    let root = std::path::PathBuf::from(cwd);
+    let near = [std::fs::canonicalize(&root).ok(), Some(root)].into_iter().flatten().any(|root| {
+        named.starts_with(&root) || repo_of(&root).is_some_and(|repo| named.starts_with(repo))
+    });
+    let is_share = file.len() > 1 && file.bytes().take(2).all(|b| matches!(b, b'/' | b'\\'));
+    if !near || is_share || jsp::relative("/", cwd, &text).split(['/', '\\']).any(is_never_source) {
+        return false;
+    }
+    let never = |c: std::path::Component| c.as_os_str().to_str().is_some_and(is_never_source);
     // A missing file is judged by the nearest folder that is there. A link to nowhere leads nobody can say where. What is
     // not there yet may not become a `.git`: a rollback that writes `web/.git` makes `web` a repository with its own hooks.
     let judge = |p: &std::path::Path| {
         let there = p.ancestors().find(|a| std::fs::symlink_metadata(a).is_ok());
         there.is_some_and(|a| {
             let missing = p.strip_prefix(a).unwrap_or(p);
-            a.to_str().is_some_and(|a| may_search(a, cwd))
-                && !missing.components().any(|c| crate::svelte_component::is_git_name(c.as_os_str()))
+            a.to_str().and_then(|a| place_in_repo(a, cwd)).is_some_and(|rel| !rel.components().any(never))
+                && !missing.components().any(never)
         })
     };
     judge(&at) && judge(std::path::Path::new(&text))
@@ -431,6 +456,11 @@ mod link_tests {
         symlink("../../other/index.html", app.join("page.html")).unwrap();
         symlink("nowhere", app.join("gone.html")).unwrap();
         symlink("web/deep/deeper", app.join("in")).unwrap();
+        std::fs::create_dir_all(app.join(".impeccable/live")).unwrap();
+        std::fs::write(app.join(".impeccable/live/server.json"), "").unwrap();
+        symlink(".impeccable/live", app.join("pub")).unwrap();
+        symlink("web", app.join("node_modules")).unwrap();
+        symlink(".impeccable/live/server.json", app.join("state.html")).unwrap();
         let abs = |f: &str| tmp.join(f).to_str().unwrap().to_string();
         for (file, may) in [
             ("index.html", true),
@@ -457,6 +487,20 @@ mod link_tests {
             ("web/.GIT/HEAD", false),
             ("web/new/../.git/config", false),
             ("web/.github/new.yml", true),
+            // The live state, by a link, a link to one of its files, and in the case of another filesystem.
+            ("pub/server.json", false),
+            ("pub/new.json", false),
+            ("state.html", false),
+            // By its own name, where that is the link.
+            ("node_modules/x.html", false),
+            (".impeccable/live/server.json", false),
+            (".Impeccable/live/x.html", false),
+            ("web/.impeccable./x.html", false),
+            ("Node_Modules/a/x.html", false),
+            // A share or a device, before anything asks the disk.
+            ("\\\\host\\share\\x.html", false),
+            ("//host/share/x.html", false),
+            (&format!("/{}", abs("mono/app/index.html")), false),
         ] {
             assert_eq!(may_name(file, app.to_str().unwrap()), may, "{file}");
         }

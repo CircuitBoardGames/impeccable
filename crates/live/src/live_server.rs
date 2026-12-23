@@ -211,7 +211,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             "manual_edit_server_start_recovered_abandoned_transaction",
         );
         if let Some(kept) = undone.as_ref().and_then(|u| u.get("keptIn")).and_then(Value::as_str) {
-            io.err(&format!("[impeccable] an apply of copy edits that was cut short is not undone in every file; their text from before is in {kept}.\n"));
+            let named = |f: &Value| f["file"].as_str().map(String::from);
+            let left: Vec<String> = undone.iter().flat_map(|u| u["rollbackFailures"].as_array()).flatten().filter_map(named).collect();
+            let left = crate::instructions::one_line(&left.join(", "));
+            io.err(&format!("[impeccable] an apply of copy edits that was cut short is not undone in {left}; the text from before is in {kept}.\n"));
         }
         // applyLegacyDeferredAcceptsOnStartup
         let deferred = apply_deferred_svelte_component_accepts(&cwd, &env);
@@ -2231,7 +2234,7 @@ fn handle_manual_edit_route(
             // impeccable#103: nothing is restored from it, and the page says "rolled back" to any 200.
             if manual_apply::unread_manual_apply_transaction(&cwd, &env) {
                 drop(st);
-                let file = ".impeccable/live/manual-edit-apply-transaction.json";
+                let file = manual_apply::TRANSACTION_FILE;
                 respond(stream, cors, json_res(409, json!({ "error": "manual_edit_transaction_not_read", "file": file })));
                 return;
             }
@@ -2246,7 +2249,16 @@ fn handle_manual_edit_route(
                 Some(pu) => per_page.get(pu).and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                 None => total,
             };
+            let failed = |r: &Value| r["rollbackFailures"].as_array().is_some_and(|f| !f.is_empty());
+            let error = match &rollback {
+                None => Some("manual_edit_transaction_missing"),
+                Some(r) if failed(r) => Some("manual_edit_rollback_incomplete"),
+                Some(_) => None,
+            };
             let mut response = Map::new();
+            if let Some(error) = error {
+                response.insert("error".into(), json!(error));
+            }
             response.insert("action".into(), json!(action));
             response.insert("pageUrl".into(), page_url);
             response.insert("rollback".into(), rollback.unwrap_or(Value::Null));
@@ -2255,7 +2267,7 @@ fn handle_manual_edit_route(
             response.insert("perPage".into(), Value::Object(per_page));
             st.record_manual_edit_activity("manual_edit_repair_rollback_done", response.clone());
             drop(st);
-            respond(stream, cors, json_res(200, Value::Object(response)));
+            respond(stream, cors, json_res(if error.is_some() { 409 } else { 200 }, Value::Object(response)));
         }
         ("/manual-edit-discard", "POST") => {
             if !token_ok {
@@ -2351,14 +2363,16 @@ fn handle_manual_edit_route(
             details.insert("totalCount".into(), json!(total));
             st.record_manual_edit_activity("manual_edit_discarded", details);
             drop(st);
-            respond(
-                stream,
-                cors,
-                json_res(
-                    200,
-                    json!({ "discarded": discarded, "entries": discarded_entries, "canceledApplyEvents": canceled, "totalCount": total, "perPage": per_page }),
-                ),
-            );
+            let mut answer = json!({ "discarded": discarded, "entries": discarded_entries, "canceledApplyEvents": canceled, "totalCount": total, "perPage": per_page });
+            // The edits are gone, and the source is not as it was before them.
+            let undone = transaction_rollback.as_ref().filter(|r| r["rollbackFailures"].as_array().is_some_and(|f| !f.is_empty()));
+            if let Some(rollback) = undone {
+                answer["rollbackFailures"] = rollback["rollbackFailures"].clone();
+                answer["keptIn"] = rollback["keptIn"].clone();
+            } else if manual_apply::unread_manual_apply_transaction(&cwd, &env) {
+                answer["unreadApply"] = json!({ "file": manual_apply::TRANSACTION_FILE });
+            }
+            respond(stream, cors, json_res(200, answer));
         }
         ("/manual-edit", "POST") => {
             respond(
@@ -2395,7 +2409,12 @@ fn handle_manual_edit_commit(
     let async_mode = flag_truthy(req.query_get("async"));
     let repair_only = flag_truthy(req.query_get("repair"));
     let existing_transaction = manual_apply::read_manual_apply_transaction(cwd, env);
-    if repair_only && existing_transaction.is_none() {
+    // Of another page: the end of this repair would clear it.
+    let of_this_page = existing_transaction.as_ref().is_some_and(|t| match (t["pageUrl"].as_str(), page_url.as_deref()) {
+        (Some(theirs), Some(ours)) => theirs == ours,
+        _ => true,
+    });
+    if repair_only && !of_this_page {
         respond(
             stream,
             cors,
@@ -2491,7 +2510,7 @@ fn handle_manual_edit_commit(
                 Ok(t) => {
                     if let Some(aside) = t.get("setAside") {
                         let moved = Map::from_iter([("file".to_string(), aside.clone())]);
-                        lock(shared).record_manual_edit_activity("manual_edit_unread_transaction_set_aside", moved);
+                        lock(shared).record_manual_edit_activity("manual_edit_transaction_set_aside", moved);
                     }
                     transaction = Some(t)
                 }
@@ -2599,15 +2618,8 @@ fn handle_manual_edit_commit(
                     .cloned()
                     .unwrap_or(Value::Null),
             );
+            // The rollback above cleared the transaction, or has left it because it is still needed.
             st.record_manual_edit_activity("manual_edit_commit_failed", details);
-            // finally: clear transaction (result undefined -> not kept)
-            if let Some(t) = &transaction {
-                manual_apply::clear_manual_apply_transaction(
-                    cwd,
-                    env,
-                    t.get("id").and_then(|v| v.as_str()),
-                );
-            }
             drop(st);
             if !async_mode {
                 respond(
@@ -2622,14 +2634,21 @@ fn handle_manual_edit_commit(
             return;
         }
     };
+    let mut result = result;
     if let Some(t) = &transaction {
+        let id = t.get("id").and_then(|v| v.as_str());
         let keep = result.get("needsManualDecision") == Some(&Value::Bool(true));
-        if !keep {
-            manual_apply::clear_manual_apply_transaction(
-                cwd,
-                env,
-                t.get("id").and_then(|v| v.as_str()),
-            );
+        let not_restored = |f: &Value| f["reason"] == "restore_failed";
+        if result["rollbackFailures"].as_array().is_some_and(|f| f.iter().any(not_restored)) && !keep {
+            // It has the text of a file that the rollback could not write.
+            if let Some(kept) = manual_apply::keep_manual_apply_transaction(cwd, env, id) {
+                result["keptIn"] = json!(kept);
+            }
+        } else if !keep {
+            manual_apply::clear_manual_apply_transaction(cwd, env, id);
+        }
+        if let Some(aside) = t.get("setAside") {
+            result["setAside"] = aside.clone();
         }
     }
     let (total, per_page) = manual_buffer::count_by_page(cwd, env);
@@ -2718,6 +2737,11 @@ fn handle_manual_edit_commit(
             manual_apply::summarize_manual_diagnostics(result.get("rollbackFailures"), cwd)
         {
             details.insert("rollbackFailures".into(), rf);
+        }
+        for key in ["keptIn", "setAside"] {
+            if let Some(file) = result.get(key) {
+                details.insert(key.into(), file.clone());
+            }
         }
         if let Some(Value::Array(_)) = result.get("unreportedFiles") {
             details.insert(

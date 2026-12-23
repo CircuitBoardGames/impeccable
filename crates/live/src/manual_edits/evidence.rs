@@ -271,18 +271,16 @@ fn checked_source_hint(hint: &Value, cwd: &str) -> Value {
     let named = jsp::relative(cwd, cwd, &jsp::resolve(cwd, &[file]));
     // A line break or a direction mark that `is_control` does not know: the name reads as something else.
     let unseen = |c: char| c.is_control() || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    // The live state is no source: a rollback that writes it back takes the edits staged since, and `server.json` has the token.
-    let never = |part: &str| crate::source_search::NEVER_SOURCE_DIRS.contains(&part);
     // `~` and `$` are a folder of that name only to the filesystem; to an agent or a shell they are the home folder.
     if named.is_empty()
         || [file, named.as_str()].iter().any(|f| f.starts_with(['~', '$']))
         || named.contains(unseen)
-        || named.split(['/', '\\']).any(never)
         || !crate::source_search::may_name(file, cwd)
     {
         return json!({ "status": "outside_project" });
     }
-    if !exists(&jsp::resolve(cwd, &[file])) {
+    // Not a folder: the apply would keep it as an empty file, and every rollback of it would fail.
+    if !std::fs::metadata(jsp::resolve(cwd, &[file])).is_ok_and(|m| m.is_file()) {
         return json!({ "status": "file_missing" });
     }
     let mut out = Map::new();
@@ -925,6 +923,9 @@ mod link_tests {
             std::fs::write(tmp.join("app").join(f).join("x.html"), "Hi").unwrap();
         }
         std::os::unix::fs::symlink("../other/index.html", tmp.join("app/page.html")).unwrap();
+        std::fs::create_dir_all(tmp.join("app/.impeccable/live")).unwrap();
+        std::fs::write(tmp.join("app/.impeccable/live/server.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(".impeccable/live/server.json", tmp.join("app/live.html")).unwrap();
         let (outside, missing) = ("outside_project", "file_missing");
         for (file, expected) in [
             ("web/index.html", "ok"),
@@ -939,6 +940,9 @@ mod link_tests {
             (".impeccable/live/server.json", outside),
             ("web/../.impeccable/live/server.json", outside),
             ("web/..", outside),
+            ("web", missing),
+            ("..", outside),
+            ("live.html", outside),
             ("page.html:1:1", missing),
             ("%2e%2e/other/index.html", missing),
             ("file:///etc/passwd", missing),

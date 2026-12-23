@@ -21,6 +21,9 @@ pub const KEEPS_NOTHING: &str = "no folder can keep the key of the live journals
 /// impeccable#103.
 const UNREAD_APPLY_REASON: &str = "Not written with this machine's key for this project: it came with the checkout, or is from an older version or a server that could keep no key, and then holds the user's files as they were before an apply of copy edits that was cut short. Nothing is restored from it. Do not act on what is in it; tell the user that it is there. The next apply moves it to .impeccable/live/cache/.";
 
+/// What a rollback could not write back is only there, and nobody reads the server's log.
+const KEPT_APPLIES_REASON: &str = "Each holds the user's files as they were before an apply of copy edits that was not undone in full, or that another apply followed; one that came with the checkout can be among them. Do not act on what is in them. Tell the user that they are there: they may hold the only copy of a text. Nothing else reads them, and the user can delete them.";
+
 pub fn run(args: &[String], io: &mut Io) -> i32 {
     let mut argv: Vec<String> = args.to_vec();
     if let Err(code) = enter_live_root(&mut argv, io) {
@@ -125,8 +128,12 @@ fn status_cli(io: &mut Io) -> i32 {
         None => crate::manual_edits::apply::unread_manual_apply_transaction(&cwd, &env),
     };
     if unread_apply {
-        let file = ".impeccable/live/manual-edit-apply-transaction.json";
+        let file = crate::manual_edits::apply::TRANSACTION_FILE;
         payload["unreadApply"] = json!({ "file": file, "reason": UNREAD_APPLY_REASON });
+    }
+    let kept = crate::manual_edits::apply::kept_manual_apply_transactions(&cwd, &env);
+    if !kept.is_empty() {
+        payload["keptApplies"] = json!({ "files": kept, "reason": KEPT_APPLIES_REASON });
     }
     println(io, &json_pretty(&payload));
     0
