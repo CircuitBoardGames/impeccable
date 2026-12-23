@@ -170,6 +170,7 @@ fn a_file_outside_the_project_is_refused_by_both_verbs() {
             assert_eq!(code, Some(1), "{verb} {file}: {out}");
             assert!(err.contains("\"error\":\"file_outside_project\""), "{verb} {file}: {err}");
             assert!(!out.contains("SECRET"), "{verb} {file}: {out}");
+            assert!(!err.contains("--target"), "the answer names the way round it: {err}");
         }
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), PAGE, "{verb} wrote outside the project");
         assert_eq!(std::fs::read_to_string(app.join(".git/page.html")).unwrap(), PAGE, "{verb} wrote under .git");

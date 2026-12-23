@@ -17,7 +17,7 @@ pub fn file_outside_project(file: &str) -> String {
     crate::util::json_compact(&serde_json::json!({
         "error": "file_outside_project",
         "file": file,
-        "hint": "--file must name a source file inside this project, its links followed. For a file of another project, run the command with --target on that project.",
+        "hint": "--file leaves this project, its links followed. Leave --file out, and the element is searched for, or name a source file inside this project.",
     }))
 }
 
