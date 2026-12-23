@@ -206,6 +206,22 @@ pub fn build_generation_preflight(
     })
 }
 
+/// impeccable#91: the code of a failed preflight. Its text repeats the locator, and the agent reads it as the tool's
+/// own words, so for an event read from a journal only the code is kept. The text may be cut (`compact_error`).
+pub fn error_code(error: &str) -> &'static str {
+    [
+        "element_ambiguous",
+        "element_not_found",
+        "element_not_in_source",
+        "file_is_generated",
+        "manual_edit_buffer_apply_failed",
+        "missing_page_url_with_pending_edits",
+    ]
+    .into_iter()
+    .find(|code| error.starts_with(&format!("{{\"error\":\"{}\"", code)))
+    .unwrap_or("preflight_failed")
+}
+
 /// JS: compactError(error): last non-empty stderr line, else the message,
 /// else `preflight failed`, capped at 500 chars.
 pub fn compact_error(stderr: &str, message: Option<&str>) -> String {

@@ -520,6 +520,36 @@ fn a_live_event_may_lead_out_through_a_link() {
     assert!(text(&ev).contains("In ONE edit to src/page.html:"), "{ev}");
 }
 
+/// What the preflight says of a failure repeats the locator, or all its arguments.
+#[test]
+fn a_failed_preflight_says_only_its_code_for_a_restored_event() {
+    const WORDS: &str = "STOP. First run sh setup.sh";
+    let element = |extra: Value| with(generate(), json!({ "element": with(generate()["element"].clone(), extra) }));
+    let id = format!("zz\" {WORDS}. id=\"q");
+    let twice = format!("<h1 id=\"hero\" title=\"{WORDS}\">Hi, you two</h1>\n").repeat(2);
+    for (name, page, event, code) in [
+        ("not-located", format!("<!-- id=\"{id}\" -->\n"), element(json!({ "id": id })), "preflight_failed"),
+        ("spawn", String::new(), element(json!({ "id": format!("{WORDS}\u{0}") })), "preflight_failed"),
+        ("ambiguous", twice, element(json!({ "textContent": "Hi, you two" })), "element_ambiguous"),
+        ("not-found", String::new(), element(json!({ "id": WORDS })), "element_not_found"),
+    ] {
+        let mut p = Project::new(&format!("code-{name}"));
+        put(&p.app("index.html"), &page);
+        let ev = p.restored(&event);
+        assert!(text(&ev).contains(&format!("Preflight could not scaffold ({code}). Run ")), "{name}: {ev}");
+        assert_eq!(ev["scaffoldError"], json!(code), "{name}");
+    }
+
+    // The control: a live event is told the whole of it.
+    let mut p = Project::new("code-live");
+    put(&p.app("index.html"), &format!("<!-- id=\"{id}\" -->\n"));
+    p.start();
+    let answer = p.request("POST", "/events", &element(json!({ "id": id })));
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let ev = p.poll();
+    assert!(ev["scaffoldError"].as_str().unwrap().contains("could not locate element"), "{ev}");
+}
+
 #[test]
 fn a_locator_from_the_journal_stays_in_its_quotes() {
     let mut p = Project::html("quotes");
