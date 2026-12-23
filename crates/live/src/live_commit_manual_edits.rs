@@ -29,6 +29,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         );
         return 0;
     }
+    if let Err(code) = crate::roots::refuse_linked_state(args, io) {
+        return code;
+    }
 
     let cwd = io.cwd.to_string_lossy().into_owned();
     let env = io.env.clone();

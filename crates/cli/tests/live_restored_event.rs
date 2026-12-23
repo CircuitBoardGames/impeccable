@@ -1528,3 +1528,110 @@ fn a_start_keeps_the_variants_of_a_session_it_does_not_read() {
     assert!(p.session("v1.svelte").is_file());
     assert!(!orphan.exists(), "control: the sweep ran");
 }
+
+/// impeccable#116: live mode writes its own files at start, with no click. A checkout can commit a link in their place.
+#[test]
+fn the_live_state_is_not_written_through_a_committed_link() {
+    let mut p = Project::html("state-file");
+    std::fs::rename(p.app(".git"), p.tmp.join(".git")).unwrap();
+    let own = ["app/.impeccable/live/inject-journal.json", "app/.impeccable/live/roots.json", ".impeccable/live/app-root.json"];
+    let events = p.app(".impeccable/live/manual-edit-events.jsonl");
+    std::fs::create_dir_all(p.tmp.join(".impeccable/live")).unwrap();
+    std::os::unix::fs::symlink(p.tmp.join("victim/notes.txt"), &events).unwrap();
+    p.start_with(&[("IMPECCABLE_LIVE_DEBUG_EVENTS", "1")]);
+    for target in ["victim/notes.txt", "victim/new.txt"] {
+        for file in own {
+            let _ = std::fs::remove_file(p.tmp.join(file));
+            std::os::unix::fs::symlink(p.tmp.join(target), p.tmp.join(file)).unwrap();
+        }
+        let boot = p.json(&["live", "--allow-missing-context"]);
+        assert_eq!(boot["ok"], json!(true), "{boot}");
+        p.victim_untouched();
+        for (file, holds) in own.iter().zip(["\"artifacts\"", "\"repoRoot\"", "\"appRoots\""]) {
+            let at = p.tmp.join(file);
+            assert!(std::fs::symlink_metadata(&at).unwrap().is_file(), "{file}");
+            assert!(std::fs::read_to_string(&at).unwrap().contains(holds), "control: {file}");
+        }
+    }
+    p.request("POST", "/manual-edit-discard", &json!({}));
+    p.victim_untouched();
+    std::fs::remove_file(&events).unwrap();
+    p.request("POST", "/manual-edit-discard", &json!({}));
+    assert!(std::fs::read_to_string(&events).unwrap().contains("manual_edit_discarded"), "control");
+}
+
+/// impeccable#116: nor in a folder that is a link, be it to a folder of the project.
+#[test]
+fn live_mode_does_not_start_in_a_linked_state_folder() {
+    let names = |dir: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let commands = ["live-inject --port 8400", "live-status", "live-discard-manual-edits", "live-commit-manual-edits"];
+    let refused = |p: &Project, what: &str| {
+        for command in commands {
+            let out = p.run(&command.split(' ').collect::<Vec<_>>());
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.code() == Some(1) && err.contains(what) && err.contains("is a link"), "{command}: {err}");
+        }
+        let boot = p.json(&["live", "--allow-missing-context"]);
+        assert_eq!(boot["error"], json!("state_folder_is_a_link"), "{boot}");
+        assert!(boot["path"].as_str().unwrap().ends_with(what), "{boot}");
+    };
+    for (n, folder) in ["", "/live", "/live/annotations", "/live/accept-receipts", "/live/locks"].iter().enumerate() {
+        for (m, target) in ["other", "app/mine"].iter().enumerate() {
+            let p = Project::html(&format!("state-folder-{n}{m}"));
+            let (at, target) = (p.app(&format!(".impeccable{folder}")), p.tmp.join(target));
+            if at.exists() {
+                std::fs::rename(&at, &target).unwrap();
+            } else {
+                std::fs::create_dir_all(&target).unwrap();
+            }
+            put(&target.join("notes.txt"), "mine");
+            std::os::unix::fs::symlink(&target, &at).unwrap();
+            let before = names(&target);
+            // `.impeccable` is seen by way of the folder in it.
+            refused(&p, if n < 2 { ".impeccable/live" } else { &at.to_str().unwrap()[p.app("").to_str().unwrap().len()..] });
+            assert_eq!(names(&target), before, "{folder}");
+            assert_eq!(p.run(&["live-status", "--help"]).status.code(), Some(0), "help writes nothing");
+            // The control: the same folder, in its place.
+            std::fs::remove_file(&at).unwrap();
+            std::fs::rename(&target, &at).unwrap();
+            assert_eq!(p.json(&["live-inject", "--port", "8400"])["ok"], json!(true), "control: {folder}");
+            assert_eq!(p.run(&["live-status"]).status.code(), Some(0), "control: {folder}");
+        }
+    }
+    // The pointer to the app is in the repository around it.
+    let p = Project::html("state-folder-repo");
+    std::fs::rename(p.app(".git"), p.tmp.join(".git")).unwrap();
+    std::os::unix::fs::symlink("victim", p.tmp.join(".impeccable")).unwrap();
+    let boot = p.json(&["live", "--allow-missing-context"]);
+    assert_eq!(boot["error"], json!("state_folder_is_a_link"), "{boot}");
+    p.victim_untouched();
+}
+
+/// impeccable#116: without a `.git`, the ignore block goes to `.gitignore`.
+#[test]
+fn the_ignore_block_is_not_written_out_of_the_project() {
+    let p = Project::html("gitignore");
+    std::fs::remove_dir_all(p.app(".git")).unwrap();
+    let at = p.app(".gitignore");
+    let inject = || p.json(&["live-inject", "--port", "8400"])["gitIgnore"].clone();
+    for target in ["../victim/notes.txt", "../victim/new.txt"] {
+        std::os::unix::fs::symlink(target, &at).unwrap();
+        let answer = inject();
+        assert_eq!((&answer["changed"], &answer["error"]), (&json!(false), &json!("file_outside_project")), "{answer}");
+        p.victim_untouched();
+        std::fs::remove_file(&at).unwrap();
+    }
+    // One that stays in the project is followed, and a plain one is written.
+    put(&p.app("ignores"), "dist\n");
+    std::os::unix::fs::symlink("ignores", &at).unwrap();
+    let answer = inject();
+    assert!(answer["changed"] == json!(true) && answer["error"].is_null(), "{answer}");
+    assert!(std::fs::read_to_string(p.app("ignores")).unwrap().starts_with("dist\n\n# impeccable-live-ignore-start"));
+    std::fs::remove_file(&at).unwrap();
+    assert_eq!(inject()["changed"], json!(true));
+    assert!(std::fs::symlink_metadata(&at).unwrap().is_file());
+}

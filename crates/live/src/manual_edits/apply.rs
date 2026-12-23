@@ -107,13 +107,11 @@ fn live_folder_is_real(name: &str, cwd: &str, env: &Env) -> bool {
 
 /// JS: writeManualApplyEvidence(eventId, batch, cwd)
 pub fn write_manual_apply_evidence(event_id: &str, batch: &Value, cwd: &str, env: &Env) -> String {
-    let dir = manual_apply_evidence_dir(cwd, env);
-    let path = jsp::join(&[&dir, &format!("{}.json", event_id)]);
-    if live_folder_is_real("manual-edit-evidence", cwd, env) {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(&path, format!("{}\n", json_pretty(batch)));
-    }
-    path
+    let name = format!("{event_id}.json");
+    let root = jsp::dirname(&crate::paths::impeccable_dir(cwd, env));
+    let rel = format!(".impeccable/live/manual-edit-evidence/{name}");
+    let _ = crate::util::write_state_file(&root, &rel, &format!("{}\n", json_pretty(batch)));
+    jsp::join(&[&manual_apply_evidence_dir(cwd, env), &name])
 }
 
 /// JS: normalizeManualApplyEvidencePath(evidencePath, cwd)

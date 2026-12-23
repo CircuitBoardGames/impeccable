@@ -4,7 +4,7 @@
 use crate::json_error::json_parse_error;
 use crate::paths::live_dir;
 use crate::source_lock::with_source_lock;
-use crate::util::{iso_now, jsp, write_file_atomic, Env};
+use crate::util::{iso_now, jsp, write_state_file, Env};
 use serde_json::{json, Map, Value};
 
 pub const BUFFER_VERSION: i64 = 1;
@@ -84,11 +84,8 @@ pub fn read_buffer_strict(cwd: &str, env: &Env) -> Result<Buffer, String> {
 /// place, so a reader never sees a half-written buffer. A read-modify-write
 /// goes through `update_buffer`, which holds the buffer lock around both.
 pub fn write_buffer(cwd: &str, env: &Env, buffer: &Buffer) -> Result<(), String> {
-    let file = buffer_path(cwd, env);
-    if let Some(parent) = std::path::Path::new(&file).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    write_file_atomic(&file, &crate::util::json_pretty(&buffer.to_value()))
+    let root = jsp::dirname(&crate::paths::impeccable_dir(cwd, env));
+    write_state_file(&root, &format!(".impeccable/live/{BUFFER_FILENAME}"), &crate::util::json_pretty(&buffer.to_value()))
         .map_err(|e| e.to_string())
 }
 

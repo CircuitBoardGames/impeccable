@@ -351,12 +351,28 @@ pub fn write_file_no_mkdir(path: &str, content: &str) -> std::io::Result<()> {
 /// A symlink is followed, so its target is replaced, as `fs::write` would,
 /// and an existing file keeps its permissions.
 pub fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    replace_file(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), content)
+}
+
+/// impeccable#116: write `<root>/<rel>`, a file of the live state. A checkout can commit a link there, or on a folder of
+/// `rel`, and a plain write then went over a file outside the project. A link at the file is replaced, not followed;
+/// under a folder that is a link nothing is written.
+pub fn write_state_file(root: &str, rel: &str, content: &str) -> std::io::Result<()> {
+    let dir = jsp::dirname(rel);
+    if !crate::svelte_component::session_root_inside(root, &dir) {
+        return Err(std::io::Error::other(format!("{dir} is a link or not a folder")));
+    }
+    std::fs::create_dir_all(jsp::join(&[root, &dir]))?;
+    replace_file(std::path::Path::new(&jsp::join(&[root, rel])), content)
+}
+
+/// Renames a new file with `content` over `target`. If that is a link, the link goes and what it leads to stays.
+fn replace_file(target: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let path = std::path::Path::new(path);
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = match target.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => std::path::PathBuf::from("."),
@@ -376,13 +392,13 @@ pub fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        if let Ok(meta) = std::fs::metadata(&target) {
+        if let Some(meta) = std::fs::symlink_metadata(target).ok().filter(|m| m.is_file()) {
             f.set_permissions(meta.permissions())?;
         }
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, &target)
+        std::fs::rename(&tmp, target)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -438,6 +454,55 @@ pub fn js_number(v: Option<&Value>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// impeccable#116: a committed link at a file of the live state is replaced, and one on a folder above it is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_file_is_not_written_through_a_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = std::env::temp_dir().join(format!("impeccable-state-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("other")).unwrap();
+        std::fs::create_dir_all(tmp.join("app/.impeccable/live/manual-edit-evidence")).unwrap();
+        let (notes, live) = (tmp.join("other/notes.txt"), tmp.join("app/.impeccable/live"));
+        std::fs::write(&notes, "theirs").unwrap();
+        let app = tmp.join("app").to_str().unwrap().to_string();
+        let env = Env::new();
+        let untouched = || {
+            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "theirs");
+            assert_eq!(std::fs::read_dir(tmp.join("other")).unwrap().count(), 1);
+        };
+        let own = |file: &std::path::Path| std::fs::symlink_metadata(file).unwrap().is_file();
+        let empty = crate::manual_edits::buffer::Buffer { entries: vec![] };
+        for target in ["notes.txt", "new.txt"] {
+            let files = ["x.json", "pending-manual-edits.json", "manual-edit-evidence/e1.json"].map(|f| live.join(f));
+            for file in &files {
+                let _ = std::fs::remove_file(file);
+                symlink(tmp.join("other").join(target), file).unwrap();
+            }
+            write_state_file(&app, ".impeccable/live/x.json", "ours").unwrap();
+            crate::manual_edits::buffer::write_buffer(&app, &env, &empty).unwrap();
+            crate::manual_edits::apply::write_manual_apply_evidence("e1", &serde_json::json!({}), &app, &env);
+            untouched();
+            assert!(files.iter().all(|f| own(f)), "{target}");
+            assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "ours");
+        }
+        // One of ours keeps its mode.
+        std::fs::set_permissions(live.join("x.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_state_file(&app, ".impeccable/live/x.json", "again").unwrap();
+        assert_eq!(std::fs::metadata(live.join("x.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        for folder in [".impeccable/live", ".impeccable"] {
+            std::fs::remove_dir_all(tmp.join("app").join(folder)).unwrap();
+            symlink(tmp.join("other"), tmp.join("app").join(folder)).unwrap();
+            assert!(write_state_file(&app, ".impeccable/live/x.json", "ours").is_err(), "{folder}");
+            assert!(crate::manual_edits::buffer::write_buffer(&app, &env, &empty).is_err(), "{folder}");
+            untouched();
+            std::fs::remove_file(tmp.join("app").join(folder)).unwrap();
+            std::fs::create_dir_all(&live).unwrap();
+        }
+        write_state_file(&app, ".impeccable/live/x.json", "ours").unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
     /// deepsec impeccable#44: the server.json the live server writes is owner-only, its directory too,
     /// and a leftover world-readable file is replaced, not rewritten with its old mode.
     #[cfg(unix)]

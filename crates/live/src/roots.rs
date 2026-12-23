@@ -487,6 +487,7 @@ pub fn enter_live_root(args: &mut Vec<String>, io: &mut Io) -> Result<Option<Roo
     let cwd = io.cwd.to_string_lossy().into_owned();
     let resolved = resolve_live_roots(&cwd, target.as_deref(), io);
     let Some(manifest) = resolved.manifest else {
+        refuse_linked_state(args, io)?;
         return Ok(None);
     };
     let app_root = manifest.app_root.clone();
@@ -500,5 +501,37 @@ pub fn enter_live_root(args: &mut Vec<String>, io: &mut Io) -> Result<Option<Roo
         }
         io.cwd = std::path::PathBuf::from(&app_root);
     }
+    refuse_linked_state(args, io)?;
     Ok(Some(manifest))
+}
+
+/// impeccable#116: a folder that live mode keeps its own files in, and that is a link or no folder, as a path from `root`.
+/// A checkout can commit one, and what live mode writes and clears there is then outside the project. One that stays in the
+/// project is refused too, as in `session_root_inside`. The other folders of the state are asked for where they are used.
+pub fn linked_state_folder(root: &str) -> Option<String> {
+    ["", "/annotations", "/accept-receipts", "/locks"]
+        .into_iter()
+        .map(|sub| format!(".impeccable/live{sub}"))
+        .find(|rel| !crate::svelte_component::session_root_inside(root, rel))
+}
+
+pub const LINKED_STATE_HINT: &str = "Live mode keeps its own files there and follows no link. Ask the user whether the link is theirs; live mode needs a real folder in its place.";
+
+/// The first such folder of the state that a command run in `cwd` uses: that of `cwd`, or of its project where that is another.
+pub fn linked_state(cwd: &str, env: &Env) -> Option<String> {
+    let project = jsp::dirname(&crate::paths::impeccable_dir(cwd, env));
+    let at = |root: &str| linked_state_folder(root).map(|rel| jsp::join(&[root, &rel]));
+    at(cwd).or_else(|| at(&project))
+}
+
+/// The check above for a command that is about to use the state of `io.cwd`. `Err(1)` if it must stop.
+pub fn refuse_linked_state(args: &[String], io: &mut Io) -> Result<(), i32> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(());
+    }
+    let Some(at) = linked_state(&io.cwd.to_string_lossy(), &io.env) else {
+        return Ok(());
+    };
+    io.err(&format!("[impeccable live] {at} is a link, or in one, or not a folder. {LINKED_STATE_HINT}\n"));
+    Err(1)
 }

@@ -7,7 +7,7 @@ use crate::instructions::boot_instructions;
 use crate::live_target::resolve_live_target;
 use crate::manifests::write_roots_manifest;
 use crate::paths::read_live_server_info;
-use crate::roots::{resolve_roots, RootsResult};
+use crate::roots::{linked_state, linked_state_folder, resolve_roots, RootsResult, LINKED_STATE_HINT};
 use crate::server;
 use crate::util::{
     exists, is_dir, json_compact, json_pretty, jsp, pid_reachable, println, read_dir_raw, safe_read,
@@ -139,6 +139,19 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 0;
     }
 
+    // The repository's folder gets the pointer to this app.
+    let linked = linked_state(&roots.app_root, &env)
+        .or_else(|| linked_state_folder(&roots.repo_root).map(|rel| jsp::join(&[&roots.repo_root, &rel])));
+    if let Some(path) = linked {
+        let payload = json!({
+            "ok": false,
+            "error": "state_folder_is_a_link",
+            "path": path,
+            "hint": LINKED_STATE_HINT,
+        });
+        println(io, &json_pretty(&payload));
+        return 0;
+    }
     write_roots_manifest(&roots);
 
     // 1. Check config (in-process `live-inject --check` with cwd = appRoot).

@@ -117,12 +117,12 @@ fn file_size(p: &str) -> Option<i64> {
 /// impeccable#89: a checkout can commit `.impeccable/live/sessions/web.snapshot.json -> ~/.bashrc` (or a journal
 /// link) beside a journal that makes `web` active; the store wrote through it. Journals and snapshots are read and
 /// written only as regular files.
-fn regular_file(p: &str) -> bool {
+pub(crate) fn regular_file(p: &str) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
 }
 
 /// Nothing at all at `p`, not even a dangling link.
-fn nothing_at(p: &str) -> bool {
+pub(crate) fn nothing_at(p: &str) -> bool {
     std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 

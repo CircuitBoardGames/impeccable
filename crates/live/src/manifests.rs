@@ -3,7 +3,7 @@
 //! `<repoRoot>/.impeccable/live/app-root.json`. JS: live/roots.mjs (the
 //! read/write half).
 
-use crate::util::{iso_now, json_pretty, jsp, read_json, write_file};
+use crate::util::{iso_now, json_pretty, jsp, read_json, write_state_file};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -85,9 +85,8 @@ pub fn read_pointer_entries(repo_root: &str) -> Vec<PointerEntry> {
 /// JS: writeRootsManifest(manifest). Returns the roots.json path.
 pub fn write_roots_manifest(manifest: &RootsManifest) -> String {
     let file = roots_file_path(&manifest.app_root);
-    let _ = write_file(&file, &json_pretty(&manifest.to_value()));
+    let _ = write_state_file(&manifest.app_root, &format!(".impeccable/live/{ROOTS_FILE}"), &json_pretty(&manifest.to_value()));
     if jsp::resolve(&manifest.repo_root, &[]) != jsp::resolve(&manifest.app_root, &[]) {
-        let pointer = pointer_file_path(&manifest.repo_root);
         let mut entries: Vec<Value> = read_pointer_entries(&manifest.repo_root)
             .into_iter()
             .filter(|e| jsp::resolve(&e.app_root, &[]) != jsp::resolve(&manifest.app_root, &[]))
@@ -97,8 +96,9 @@ pub fn write_roots_manifest(manifest: &RootsManifest) -> String {
             0,
             json!({ "appRoot": manifest.app_root, "bootedAt": iso_now() }),
         );
-        let _ = write_file(
-            &pointer,
+        let _ = write_state_file(
+            &manifest.repo_root,
+            &format!(".impeccable/live/{POINTER_FILE}"),
             &serde_json::to_string(&json!({ "version": 2, "appRoots": entries }))
                 .unwrap_or_default(),
         );

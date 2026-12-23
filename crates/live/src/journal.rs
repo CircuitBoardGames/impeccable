@@ -6,6 +6,7 @@
 use crate::inject::undo_patch;
 use crate::util::{
     dir_entry_count, inside_project, iso_now, json_pretty, jsp, read_json, safe_read, write_file,
+    write_state_file,
 };
 use serde_json::{json, Map, Value};
 
@@ -34,9 +35,8 @@ pub fn clear_inject_journal(cwd: &str) {
 }
 
 fn write_inject_journal(cwd: &str, journal: &Value) -> String {
-    let file = inject_journal_path(cwd);
-    let _ = write_file(&file, &format!("{}\n", json_pretty(journal)));
-    file
+    let _ = write_state_file(cwd, INJECT_JOURNAL_RELPATH, &format!("{}\n", json_pretty(journal)));
+    inject_journal_path(cwd)
 }
 
 /// JS: recordInjection(cwd, { framework, port, artifacts })
