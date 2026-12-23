@@ -91,14 +91,20 @@ pub struct HealOutcome {
     pub action: &'static str,
 }
 
+/// Whether the record is of a page that got the live tag.
+fn is_tag(artifact: &Value) -> bool {
+    artifact["kind"] == "patched" && artifact["patch"] == "live-tag"
+}
+
 fn heal_artifact(cwd: &str, artifact: &Value) -> Option<HealOutcome> {
     let path = artifact.get("path")?.as_str()?.to_string();
     let abs = jsp::resolve(cwd, &[&path]);
     // A checkout can commit the journal, and a link on the way to the file: this deleted or rewrote the file of another
-    // project (impeccable#104). A page of the repository around may have the tag, but the files that live mode makes are the
-    // app's own: git cannot bring back a `../.env` that was deleted.
-    let created = artifact.get("kind").and_then(|k| k.as_str()) == Some("created");
-    if !crate::source_search::may_name(&path, cwd) || (created && crate::svelte_component::file_leaves_project(&path, cwd)) {
+    // project (impeccable#104). A page of the repository around may have the tag, and to take it out changes nothing else. The
+    // files that live mode makes, and those an adapter patches, are the app's own: a delete or an adapter's undo there would
+    // take a `../.env` that git cannot bring back.
+    let tag = is_tag(artifact);
+    if !crate::source_search::may_name(&path, cwd) || (!tag && crate::svelte_component::file_leaves_project(&path, cwd)) {
         return Some(HealOutcome {
             path,
             action: "refused_outside_project",
@@ -166,9 +172,9 @@ fn heal_artifact(cwd: &str, artifact: &Value) -> Option<HealOutcome> {
     None
 }
 
-/// JS: healInjectJournal(cwd, { keep }), and the pages outside the project that may still have the tag (impeccable#104):
-/// the journal alone knows them, and it is written again or deleted here.
-pub fn heal_inject_journal(cwd: &str, keep: &[String]) -> (Vec<HealOutcome>, Vec<String>) {
+/// JS: healInjectJournal(cwd, { keep }), and the records of pages outside the project that may still have the tag
+/// (impeccable#104). The journal alone knows them, so it keeps them until `--remove` has said so.
+pub fn heal_inject_journal(cwd: &str, keep: &[String]) -> (Vec<HealOutcome>, Vec<Value>) {
     let Some(journal) = read_inject_journal(cwd) else {
         return (vec![], vec![]);
     };
@@ -192,14 +198,15 @@ pub fn heal_inject_journal(cwd: &str, keep: &[String]) -> (Vec<HealOutcome>, Vec
         if let Some(outcome) = heal_artifact(cwd, &artifact) {
             if outcome.action == "removed" || outcome.action == "unpatched" {
                 healed.push(outcome);
-            } else if outcome.action == "refused_outside_project" && artifact["patch"] == "live-tag" {
-                refused.push(outcome.path);
+            } else if outcome.action == "refused_outside_project" && is_tag(&artifact) {
+                refused.push(artifact);
             }
         }
     }
+    kept.extend(refused.iter().cloned());
     if !kept.is_empty() {
         let mut next = journal.clone();
-        next.insert("artifacts".to_string(), Value::Array(kept.clone()));
+        next.insert("artifacts".to_string(), Value::Array(kept));
         write_inject_journal(cwd, &Value::Object(next));
     } else {
         clear_inject_journal(cwd);

@@ -127,12 +127,14 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
                 .get("error")
                 .map(crate::inject::detect_utils::truthy)
                 .unwrap_or(false));
-            let (healed, _) = heal_inject_journal(&cwd, &[]);
+            let (healed, unhealed) = heal_inject_journal(&cwd, &[]);
+            let mut results = vec![adapter_result];
+            add_refused(&mut results, &unhealed);
             clear_inject_journal(&cwd);
             let mut out = Map::new();
             out.insert("ok".into(), json!(ok));
             out.insert("adapter".into(), json!(r.name.as_str()));
-            out.insert("results".into(), json!([adapter_result]));
+            out.insert("results".into(), Value::Array(results));
             if !healed.is_empty() {
                 out.insert("healed".into(), healed_to_value(&healed));
             }
@@ -157,7 +159,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
             results.push(json!({ "file": rel, "removed": detagged != content, "cspReverted": updated != detagged }));
         }
         let (healed, unhealed) = heal_inject_journal(&cwd, &[]);
-        add_refused(&mut results, unhealed);
+        add_refused(&mut results, &unhealed);
         clear_inject_journal(&cwd);
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
@@ -236,7 +238,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
                 &cwd,
                 Some(r.name.as_str()),
                 Some(port),
-                &planned,
+                &[planned, unhealed].concat(),
                 std::process::id(),
             );
         }
@@ -254,7 +256,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     }
 
     let mut results: Vec<Value> = refused.collect();
-    add_refused(&mut results, unhealed);
+    add_refused(&mut results, &unhealed);
     let mut written: Vec<String> = Vec::new();
     for rel in &resolved_files {
         let abs = jsp::resolve(&cwd, &[rel]);
@@ -290,7 +292,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
         results.push(json!({ "file": rel, "inserted": true, "cspPatched": updated != with_tag }));
     }
     let any_inserted = !written.is_empty();
-    let artifacts: Vec<Value> = planned
+    let mut artifacts: Vec<Value> = planned
         .into_iter()
         .filter(|a| {
             a.get("path")
@@ -299,6 +301,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
                 .unwrap_or(false)
         })
         .collect();
+    artifacts.extend(unhealed);
     record_injection(
         &cwd,
         resolved.as_ref().map(|r| r.name.as_str()),
@@ -327,8 +330,8 @@ fn outside_project(file: String) -> Value {
 }
 
 /// The pages that only the inject journal knows, less those that the list has named already.
-fn add_refused(results: &mut Vec<Value>, files: Vec<String>) {
-    for result in files.into_iter().map(outside_project) {
+fn add_refused(results: &mut Vec<Value>, records: &[Value]) {
+    for result in records.iter().filter_map(|r| r["path"].as_str()).map(|path| outside_project(path.to_string())) {
         if !results.contains(&result) {
             results.push(result);
         }

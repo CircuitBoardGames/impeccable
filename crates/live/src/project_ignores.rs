@@ -176,11 +176,17 @@ fn read_live_served_pages(
             Value::Array(files.iter().map(|f| Value::String(f.clone())).collect()),
         );
     }
-    let (served, refused) = page_files(app_root, &LiveConfig { raw: with_files });
+    let (served, refused) = page_files(app_root, &LiveConfig { raw: with_files.clone() });
 
-    // An entry that is refused (impeccable#104) is no page, and its folder would take the common ancestor from the rest.
+    // An entry that is refused (impeccable#104) and finds no page lends no root: its folder would take the common ancestor
+    // from the rest.
+    let finds = |glob: &String| {
+        let mut raw = with_files.clone();
+        raw["files"] = vec![glob.clone()].into();
+        !page_files(app_root, &LiveConfig { raw }).0.is_empty()
+    };
     let mut roots: Vec<String> = Vec::new();
-    for glob in files.iter().filter(|glob| !refused.contains(glob)) {
+    for glob in files.iter().filter(|glob| !refused.contains(glob) || finds(glob)) {
         let wildcard_at = glob.find(['*', '?', '{']);
         let head = match wildcard_at {
             Some(i) => &glob[..i],
@@ -377,9 +383,17 @@ mod tests {
         tmp.write("app/prototype/index.html", "<html></html>");
         tmp.write("other/index.html", "<html></html>");
         tmp.write("app/.impeccable/live/config.json", &live_config(json!(["../other/index.html", "../other/*.html", "prototype/*.html"])));
-        let out = collect(&format!("{}/app", tmp.path()), None);
+        let app = format!("{}/app", tmp.path());
+        let out = collect(&app, None);
         assert_eq!(strs(&out, "roots"), vec!["prototype/"]);
         assert_eq!(strs(&out, "pageFiles"), vec!["prototype/index.html"]);
+        // A glob that finds a page inside and one outside still says where the pages are.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../../other/index.html", format!("{app}/prototype/linked.html")).unwrap();
+            let out = collect(&app, None);
+            assert_eq!((strs(&out, "roots"), strs(&out, "pageFiles")), (vec!["prototype/".into()], vec!["prototype/index.html".into()]));
+        }
     }
 
     #[test]
