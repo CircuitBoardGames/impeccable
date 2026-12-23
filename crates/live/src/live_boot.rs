@@ -145,7 +145,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     if let Some(path) = linked {
         let payload = json!({
             "ok": false,
-            "error": "state_folder_is_a_link",
+            "error": "state_folder_not_real",
             "path": path,
             "hint": LINKED_STATE_HINT,
         });
@@ -340,6 +340,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     if let Some(obj) = payload.as_object_mut() {
         if let Some(warning) = status.as_ref().and_then(|s| s.get("sessionWarning")) {
             obj.insert("sessionWarning".into(), warning.clone());
+        }
+        if let Some(error) = inject_result.as_ref().and_then(|r| r.get("gitIgnore")?.get("error")) {
+            obj.insert("gitIgnoreError".into(), error.clone());
         }
         if !refused_files.is_empty() {
             obj.insert("refusedFiles".into(), json!(refused_files));

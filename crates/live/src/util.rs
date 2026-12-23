@@ -336,7 +336,7 @@ pub fn write_secret_file(path: &str, content: &str) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        write_file_atomic(path, content)
+        replace_file(target, content)
     }
 }
 

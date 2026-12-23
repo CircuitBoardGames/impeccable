@@ -107,6 +107,10 @@ pub fn with_source_lock<T>(
     wait_ms: f64,
     f: impl FnOnce() -> T,
 ) -> Result<T, SourceLocked> {
+    // impeccable#116: again at each lock, as a server runs for hours.
+    if let Some(at) = crate::roots::linked_state(cwd, env) {
+        return Err(SourceLocked { message: format!("{at} is a link or not a folder") });
+    }
     let retry_ms: f64 = 5.0;
     let lock_path = source_lock_path(file, cwd, env);
     if let Some(parent) = std::path::Path::new(&lock_path).parent() {

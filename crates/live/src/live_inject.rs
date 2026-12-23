@@ -52,6 +52,12 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     let config_path = resolve_live_config_path(&cwd, &env);
 
     if has("--check") {
+        // impeccable#116: a link to nothing is not a missing or bad file: for these the agent writes the config at that path, through the link.
+        if !exists(&config_path) && !crate::session::nothing_at(&config_path) {
+            let answer = json!({ "ok": false, "error": "config_link_broken", "message": "The config is a link that leads to no file. Do not create that file: tell the user, and remove the link first.", "path": config_path });
+            println(io, &json_compact(&answer));
+            return 0;
+        }
         if !exists(&config_path) {
             println(
                 io,

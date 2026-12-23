@@ -546,8 +546,11 @@ impl ServerState {
         self.manual_edit_activity = Some(v.clone());
         let file = jsp::join(&[&live_dir(&self.cwd, &self.env), "manual-edit-events.jsonl"]);
         // impeccable#116: not through a committed link.
-        let ours = crate::session::nothing_at(&file) || crate::session::regular_file(&file);
-        if self.debug_manual_edit_events && ours {
+        let ours = || {
+            (crate::session::nothing_at(&file) || crate::session::regular_file(&file))
+                && crate::roots::linked_state(&self.cwd, &self.env).is_none()
+        };
+        if self.debug_manual_edit_events && ours() {
             if let Some(parent) = std::path::Path::new(&file).parent() {
                 let _ = std::fs::create_dir_all(parent);
             }

@@ -50,7 +50,7 @@ pub struct GitIgnoreResult {
     pub file: String,
     pub mode: &'static str,
     pub changed: bool,
-    /// impeccable#116: `.gitignore` is a link out of the project and its repository, and was left alone.
+    /// impeccable#116: `.gitignore` is a link that leads out of the project and its repository, or to nothing, and was left alone.
     pub outside: bool,
     pub patterns: Vec<String>,
 }
@@ -122,7 +122,7 @@ pub fn ensure_live_git_ignores(cwd: &str, extra: &[String]) -> GitIgnoreResult {
         format!("{}{}{}\n", prefix, gap, block)
     };
 
-    // `.git/info/exclude` is the user's: git checks out nothing under `.git`.
+    // `.git/info/exclude` is not asked for: git checks out nothing under `.git`.
     let outside = mode == "gitignore" && !crate::source_search::may_name(".gitignore", cwd);
     let changed = !outside && updated != existing;
     if changed {

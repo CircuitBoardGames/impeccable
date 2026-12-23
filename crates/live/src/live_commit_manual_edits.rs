@@ -29,7 +29,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         );
         return 0;
     }
-    if let Err(code) = crate::roots::refuse_linked_state(args, io) {
+    if let Err(code) = crate::roots::refuse_linked_state(io) {
         return code;
     }
 

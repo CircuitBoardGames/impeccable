@@ -487,7 +487,7 @@ pub fn enter_live_root(args: &mut Vec<String>, io: &mut Io) -> Result<Option<Roo
     let cwd = io.cwd.to_string_lossy().into_owned();
     let resolved = resolve_live_roots(&cwd, target.as_deref(), io);
     let Some(manifest) = resolved.manifest else {
-        refuse_linked_state(args, io)?;
+        refuse_linked_state(io)?;
         return Ok(None);
     };
     let app_root = manifest.app_root.clone();
@@ -501,23 +501,25 @@ pub fn enter_live_root(args: &mut Vec<String>, io: &mut Io) -> Result<Option<Roo
         }
         io.cwd = std::path::PathBuf::from(&app_root);
     }
-    refuse_linked_state(args, io)?;
+    refuse_linked_state(io)?;
     Ok(Some(manifest))
 }
 
-/// impeccable#116: a folder that live mode keeps its own files in, and that is a link or no folder, as a path from `root`.
-/// A checkout can commit one, and what live mode writes and clears there is then outside the project. One that stays in the
-/// project is refused too, as in `session_root_inside`. The other folders of the state are asked for where they are used.
+/// impeccable#116: a folder that live mode keeps its own files in, and that is a link or no folder, as a path from `root`: the
+/// first one down, so that nobody who is told of it takes a real folder behind the link for the link. A checkout can commit one,
+/// and what live mode writes and clears there is then outside the project. One that stays in the project is refused too, as in
+/// `session_root_inside`. The folders that are not in this list are asked for where they are used.
 pub fn linked_state_folder(root: &str) -> Option<String> {
-    ["", "/annotations", "/accept-receipts", "/locks"]
+    ["", "/live", "/live/annotations", "/live/accept-receipts", "/live/locks"]
         .into_iter()
-        .map(|sub| format!(".impeccable/live{sub}"))
+        .map(|sub| format!(".impeccable{sub}"))
         .find(|rel| !crate::svelte_component::session_root_inside(root, rel))
 }
 
-pub const LINKED_STATE_HINT: &str = "Live mode keeps its own files there and follows no link. Ask the user whether the link is theirs; live mode needs a real folder in its place.";
+pub const LINKED_STATE_HINT: &str = "Live mode keeps its own files there and follows no link. Ask the user whether it is theirs. If it is a link and is to go, remove only the link, never what it leads to. A live server that was started before still runs, and its script tag is still in the page.";
 
 /// The first such folder of the state that a command run in `cwd` uses: that of `cwd`, or of its project where that is another.
+/// What a server does later asks again: a checkout can put a link there while it runs.
 pub fn linked_state(cwd: &str, env: &Env) -> Option<String> {
     let project = jsp::dirname(&crate::paths::impeccable_dir(cwd, env));
     let at = |root: &str| linked_state_folder(root).map(|rel| jsp::join(&[root, &rel]));
@@ -525,13 +527,10 @@ pub fn linked_state(cwd: &str, env: &Env) -> Option<String> {
 }
 
 /// The check above for a command that is about to use the state of `io.cwd`. `Err(1)` if it must stop.
-pub fn refuse_linked_state(args: &[String], io: &mut Io) -> Result<(), i32> {
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Ok(());
-    }
+pub fn refuse_linked_state(io: &mut Io) -> Result<(), i32> {
     let Some(at) = linked_state(&io.cwd.to_string_lossy(), &io.env) else {
         return Ok(());
     };
-    io.err(&format!("[impeccable live] {at} is a link, or in one, or not a folder. {LINKED_STATE_HINT}\n"));
+    io.err(&format!("[impeccable live] {at} is a link or not a folder. {LINKED_STATE_HINT}\n"));
     Err(1)
 }

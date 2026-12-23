@@ -1568,20 +1568,25 @@ fn live_mode_does_not_start_in_a_linked_state_folder() {
         names.sort();
         names
     };
-    let commands = ["live-inject --port 8400", "live-status", "live-discard-manual-edits", "live-commit-manual-edits"];
+    let commands = [
+        "live-inject --port 8400", "live-inject --remove", "live-status", "live-status --help", "live-resume", "live-server stop",
+        "live-poll --timeout=100", "live-discard-manual-edits", "live-commit-manual-edits",
+    ];
     let refused = |p: &Project, what: &str| {
         for command in commands {
             let out = p.run(&command.split(' ').collect::<Vec<_>>());
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
-            assert!(out.status.code() == Some(1) && err.contains(what) && err.contains("is a link"), "{command}: {err}");
+            assert!(out.status.code() == Some(1) && err.contains(&format!("{what} is a link or not a folder")), "{command}: {err}");
         }
         let boot = p.json(&["live", "--allow-missing-context"]);
-        assert_eq!(boot["error"], json!("state_folder_is_a_link"), "{boot}");
+        assert_eq!(boot["error"], json!("state_folder_not_real"), "{boot}");
         assert!(boot["path"].as_str().unwrap().ends_with(what), "{boot}");
     };
     for (n, folder) in ["", "/live", "/live/annotations", "/live/accept-receipts", "/live/locks"].iter().enumerate() {
         for (m, target) in ["other", "app/mine"].iter().enumerate() {
             let p = Project::html(&format!("state-folder-{n}{m}"));
+            // Of a server that was killed: a command that reads it clears it away.
+            put(&p.app(".impeccable/live/server.json"), r#"{"pid":999999999,"port":1,"token":"t"}"#);
             let (at, target) = (p.app(&format!(".impeccable{folder}")), p.tmp.join(target));
             if at.exists() {
                 std::fs::rename(&at, &target).unwrap();
@@ -1591,47 +1596,96 @@ fn live_mode_does_not_start_in_a_linked_state_folder() {
             put(&target.join("notes.txt"), "mine");
             std::os::unix::fs::symlink(&target, &at).unwrap();
             let before = names(&target);
-            // `.impeccable` is seen by way of the folder in it.
-            refused(&p, if n < 2 { ".impeccable/live" } else { &at.to_str().unwrap()[p.app("").to_str().unwrap().len()..] });
+            refused(&p, &format!("/.impeccable{folder}"));
             assert_eq!(names(&target), before, "{folder}");
-            assert_eq!(p.run(&["live-status", "--help"]).status.code(), Some(0), "help writes nothing");
+            assert!(p.app(".impeccable/live/server.json").exists(), "{folder}");
             // The control: the same folder, in its place.
             std::fs::remove_file(&at).unwrap();
             std::fs::rename(&target, &at).unwrap();
             assert_eq!(p.json(&["live-inject", "--port", "8400"])["ok"], json!(true), "control: {folder}");
             assert_eq!(p.run(&["live-status"]).status.code(), Some(0), "control: {folder}");
+            assert!(!p.app(".impeccable/live/server.json").exists(), "control: {folder}");
         }
     }
+    // Nor with a file in its place, and from a folder below the root of a workspace, whose state it uses.
+    let p = Project::html("state-folder-file");
+    put(&p.app(".impeccable/live/locks"), "");
+    refused(&p, "/.impeccable/live/locks");
+    put(&p.app("package.json"), r#"{"name":"app","workspaces":["packages/*"]}"#);
+    std::fs::create_dir(p.app("docs")).unwrap();
+    let below = p.cmd(&["live-discard-manual-edits"]).current_dir(p.app("docs")).output().unwrap();
+    assert_eq!(below.status.code(), Some(1), "{below:?}");
     // The pointer to the app is in the repository around it.
     let p = Project::html("state-folder-repo");
     std::fs::rename(p.app(".git"), p.tmp.join(".git")).unwrap();
     std::os::unix::fs::symlink("victim", p.tmp.join(".impeccable")).unwrap();
     let boot = p.json(&["live", "--allow-missing-context"]);
-    assert_eq!(boot["error"], json!("state_folder_is_a_link"), "{boot}");
+    assert_eq!(boot["error"], json!("state_folder_not_real"), "{boot}");
     p.victim_untouched();
+}
+
+/// impeccable#116: git puts a link of another branch over an ignored folder without a word, while the server runs.
+#[test]
+fn a_running_server_leaves_a_folder_that_became_a_link_alone() {
+    for linked in [true, false] {
+        let mut p = Project::html(&format!("state-swap-{linked}"));
+        p.start_with(&[("IMPECCABLE_LIVE_DEBUG_EVENTS", "1")]);
+        let (live, theirs) = (p.app(".impeccable/live"), p.tmp.join("other/live"));
+        let there = if linked { theirs.clone() } else { live.clone() };
+        if linked {
+            std::fs::create_dir_all(p.tmp.join("other")).unwrap();
+            std::fs::rename(&live, &theirs).unwrap();
+            std::os::unix::fs::symlink(&theirs, &live).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(there.join("locks"));
+        // The first takes a lock, and stops there. The second only writes to the log.
+        p.request("POST", "/manual-edit-discard", &json!({}));
+        p.request("POST", "/poll", &json!({ "id": "nobody", "type": "done" }));
+        assert_eq!(there.join("locks").exists(), !linked);
+        assert_eq!(there.join("manual-edit-events.jsonl").exists(), !linked);
+        let mut server = p.server.take().unwrap();
+        Command::new("kill").arg(server.id().to_string()).status().unwrap();
+        server.wait().unwrap();
+        assert_eq!(there.join("server.json").exists(), linked);
+    }
+}
+
+/// impeccable#116: a missing config is one the agent is told to create at that path.
+#[test]
+fn a_config_that_is_a_link_to_nothing_is_not_missing() {
+    let p = Project::html("config-link");
+    let config = p.app(".impeccable/live/config.json");
+    std::fs::remove_file(&config).unwrap();
+    assert_eq!(p.json(&["live-inject", "--check"])["error"], json!("config_missing"), "control");
+    std::os::unix::fs::symlink(p.tmp.join("victim/new.json"), &config).unwrap();
+    assert_eq!(p.json(&["live-inject", "--check"])["error"], json!("config_link_broken"));
 }
 
 /// impeccable#116: without a `.git`, the ignore block goes to `.gitignore`.
 #[test]
 fn the_ignore_block_is_not_written_out_of_the_project() {
-    let p = Project::html("gitignore");
+    let mut p = Project::html("gitignore");
     std::fs::remove_dir_all(p.app(".git")).unwrap();
     let at = p.app(".gitignore");
-    let inject = || p.json(&["live-inject", "--port", "8400"])["gitIgnore"].clone();
+    let inject = |p: &Project| p.json(&["live-inject", "--port", "8400"])["gitIgnore"].clone();
     for target in ["../victim/notes.txt", "../victim/new.txt"] {
         std::os::unix::fs::symlink(target, &at).unwrap();
-        let answer = inject();
+        let answer = inject(&p);
         assert_eq!((&answer["changed"], &answer["error"]), (&json!(false), &json!("file_outside_project")), "{answer}");
+        // `live` says so too.
+        p.start();
+        assert_eq!(p.json(&["live", "--allow-missing-context"])["gitIgnoreError"], json!("file_outside_project"));
+        p.kill();
         p.victim_untouched();
         std::fs::remove_file(&at).unwrap();
     }
     // One that stays in the project is followed, and a plain one is written.
     put(&p.app("ignores"), "dist\n");
     std::os::unix::fs::symlink("ignores", &at).unwrap();
-    let answer = inject();
+    let answer = inject(&p);
     assert!(answer["changed"] == json!(true) && answer["error"].is_null(), "{answer}");
     assert!(std::fs::read_to_string(p.app("ignores")).unwrap().starts_with("dist\n\n# impeccable-live-ignore-start"));
     std::fs::remove_file(&at).unwrap();
-    assert_eq!(inject()["changed"], json!(true));
+    assert_eq!(inject(&p)["changed"], json!(true));
     assert!(std::fs::symlink_metadata(&at).unwrap().is_file());
 }

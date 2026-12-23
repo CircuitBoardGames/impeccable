@@ -143,8 +143,8 @@ pub fn normalize_manual_apply_evidence_path(
 /// JS: removeManualApplyEvidence(evidencePath, cwd)
 pub fn remove_manual_apply_evidence(evidence_path: Option<&Value>, cwd: &str, env: &Env) -> bool {
     match normalize_manual_apply_evidence_path(evidence_path, cwd, env) {
-        Some(full) => std::fs::remove_file(full).is_ok(),
-        None => false,
+        Some(full) if live_folder_is_real("manual-edit-evidence", cwd, env) => std::fs::remove_file(full).is_ok(),
+        _ => false,
     }
 }
 

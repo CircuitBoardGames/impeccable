@@ -118,7 +118,7 @@ pub fn read_live_server_info(cwd: &str, env: &Env) -> Option<(ServerInfo, String
         if info.pid_is_number() {
             let alive = info.pid.map(pid_reachable).unwrap_or(false);
             if !alive {
-                let _ = std::fs::remove_file(&file);
+                remove_own_record(&file, cwd, env);
                 continue;
             }
         }
@@ -143,7 +143,14 @@ pub fn remove_live_server_info(cwd: &str, env: &Env) {
         live_server_path(cwd, env),
         legacy_live_server_path(cwd, env),
     ] {
-        let _ = std::fs::remove_file(&file);
+        remove_own_record(&file, cwd, env);
+    }
+}
+
+/// impeccable#116: a record behind a link is another project's.
+fn remove_own_record(file: &str, cwd: &str, env: &Env) {
+    if crate::roots::linked_state(cwd, env).is_none() {
+        let _ = std::fs::remove_file(file);
     }
 }
 
