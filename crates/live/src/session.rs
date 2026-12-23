@@ -335,12 +335,12 @@ impl SessionStore {
                 .open(&jp)
                 .map_err(|e| e.to_string())?;
             // After a line cut short by a crash, or this one would be a part of it and never be read.
-            let mut last = [b'\n'];
+            let mut last = *b"\n";
             if f.seek(SeekFrom::End(-1)).is_ok() {
                 f.read_exact(&mut last).map_err(|e| e.to_string())?;
             }
             let line = signer.sign_line(&id, &serde_json::to_string(&entry).unwrap_or_default());
-            let start = if last == [b'\n'] { "" } else { "\n" };
+            let start = if last == *b"\n" { "" } else { "\n" };
             f.write_all(format!("{start}{line}\n").as_bytes()).map_err(|e| e.to_string())?;
         }
         let next = apply_event(&prior.snapshot, &entry);
