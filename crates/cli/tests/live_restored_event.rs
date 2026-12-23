@@ -452,6 +452,11 @@ fn a_manual_apply_from_the_journal_is_not_handed_over() {
             assert!(!out.contains(".bashrc") && !out.contains("Manual Apply"), "{out}");
         }
     }
+
+    // The snapshot cache can hold any type as pending, one `/events` accepts and never journals included.
+    let p = Project::html("apply-cache");
+    p.snapshot(&generate(), json!({ "pendingEvent": { "id": ID, "type": "prefetch", "pageUrl": "/planted" } }));
+    assert!(p.next_action().contains("was refused"), "{}", p.next_action());
 }
 
 #[test]
