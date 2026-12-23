@@ -164,3 +164,12 @@ installed. The binary's `CLI_VERSION` moves from `3.6.0` to `4.0.0` with the
 CLI 4.0.0 release; it is what the binary prints when run directly.
 
 - `cli-version`.
+
+## Recorded 2026-12-23: a journal's pending event is checked where it is read
+
+impeccable#91: a checkout can commit a session journal. The store refuses a pending event the browser would not have
+sent, and `live-status` and `live-resume` say so. The running server never journals `manual_edit_apply`, so one in a
+journal is not handed to the agent. The staged id of `live-status-legacy-sessions-dir` is now one a session can have
+(`1e9ac401`, was `legacy01`); nothing else in that golden moved.
+
+- `live-resume-manual-apply`, `live-status-manual-apply`: phase `agent_error`, no pending event, a `pending_event_refused` diagnostic, and the refusal as the next step.

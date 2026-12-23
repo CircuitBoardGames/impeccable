@@ -58,11 +58,8 @@ fn js_str(v: Option<&Value>) -> String {
 }
 
 /// A locator as the double-quoted value of a flag in a command the agent runs (impeccable#91): it cannot end the
-/// quotes, and one that is itself a flag is left out, as the preflight does.
+/// quotes. The flag is spelled `--flag="value"`, one argument, so a value that begins with `--` is not a flag itself.
 fn quoted_value(s: &str) -> String {
-    if s.starts_with("--") {
-        return String::new();
-    }
     let mut out = String::new();
     for c in s.chars() {
         if matches!(c, '"' | '\\' | '$' | '`') {
@@ -74,7 +71,7 @@ fn quoted_value(s: &str) -> String {
 }
 
 /// `String(x).slice(0, n)` (UTF-16 units)
-fn slice16(s: &str, n: usize) -> String {
+pub(crate) fn slice16(s: &str, n: usize) -> String {
     let u: Vec<u16> = s.encode_utf16().take(n).collect();
     String::from_utf16_lossy(&u)
 }
@@ -162,7 +159,7 @@ fn generate_instructions(event: &Map<String, Value>, self_cmd: &str) -> String {
         return format!(
             "Edit nothing and do not run live-wrap or live-insert: {}. Reply {} so the bar resets, tell the user, then poll again.",
             js_str(event.get("scaffoldError")),
-            reply_cmd(self_cmd, &id, "error \"This session's source is outside the project; pick the element again\"")
+            reply_cmd(self_cmd, &id, "error \"This session's source is outside the app root; pick the element again\"")
         );
     }
     let scaffold = event.get("scaffold").filter(|s| truthy(Some(s)));
@@ -172,6 +169,12 @@ fn generate_instructions(event: &Map<String, Value>, self_cmd: &str) -> String {
             "Read the annotated screenshot first: {}. Comment {{x,y}} positions bind text to the child under that point; strokes read by shape (loop = emphasis on this thing, arrow = direction, cross = delete).",
             js_str(event.get("screenshotPath"))
         ));
+    } else if ["comments", "strokes"]
+        .iter()
+        .any(|k| event.get(*k).and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()))
+    {
+        // impeccable#91: a stop of the server removes the screenshot, and a journal's path is kept only if it is one.
+        steps.push("The user annotated, but the screenshot is not available; do not ask for one and do not screenshot the page. Work from event.comments and event.strokes: comment {x,y} positions bind text to the child under that point; strokes read by shape (loop = emphasis on this thing, arrow = direction, cross = delete).".to_string());
     } else {
         steps.push("No screenshot was sent (the user did not annotate); do not ask for one and do not screenshot the page. Work from element.outerHTML, the computed styles, and the prompt.".to_string());
     }
@@ -217,7 +220,7 @@ fn generate_instructions(event: &Map<String, Value>, self_cmd: &str) -> String {
             _ => String::new(),
         };
         steps.push(format!(
-            "Preflight could not scaffold{}. Run {} --id {} --count {} --element-id \"{}\" --classes \"{}\" --tag \"{}\" --text \"<first ~80 chars of the picked element's textContent>\". Keep the flags separate; --text disambiguates repeated siblings. On a fallback error, follow live.md's Handle fallback.",
+            "Preflight could not scaffold{}. Run {} --id {} --count {} --element-id=\"{}\" --classes=\"{}\" --tag=\"{}\" --text=\"<first ~80 chars of the picked element's textContent>\". Keep the flags separate; --text disambiguates repeated siblings. On a fallback error, follow live.md's Handle fallback.",
             err,
             script_cmd(self_cmd, "live-wrap"),
             id,
@@ -456,5 +459,31 @@ mod tests {
         assert!(lane.contains("read reference/bolder.md before planning"), "{lane}");
         assert!(lane.contains("live.md section 4"), "{lane}");
         assert!(lane.contains("parameter knobs per section 7"), "{lane}");
+    }
+
+    /// impeccable#91: a locator in the fallback command stays the value of its own flag.
+    #[test]
+    fn a_locator_cannot_leave_its_quotes() {
+        let mut event = generate_event(None);
+        event["element"] = json!({ "tagName": "--target=../x", "id": "a\"b$(c)`d`\\e", "classes": ["p"] });
+        let text = generate_instructions(&event, "impeccable");
+        assert!(
+            text.contains(r#"--element-id="a\"b\$(c)\`d\`\\e" --classes="p" --tag="--target=../x" --text="#),
+            "{text}"
+        );
+    }
+
+    /// impeccable#91: a stop removes the screenshot, not the user's comments.
+    #[test]
+    fn a_lost_screenshot_is_not_an_unannotated_element() {
+        let mut event = generate_event(None);
+        event.insert("comments".into(), json!([]));
+        assert!(generate_instructions(&event, "impeccable").contains("the user did not annotate"), "control");
+        for key in ["comments", "strokes"] {
+            let mut event = generate_event(None);
+            event.insert(key.into(), json!([{ "x": 1, "y": 2, "text": "bigger" }]));
+            let text = generate_instructions(&event, "impeccable");
+            assert!(text.contains("The user annotated, but the screenshot is not available"), "{text}");
+        }
     }
 }

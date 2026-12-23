@@ -145,8 +145,12 @@ pub fn session_dir_inside(cwd: &str, id: &str) -> bool {
 }
 
 /// impeccable#91: whether `url`, a module the browser reported and a journal repeats, is in session `id`'s directory.
+/// The browser reports a manifest it could not read by its bare path, `node_modules/.impeccable-live/<id>/...`.
 pub fn is_session_module_url(url: &str, id: &str) -> bool {
-    let inside = |root: &str| url.contains(&format!("/{}/{}/", root, id));
+    let inside = |root: &str| {
+        let dir = format!("{}/{}/", root, id);
+        url.starts_with(&dir) || url.contains(&format!("/{}", dir))
+    };
     (inside(SVELTE_COMPONENT_ROOT) || inside(LEGACY_SVELTE_COMPONENT_ROOT))
         && !url.contains("..")
         && !url.contains(char::is_whitespace)
@@ -759,6 +763,16 @@ pub fn resolve_source_file(source_file: Option<&str>, cwd: &str) -> Result<Strin
     real.into_os_string()
         .into_string()
         .map_err(|_| "Invalid svelte-component source file".to_string())
+}
+
+/// impeccable#91: whether a file a journal names, relative or absolute, is one in the project.
+pub fn in_project(file: &str, cwd: &str) -> bool {
+    let rel = if jsp::is_absolute(file) {
+        jsp::relative("/", cwd, file)
+    } else {
+        file.to_string()
+    };
+    resolve_source_file(Some(&rel), cwd).is_ok()
 }
 
 /// impeccable#47: the directory a session's variants and `params.json` are read from: the one its manifest was
@@ -2071,6 +2085,20 @@ mod session_id_tests {
     }
     fn s(p: &std::path::Path) -> String {
         p.to_string_lossy().into_owned()
+    }
+
+    /// impeccable#91: the browser's two spellings of a session's module, for that session only.
+    #[test]
+    fn a_module_address_is_of_its_session() {
+        for (url, own) in [
+            ("http://localhost:5173/node_modules/.impeccable-live/ab12cd34/r1/v1.svelte", true),
+            ("node_modules/.impeccable-live/ab12cd34/manifest.json", true),
+            ("node_modules/.impeccable-live/cafe0123/manifest.json", false),
+            ("node_modules/.impeccable-live/ab12cd34/../../../.bashrc", false),
+            ("xnode_modules/.impeccable-live/ab12cd34/manifest.json", false),
+        ] {
+            assert_eq!(is_session_module_url(url, "ab12cd34"), own, "{url}");
+        }
     }
 
     #[test]

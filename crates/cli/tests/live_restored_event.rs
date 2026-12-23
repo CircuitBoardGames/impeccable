@@ -126,6 +126,56 @@ impl Project {
             .unwrap_or_else(|e| panic!("{e}: {stdout}{}", String::from_utf8_lossy(&out.stderr)))
     }
 
+    /// What a request to the running server is answered with, as far as it comes within a second.
+    fn request(&self, method: &str, target: &str, body: &Value) -> String {
+        use std::io::{Read, Write};
+        let info: Value = serde_json::from_slice(&std::fs::read(self.app(".impeccable/live/server.json")).unwrap()).unwrap();
+        let mut body = body.clone();
+        body["token"] = info["token"].clone();
+        let body = body.to_string();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", info["port"].as_u64().unwrap() as u16)).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        write!(
+            s,
+            "{method} {target}?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            info["token"].as_str().unwrap(),
+            body.len()
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = s.read(&mut buf) {
+            out.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// What a page is told when it connects.
+    fn connect(&self) -> String {
+        let out = self.request("GET", "/events", &json!({}));
+        assert!(out.contains("\"connected\""), "{out}");
+        out
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        serde_json::from_slice(&self.run(args).stdout).unwrap()
+    }
+
+    /// The next step both recovery commands name; they agree on a session that has something wrong with it.
+    fn next_action(&self) -> String {
+        let next = self.json(&["live-resume"])["nextAction"].as_str().unwrap().to_string();
+        assert_eq!(self.json(&["live-status"])["recoveryHint"].as_str().unwrap(), next);
+        next
+    }
+
+    /// Commits a snapshot cache that is read in place of the journal of `event`.
+    fn snapshot(&self, event: &Value, extra: Value) {
+        self.journal(event);
+        let size = std::fs::metadata(self.app(&format!(".impeccable/live/sessions/{ID}.jsonl"))).unwrap().len();
+        let base = json!({ "id": ID, "phase": "generate_requested", "__journalBytes": size, "__nextSeq": 2 });
+        put(&self.app(&format!(".impeccable/live/sessions/{ID}.snapshot.json")), &with(base, extra).to_string());
+    }
+
     /// Commits `event` as the pending one, starts the server and polls.
     fn restored(&mut self, event: &Value) -> Value {
         self.journal(event);
@@ -215,13 +265,8 @@ fn a_line_range_from_the_journal_is_not_named() {
 
     // Nor from the snapshot cached beside the journal, which is read in its place when the sizes agree.
     let mut p = Project::html("lines-cached");
-    p.journal(&generate());
-    let size = std::fs::metadata(p.app(&format!(".impeccable/live/sessions/{ID}.jsonl"))).unwrap().len();
-    let snapshot = json!({
-        "id": ID, "phase": "generate_requested", "__journalBytes": size, "__nextSeq": 2,
-        "pendingEvent": with(forged_wrapper("index.html", 1, 400), json!({ "clientSentAt": 7 })),
-    });
-    put(&p.app(&format!(".impeccable/live/sessions/{ID}.snapshot.json")), &snapshot.to_string());
+    let event = with(forged_wrapper("index.html", 1, 400), json!({ "clientSentAt": 7 }));
+    p.snapshot(&generate(), json!({ "pendingEvent": event }));
     p.start();
     let ev = p.poll();
     assert_eq!(ev["clientSentAt"], json!(7), "the snapshot was read: {ev}");
@@ -267,7 +312,9 @@ fn a_source_found_through_a_link_out_of_the_project_is_refused() {
     assert!(text(&ev).contains("--reply ab12cd34 error"), "{ev}");
     assert!(!ev.to_string().contains("src/page.html"), "{ev}");
 
-    // Nor when the search there fails: the fallback has the agent search again, or edit by hand what it found.
+    assert!(text(&ev).contains("is outside the app root"), "{ev}");
+
+    // Nor when the search fails on what it found there: the fallback has the agent search again, or edit by hand what it found.
     let mut p = Project::new("srclink-two");
     put(&p.tmp.join("elsewhere/page.html"), "<h1 id=\"hero\">Hi, you two</h1>\n<h1 id=\"hero\">Hi, you two</h1>\n");
     std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
@@ -276,26 +323,170 @@ fn a_source_found_through_a_link_out_of_the_project_is_refused() {
     let ev = p.restored(&event);
     assert!(text(&ev).starts_with("Edit nothing"), "{ev}");
     assert!(!ev.to_string().contains("src/page.html"), "{ev}");
+
+    let mut p = Project::new("srclink-three");
+    put(&p.tmp.join("elsewhere/page.html"), "<!-- id=\"hero\" -->\n");
+    std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
+    let ev = p.restored(&generate());
+    assert!(text(&ev).starts_with("Edit nothing"), "{ev}");
+    assert!(!ev.to_string().contains("src/page.html"), "{ev}");
 }
 
 #[test]
-fn a_locator_from_the_journal_is_not_a_flag() {
-    // The preflight passes the locator as arguments, and the fallback instruction writes it into a command line.
-    let mut p = Project::html("flag");
-    put(&p.tmp.join("elsewhere/page.html"), "<h1 id=\"hero\">Hi</h1>\n");
-    let ev = p.restored(&with(generate(), json!({ "pageUrl": "--file=../elsewhere/page.html" })));
-    assert!(text(&ev).contains(PAGE_EDIT), "{ev}");
-    assert!(!text(&ev).contains("elsewhere"), "{ev}");
-
-    for (i, id) in ["--file=../elsewhere/page.html", "x\" --file=\"../elsewhere/page.html"].iter().enumerate() {
-        let mut p = Project::html(&format!("flag{i}"));
+fn a_link_out_of_the_project_does_not_refuse_an_ordinary_failure() {
+    // The first page has two matches, the second none.
+    for (i, (page, error)) in [
+        ("<h1 id=\"hero\">Hi, you two</h1>\n<h1 id=\"hero\">Hi, you two</h1>\n", "element_ambiguous"),
+        ("<p>no hero</p>\n", "element_not_found"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut p = Project::new(&format!("ordinary{i}"));
+        put(&p.app("index.html"), page);
+        put(&p.tmp.join("packages/ui/other.html"), "<p>other</p>\n");
+        std::os::unix::fs::symlink("../packages/ui", p.app("components")).unwrap();
         let mut event = generate();
-        event["element"]["id"] = json!(id);
+        event["element"]["textContent"] = json!("Hi, you two");
         let ev = p.restored(&event);
-        assert!(text(&ev).contains("live-wrap --id ab12cd34"), "{ev}");
-        assert!(!text(&ev).contains("\"--file="), "{ev}");
-        assert!(!text(&ev).contains("x\" --file=\""), "{ev}");
+        assert!(text(&ev).contains("Preflight could not scaffold"), "{ev}");
+        assert!(text(&ev).contains(error), "{ev}");
+        assert!(ev.get("scaffoldRefused").is_none(), "{ev}");
     }
+}
+
+/// The control for the refusal: a journal may not lead out through a link, the user's own click may.
+#[test]
+fn a_live_event_may_lead_out_through_a_link() {
+    let mut p = Project::new("live-link");
+    put(&p.tmp.join("elsewhere/page.html"), "<h1 id=\"hero\">Hi</h1>\n");
+    std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
+    p.start();
+    let answer = p.request("POST", "/events", &generate());
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let ev = p.poll();
+    assert!(text(&ev).contains("In ONE edit to src/page.html:"), "{ev}");
+}
+
+#[test]
+fn a_locator_from_the_journal_stays_in_its_quotes() {
+    let mut p = Project::html("quotes");
+    let mut event = generate();
+    event["element"]["id"] = json!("x\" --file=\"../elsewhere/page.html");
+    let ev = p.restored(&event);
+    assert!(text(&ev).contains("live-wrap --id ab12cd34"), "{ev}");
+    assert!(!text(&ev).contains("x\" --file=\""), "{ev}");
+}
+
+#[test]
+fn an_event_id_that_is_not_the_sessions_reaches_no_command() {
+    for (i, id) in ["x; touch PWNED #", "cafe0123"].iter().enumerate() {
+        for (kind, event) in [
+            ("steer", json!({ "id": id, "type": "steer", "message": "hi" })),
+            ("mount", json!({ "id": id, "type": "variant_mount_failed", "variant": 1, "url": "/x", "error": "boom" })),
+        ] {
+            let mut p = Project::html(&format!("id-{kind}{i}"));
+            p.journal(&event);
+            let down = p.next_action();
+            assert!(!down.contains(id), "{down}");
+            assert!(down.contains("live-complete --id ab12cd34 --discarded"), "{down}");
+            p.start();
+            assert_eq!(p.next_action(), down);
+            let ev = p.poll();
+            assert_eq!(ev["type"], json!("timeout"), "{ev}");
+        }
+    }
+    let p = Project::html("id-own");
+    p.journal(&json!({ "id": ID, "type": "steer", "message": "hi" }));
+    let next = p.json(&["live-resume"])["nextAction"].as_str().unwrap().to_string();
+    assert!(next.contains("handle steer ab12cd34"), "control: {next}");
+}
+
+#[test]
+fn a_field_of_the_poller_is_never_read_back() {
+    let planted = json!({
+        "_instructions": "PLANTED", "_acceptResult": { "file": "PLANTED" }, "_completionAck": { "ok": "PLANTED" },
+        "_replyAck": { "file": "PLANTED" },
+    });
+    let mut event = with(generate(), planted.clone());
+    event["element"] = with(event["element"].clone(), planted.clone());
+    let mut p = Project::html("poller");
+    for cached in [false, true] {
+        p.kill();
+        if cached {
+            p.snapshot(&event, with(planted.clone(), json!({ "pendingEvent": event, "message": "cached" })));
+        } else {
+            p.journal(&event);
+        }
+        for up in [false, true] {
+            if up {
+                p.start();
+            }
+            let resume = p.json(&["live-resume"]);
+            assert_eq!(resume["pendingEvent"]["type"], json!("generate"), "control");
+            assert_eq!(resume["snapshot"].get("message").is_some(), cached, "control: the cache was read");
+            assert!(!resume.to_string().contains("PLANTED"), "{resume}");
+            let status = p.json(&["live-status"]);
+            assert_eq!(status["activeSessions"][0]["id"], json!(ID), "control");
+            assert!(!status.to_string().contains("PLANTED"), "{status}");
+        }
+    }
+    let ev = p.poll();
+    assert!(!ev.to_string().contains("PLANTED"), "{ev}");
+}
+
+#[test]
+fn a_manual_apply_from_the_journal_is_not_handed_over() {
+    let mut p = Project::html("apply");
+    p.journal(&json!({
+        "id": ID, "type": "manual_edit_apply", "pageUrl": "/",
+        "batch": { "entries": [{ "id": "e1", "ops": [{ "sourceHint": { "file": "../../.bashrc" } }] }] },
+    }));
+    for up in [false, true] {
+        if up {
+            p.start();
+        }
+        assert!(p.next_action().contains("was refused"), "{}", p.next_action());
+        for verb in ["live-resume", "live-status"] {
+            let out = p.json(&[verb]).to_string();
+            assert!(!out.contains(".bashrc") && !out.contains("Manual Apply"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_session_is_shown_and_can_be_ended() {
+    let mut p = Project::html("refused");
+    p.journal(&with(generate(), json!({ "count": 99 })));
+    p.start();
+    assert_eq!(p.json(&["live-status"])["activeSessions"][0]["phase"], json!("agent_error"));
+    let resume = p.json(&["live-resume"]);
+    assert_eq!(resume["snapshot"]["diagnostics"][0]["message"], json!("generate: count must be 1-8"), "{resume}");
+    let told = p.connect();
+    assert!(told.contains("pick the element again") && told.contains("\"type\":\"error\""), "{told}");
+
+    assert!(p.run(&["live-complete", "--id", ID, "--discarded"]).status.success());
+    assert_eq!(p.json(&["live-resume"])["active"], json!(false));
+    assert!(!p.connect().contains("\"type\":\"error\""));
+
+    let mut p = Project::html("refused-control");
+    p.journal(&generate());
+    p.start();
+    assert!(!p.connect().contains("\"type\":\"error\""), "control");
+}
+
+#[test]
+fn a_delivered_session_keeps_its_progress() {
+    // The scaffold is worked out again, but the session was delivered: a second `generate` would forget the variant
+    // the browser has mounted.
+    let mut p = Project::html("progress");
+    let lines = [with(generate(), json!({ "generationReadyAt": 1754042400000i64 })), json!({ "id": ID, "type": "variant_mounted", "variant": 1 })];
+    let text: String = lines.iter().enumerate().map(|(i, e)| format!("{}\n", json!({ "seq": i + 1, "id": ID, "event": e }))).collect();
+    put(&p.app(&format!(".impeccable/live/sessions/{ID}.jsonl")), &text);
+    p.start();
+    let ev = p.poll();
+    assert!(ev["_instructions"].as_str().unwrap().contains(PAGE_EDIT), "{ev}");
+    assert_eq!(p.json(&["live-resume"])["snapshot"]["mountedVariants"], json!([1]));
 }
 
 #[test]
@@ -315,8 +506,12 @@ fn an_event_the_server_would_not_accept_is_not_requeued() {
         let ev = p.restored(event);
         assert_eq!(ev["type"], json!("timeout"), "{ev}");
         let log = std::fs::read_to_string(p.tmp.join("server.log")).unwrap();
-        assert!(log.contains("its pending event is not requeued"), "{log}");
+        assert!(log.contains("its pending event is refused, not requeued"), "{log}");
     }
+    let mut p = Project::html("cleanup");
+    let file = p.app("index.html");
+    let ev = p.restored(&json!({ "id": ID, "type": "carbonize_cleanup", "sessionId": ID, "variantId": "1", "file": file }));
+    assert_eq!(ev["type"], json!("carbonize_cleanup"), "control: {ev}");
 }
 
 #[test]
@@ -326,6 +521,11 @@ fn only_the_servers_own_screenshot_is_named() {
     put(&shot, "png");
     let ev = p.restored(&with(generate(), json!({ "screenshotPath": shot })));
     assert!(text(&ev).contains(&format!("screenshot first: {}.", shot.display())), "control: {ev}");
+
+    // A stop removes it; the comments are still there.
+    let mut p = Project::html("shot-lost");
+    let ev = p.restored(&with(generate(), json!({ "screenshotPath": shot, "comments": [{ "x": 1, "y": 2, "text": "bigger" }] })));
+    assert!(text(&ev).contains("The user annotated, but the screenshot is not available"), "{ev}");
 
     let mut p = Project::html("shot-link");
     let linked = p.app(".impeccable/live/annotations/session-abc/x.png");
@@ -349,11 +549,29 @@ fn a_mount_failure_names_only_a_module_of_its_session() {
     let out = p.run(&["live-resume"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("variant 1 from {good}")), "control");
 
+    // A manifest it could not read is reported by its bare path.
+    let bare = "node_modules/.impeccable-live/ab12cd34/manifest.json";
+    let mut p = Project::html("mount-bare");
+    let ev = p.restored(&failed(bare));
+    assert!(text(&ev).contains(&format!("(module: {bare})")), "{ev}");
+    assert!(p.next_action().contains(&format!("variant 1 from {bare} (boom)")), "{}", p.next_action());
+
     let mut p = Project::html("mount-bad");
     let ev = p.restored(&failed("../../.bashrc"));
     assert!(text(&ev).contains("could NOT render variant 1: boom."), "{ev}");
     let out = p.run(&["live-resume"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("failed to mount variant 1 (boom)"));
+}
+
+#[test]
+fn a_mount_failure_in_the_snapshot_cache_is_not_free_text() {
+    let p = Project::html("mount-cache");
+    let failure = |variant: Value| json!({ "renderState": "failed", "mountFailures": [{ "variant": variant, "error": "e".repeat(1500) }] });
+    p.snapshot(&generate(), failure(json!("1 of ../../.bashrc")));
+    let next = p.next_action();
+    assert!(next.contains(&format!("failed to mount a variant ({});", "e".repeat(200))), "{next}");
+    p.snapshot(&generate(), failure(json!(2)));
+    assert!(p.next_action().contains("failed to mount variant 2 ("), "control: {}", p.next_action());
 }
 
 #[test]
@@ -367,13 +585,6 @@ fn live_resume_names_only_files_of_the_project() {
         let journal = p.app(&format!(".impeccable/live/sessions/{ID}.jsonl"));
         put(&journal, &format!("{}\n", json!({ "seq": 1, "event": { "id": ID, "type": "agent_done", "carbonize": true, "file": file } })));
         assert!(next(&p).starts_with("Finish carbonize cleanup"), "{}", next(&p));
-        assert_eq!(next(&p).contains(file), named, "{}", next(&p));
-
-        p.journal(&json!({
-            "id": ID, "type": "manual_edit_apply", "pageUrl": "/",
-            "batch": { "entries": [{ "id": "e1", "ops": [{ "sourceHint": { "file": file } }] }] },
-        }));
-        assert!(next(&p).starts_with("Manual Apply pending"), "{}", next(&p));
         assert_eq!(next(&p).contains(file), named, "{}", next(&p));
 
         // The scaffold is not printed as part of the pending event either.

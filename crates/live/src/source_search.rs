@@ -221,14 +221,17 @@ pub fn find_source_file(
     None
 }
 
-/// impeccable#91: whether the search above can leave the project. It follows a link only at one of the directories it
-/// starts from.
-pub fn source_search_leaves(cwd: &str) -> bool {
+/// impeccable#91: whether `error`, from a failed `live-wrap` or `live-insert`, names a file outside the project that
+/// the search above found. The search follows a link only at one of the directories it starts from, and an error
+/// spells the file from the app root (`"src/a.html"`) or in full.
+pub fn error_names_source_outside(error: &str, cwd: &str) -> bool {
     let Ok(root) = std::fs::canonicalize(cwd) else {
         return true;
     };
     SOURCE_SEARCH_DIRS.iter().any(|dir| {
-        std::fs::canonicalize(jsp::join(&[cwd, dir])).is_ok_and(|real| !real.starts_with(&root))
+        let full = jsp::join(&[cwd, dir]);
+        std::fs::canonicalize(&full).is_ok_and(|real| !real.starts_with(&root))
+            && (error.contains(&format!("\"{}/", dir)) || error.contains(&format!("{}/", full)))
     })
 }
 

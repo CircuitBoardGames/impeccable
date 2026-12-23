@@ -3,8 +3,10 @@
 //! through the same reducer the server uses.
 
 use crate::paths::{
-    legacy_live_sessions_dir, live_sessions_dir, safe_session_id, IMPECCABLE_DIR, LIVE_DIR,
+    legacy_live_sessions_dir, live_annotations_dir, live_sessions_dir, safe_session_id,
+    IMPECCABLE_DIR, LIVE_DIR,
 };
+use crate::svelte_component::{in_project, is_session_module_url};
 use crate::util::{
     date_parse_ms, exists, iso_now, js_number, jsp, now_ms, read_dir_names_raw, safe_read, Env,
 };
@@ -34,6 +36,9 @@ const SERVER_DERIVED_EVENT_FIELDS: [&str; 5] = [
     "scaffoldRefused",
 ];
 
+/// The diagnostic a refused pending event leaves behind.
+const PENDING_EVENT_REFUSED: &str = "pending_event_refused";
+
 pub struct SessionStore {
     pub root_dir: String,
     pub legacy_root_dir: String,
@@ -42,6 +47,8 @@ pub struct SessionStore {
     /// once: the live server keeps one store for its whole life, and a `git checkout` while it runs can replace a
     /// real, ignored `sessions` directory with a committed link.
     project: String,
+    cwd: String,
+    env: Env,
 }
 
 pub struct DerivedState {
@@ -101,6 +108,8 @@ pub fn create_live_session_store(cwd: &str, env: &Env, session_id: Option<&str>)
         legacy_root_dir,
         session_id: session_id.map(String::from),
         project,
+        cwd: cwd.to_string(),
+        env: env.clone(),
     };
     if store.root_ok() {
         let _ = std::fs::create_dir_all(&store.root_dir);
@@ -137,13 +146,26 @@ impl SessionStore {
         Ok((String::new(), false))
     }
 
-    /// JS: readState(id, { allowSnapshotFile }), without what the server derived for the pending event.
+    /// JS: readState(id, { allowSnapshotFile }), with the pending event checked: every reader gets it from here.
     pub fn read_state(&self, id: &str, allow_snapshot_file: bool) -> Result<DerivedState, String> {
         let mut state = self.read_stored_state(id, allow_snapshot_file)?;
-        if let Some(Value::Object(event)) = state.snapshot.get_mut("pendingEvent") {
-            for key in SERVER_DERIVED_EVENT_FIELDS {
-                event.shift_remove(key);
-            }
+        let snapshot = &mut state.snapshot;
+        for value in snapshot.values_mut() {
+            strip_poller_fields(value);
+        }
+        crate::server_state::strip_poller_owned_event_fields(snapshot);
+        let refused = match snapshot.get_mut("pendingEvent") {
+            Some(event) if truthy(event) => check_pending_event(event, id, &self.cwd, &self.env),
+            _ => None,
+        };
+        if let Some(reason) = refused {
+            snapshot.insert("phase".to_string(), json!("agent_error"));
+            snapshot.insert("pendingEventSeq".to_string(), Value::Null);
+            snapshot.insert("pendingEvent".to_string(), Value::Null);
+            push_diag(
+                snapshot,
+                json!({ "error": PENDING_EVENT_REFUSED, "message": reason }),
+            );
         }
         Ok(state)
     }
@@ -322,6 +344,93 @@ impl SessionStore {
             .filter_map(|id| self.get_snapshot(id, false).ok().flatten())
             .collect()
     }
+}
+
+/// The poller's own fields, at any depth: `_instructions` in any output outranks the skill's own text (impeccable#91).
+fn strip_poller_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            crate::server_state::strip_poller_owned_event_fields(map);
+            map.values_mut().for_each(strip_poller_fields);
+        }
+        Value::Array(list) => list.iter_mut().for_each(strip_poller_fields),
+        _ => {}
+    }
+}
+
+/// impeccable#91: a checkout can commit a journal, so its pending event is one the browser sends (`manual_edit_apply`
+/// is made and kept by a running server), valid as `/events` has it, and of this session. What the server derived for
+/// it is dropped, and a path in it is kept only if it is the session's own. The reason it is refused, or None. What
+/// passes is stored in the snapshot and read again, so it must pass again.
+fn check_pending_event(event: &mut Value, id: &str, cwd: &str, env: &Env) -> Option<String> {
+    let Value::Object(event) = event else {
+        return Some("not an object".to_string());
+    };
+    let ty = get_str(event, "type").unwrap_or("").to_string();
+    if ![
+        "generate",
+        "accept",
+        "discard",
+        "steer",
+        "carbonize_cleanup",
+        "variant_mount_failed",
+    ]
+    .contains(&ty.as_str())
+    {
+        return Some("not an event the browser sends".to_string());
+    }
+    if get_str(event, "id") != Some(id) {
+        return Some("its id is not the session's".to_string());
+    }
+    for key in SERVER_DERIVED_EVENT_FIELDS {
+        event.shift_remove(key);
+    }
+    if !get_str(event, "screenshotPath").is_some_and(|p| is_session_screenshot(p, id, cwd, env)) {
+        event.shift_remove("screenshotPath");
+    }
+    if !get_str(event, "url").is_some_and(|u| is_session_module_url(u, id)) {
+        event.shift_remove("url");
+    }
+    let mut sent = event.clone();
+    if ty == "variant_mount_failed" {
+        // Required of the browser, but dropped above when it is not the session's.
+        sent.entry("url").or_insert(json!("dropped"));
+    }
+    if let Some(error) = crate::event_validation::validate_event(&Value::Object(sent)) {
+        return Some(error);
+    }
+    if ty == "carbonize_cleanup" && !get_str(event, "file").is_some_and(|f| in_project(f, cwd)) {
+        return Some("carbonize_cleanup: file is not in the project".to_string());
+    }
+    None
+}
+
+/// Whether `path` is what `POST /annotation` wrote for `id`, `<annotations>/session-XXXXXX/<id>.png`, with no link on
+/// the way there from the project root.
+fn is_session_screenshot(path: &str, id: &str, cwd: &str, env: &Env) -> bool {
+    let root = jsp::dirname(&crate::paths::impeccable_dir(cwd, env));
+    let prefix = jsp::join(&[&live_annotations_dir(cwd, env), "session-"]);
+    let named = jsp::to_posix(path)
+        .strip_prefix(&jsp::to_posix(&prefix))
+        .and_then(|p| p.strip_suffix(&format!("/{}.png", id)))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let (Ok(real_root), Ok(real)) = (std::fs::canonicalize(&root), std::fs::canonicalize(path))
+    else {
+        return false;
+    };
+    named && real.is_file() && real == real_root.join(jsp::relative("/", &root, path))
+}
+
+/// Whether the store refused this session's pending event, and nothing has happened in it since.
+pub fn pending_event_refused(snapshot: &Map<String, Value>) -> bool {
+    get_str(snapshot, "phase") == Some("agent_error")
+        && snapshot
+            .get("diagnostics")
+            .and_then(|v| v.as_array())
+            .and_then(|d| d.last())
+            .and_then(|d| d.get("error"))
+            .and_then(|e| e.as_str())
+            == Some(PENDING_EVENT_REFUSED)
 }
 
 fn read_snapshot_file(
@@ -1190,6 +1299,28 @@ mod tests {
         std::os::unix::fs::symlink(target, at).unwrap();
     }
 
+    /// impeccable#91: a url that is not the session's is dropped, and the event passes again when it is read back from
+    /// the snapshot written without it.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_event_passes_the_check_again() {
+        let p = Proj::new();
+        let store = p.store();
+        let id = "ab12cd34";
+        store
+            .append_event(&json!({ "type": "variant_mount_failed", "id": id, "variant": 1, "url": "../../x", "error": "boom" }))
+            .unwrap();
+        for phase in ["picked_up", "scaffolding"] {
+            store
+                .append_event(&json!({ "type": "agent_phase", "id": id, "phase": phase }))
+                .unwrap();
+        }
+        let snapshot = store.get_snapshot(id, false).unwrap().unwrap();
+        assert_eq!(snapshot["pendingEvent"]["error"], json!("boom"));
+        assert!(snapshot["pendingEvent"].get("url").is_none());
+        assert_eq!(snapshot["phase"], json!("new"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_snapshot_link_is_never_written_through() {
@@ -1205,7 +1336,7 @@ mod tests {
         // The session still reads, from its journal.
         let web = store.get_snapshot("web", false).unwrap().unwrap();
         assert!(
-            web.get("pendingEvent").is_some_and(|v| v.is_object()),
+            web.get("pageUrl").is_some_and(|v| v.is_string()),
             "{web:?}"
         );
         // Control: a session with no link gets its snapshot written.
@@ -1273,7 +1404,7 @@ mod tests {
         // A regular journal under the linked store is not read either.
         let web = store.get_snapshot("web", true).unwrap().unwrap();
         assert!(
-            web.get("pendingEvent").is_none_or(|v| v.is_null()),
+            web.get("pageUrl").is_none_or(|v| v.is_null()),
             "{web:?}"
         );
         // Nor is its path handed to a caller that reads it itself (`live-accept --bake`).
@@ -1314,11 +1445,11 @@ mod tests {
         // Nor is its content read: the session is empty.
         let abc = store.get_snapshot("abc", true).unwrap().unwrap();
         assert!(
-            abc.get("pendingEvent").is_none_or(|v| v.is_null()),
+            abc.get("pageUrl").is_none_or(|v| v.is_null()),
             "{abc:?}"
         );
         let ctl = store.get_snapshot("ctl", true).unwrap().unwrap();
-        assert!(ctl.get("pendingEvent").is_some_and(|v| v.is_object()));
+        assert!(ctl.get("pageUrl").is_some_and(|v| v.is_string()));
     }
 
     #[cfg(unix)]
@@ -1333,7 +1464,7 @@ mod tests {
         assert!(!store.has("web"));
         let web = store.get_snapshot("web", true).unwrap().unwrap();
         assert!(
-            web.get("pendingEvent").is_none_or(|v| v.is_null()),
+            web.get("pageUrl").is_none_or(|v| v.is_null()),
             "{web:?}"
         );
         assert!(store.append_event(&generate("web")).is_ok());
@@ -1415,7 +1546,7 @@ mod tests {
             "the linked store's snapshot was read"
         );
         assert!(
-            web.get("pendingEvent").is_some_and(|v| v.is_object()),
+            web.get("pageUrl").is_some_and(|v| v.is_string()),
             "control: the legacy journal is read"
         );
     }

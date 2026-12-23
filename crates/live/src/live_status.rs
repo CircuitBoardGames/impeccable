@@ -2,7 +2,7 @@
 //! with or without a running helper server.
 
 use crate::live_resume::{
-    manual_apply_resume_hint, mount_failure_action, render_summary, self_cmd,
+    manual_apply_resume_hint, mount_failure_action, refused_event_action, render_summary, self_cmd,
 };
 use crate::paths::read_live_server_info;
 use crate::roots::enter_live_root;
@@ -32,12 +32,13 @@ fn status_cli(io: &mut Io) -> i32 {
             _ => None,
         });
     let store = create_live_session_store(&cwd, &env, None);
-    let active: Vec<Value> = store
-        .list_active_sessions()
-        .into_iter()
-        .map(Value::Object)
-        .collect();
-    let manual_apply = find_pending_manual_apply(server.as_ref(), &active);
+    let active = store.list_active_sessions();
+    let self_cmd = self_cmd(io);
+    let refused = active
+        .iter()
+        .find_map(|s| refused_event_action(s, &self_cmd));
+    let active: Vec<Value> = active.into_iter().map(Value::Object).collect();
+    let manual_apply = find_pending_manual_apply(server.as_ref());
     let sessions: Vec<Value> = server
         .as_ref()
         .and_then(|s| s.get("activeSessions"))
@@ -91,8 +92,9 @@ fn status_cli(io: &mut Io) -> i32 {
     let hint = recovery_hint(
         server.is_some(),
         manual_apply.as_ref(),
+        refused,
         render_failure.as_ref(),
-        &self_cmd(io),
+        &self_cmd,
         &cwd,
     );
     let payload = json!({
@@ -108,12 +110,16 @@ fn status_cli(io: &mut Io) -> i32 {
 fn recovery_hint(
     server_up: bool,
     manual_apply: Option<&Value>,
+    refused: Option<String>,
     render_failure: Option<&Value>,
     self_cmd: &str,
     cwd: &str,
 ) -> Value {
     if let Some(m) = manual_apply {
         return Value::String(manual_apply_resume_hint(m.as_object(), self_cmd, cwd));
+    }
+    if let Some(r) = refused {
+        return Value::String(r);
     }
     if let Some(r) = render_failure {
         return mount_failure_action(r.as_object(), self_cmd)
@@ -129,20 +135,12 @@ fn recovery_hint(
     ))
 }
 
-fn find_pending_manual_apply(server: Option<&Value>, active: &[Value]) -> Option<Value> {
-    if let Some(events) = server
+/// Only the running server has one: it never journals this event, so one in a journal is not its own (impeccable#91).
+fn find_pending_manual_apply(server: Option<&Value>) -> Option<Value> {
+    server
         .and_then(|s| s.get("pendingEvents"))
-        .and_then(|p| p.as_array())
-    {
-        if let Some(e) = events
-            .iter()
-            .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("manual_edit_apply"))
-        {
-            return Some(e.clone());
-        }
-    }
-    active
+        .and_then(|p| p.as_array())?
         .iter()
-        .map(|s| s.get("pendingEvent").cloned().unwrap_or(Value::Null))
         .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("manual_edit_apply"))
+        .cloned()
 }

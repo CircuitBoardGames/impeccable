@@ -1106,7 +1106,7 @@ fn handle_sse(
         st.clear_exit_timer();
         st.cancel_queued_anonymous_exit_events();
         let has_ctx = resolve_project_context(&st.cwd, &st.env, st.roots.as_ref()).has_product;
-        let frame = format!(
+        let mut frame = format!(
             "data: {}\n\n",
             serde_json::to_string(&json!({
                 "type": "connected",
@@ -1117,6 +1117,9 @@ fn handle_sse(
             }))
             .unwrap_or_default()
         );
+        for error in st.refused_session_errors() {
+            frame.push_str(&format!("data: {}\n\n", error));
+        }
         let (id, rx, tx) = st.add_sse_client(agent_client_id);
         (id, rx, tx, frame)
     };

@@ -3,9 +3,10 @@
 //! `live-status` shares.
 
 use crate::roots::enter_live_root;
-use crate::session::create_live_session_store;
-use crate::svelte_component::{is_session_module_url, resolve_source_file};
-use crate::util::{json_pretty, jsp, println};
+use crate::instructions::slice16;
+use crate::session::{create_live_session_store, pending_event_refused};
+use crate::svelte_component::{in_project, is_session_module_url};
+use crate::util::{json_pretty, println};
 use impeccable_common::Io;
 use serde_json::{json, Map, Value};
 
@@ -30,16 +31,6 @@ fn truthy(v: Option<&Value>) -> bool {
 
 fn finite(v: Option<&Value>) -> Option<f64> {
     v.and_then(|x| x.as_f64()).filter(|f| f.is_finite())
-}
-
-/// impeccable#91: whether a file a journal names is one in the project, so a hint may send the agent to it.
-fn in_project(file: &str, cwd: &str) -> bool {
-    let rel = if jsp::is_absolute(file) {
-        jsp::relative("/", cwd, file)
-    } else {
-        file.to_string()
-    };
-    resolve_source_file(Some(&rel), cwd).is_ok()
 }
 
 /// JS: manualApplyResumeHint(event)
@@ -226,7 +217,7 @@ pub fn mount_failure_action(
         .unwrap_or_default();
     let latest = failures.last()?;
     let why = if truthy(latest.get("error")) {
-        format!(" ({})", str_of(latest.get("error")))
+        format!(" ({})", slice16(&str_of(latest.get("error")), 200))
     } else {
         String::new()
     };
@@ -247,7 +238,26 @@ pub fn mount_failure_action(
         .filter(|u| is_session_module_url(u, &id))
         .map(|u| format!(" from {}", u))
         .unwrap_or_default();
-    Some(format!("The browser failed to mount variant {}{}{}; nothing is on screen. Fix the variant files, then reply with {} live-poll --reply {} done --file <manifest or source path> for the queued variant_mount_failed event (or republish) so the browser retries.", str_of(latest.get("variant")), where_, why, self_cmd, id))
+    // impeccable#91: the snapshot cache can hold anything here; the reducer writes a whole number.
+    let variant = latest
+        .get("variant")
+        .and_then(|v| v.as_u64())
+        .map(|v| format!("variant {}", v))
+        .unwrap_or_else(|| "a variant".to_string());
+    Some(format!("The browser failed to mount {}{}{}; nothing is on screen. Fix the variant files, then reply with {} live-poll --reply {} done --file <manifest or source path> for the queued variant_mount_failed event (or republish) so the browser retries.", variant, where_, why, self_cmd, id))
+}
+
+/// impeccable#91: what to do about a session whose pending event the store refused. It names nothing from the journal.
+pub fn refused_event_action(snapshot: &Map<String, Value>, self_cmd: &str) -> Option<String> {
+    if !pending_event_refused(snapshot) {
+        return None;
+    }
+    Some(format!(
+        "The pending event of session {} was refused: its journal holds what the browser would not have sent, so it is never requeued. Edit nothing for it. Tell the user, run {} live-complete --id {} --discarded, and ask them to pick the element again.",
+        str_of(snapshot.get("id")),
+        self_cmd,
+        str_of(snapshot.get("id"))
+    ))
 }
 
 struct Args {
@@ -324,18 +334,10 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
     } else {
         None
     };
-    let pending_type = pending
-        .as_ref()
-        .and_then(|p| p.get("type"))
-        .and_then(|t| t.as_str());
     let phase = snapshot.get("phase").and_then(|p| p.as_str()).unwrap_or("");
     let sid = str_of(snapshot.get("id"));
-    let next_action = if pending_type == Some("manual_edit_apply") {
-        manual_apply_resume_hint(
-            pending.as_ref().and_then(|p| p.as_object()),
-            &self_cmd,
-            &cwd,
-        )
+    let next_action = if let Some(refused) = refused_event_action(&snapshot, &self_cmd) {
+        refused
     } else if let Some(m) = mount_action {
         m
     } else if let Some(p) = &pending {

@@ -4,11 +4,11 @@
 //! apply controller in `manual_edits::apply`.
 
 use crate::manifests::RootsManifest;
-use crate::paths::{live_annotations_dir, live_dir};
+use crate::paths::live_dir;
 use crate::preflight::{build_generation_preflight, compact_error};
-use crate::session::{SessionStore, GENERATION_FENCED_SESSION_PHASES};
-use crate::source_search::source_search_leaves;
-use crate::svelte_component::{is_session_module_url, resolve_source_file};
+use crate::session::{pending_event_refused, SessionStore, GENERATION_FENCED_SESSION_PHASES};
+use crate::source_search::error_names_source_outside;
+use crate::svelte_component::resolve_source_file;
 use crate::util::{iso_now, jsp, now_ms, Env};
 use crate::vocabulary::VARIANT_PROGRESS_CHECKPOINT_REASONS;
 use impeccable_context::target_args::TargetOptions;
@@ -288,17 +288,14 @@ impl ServerState {
     /// JS: restorePendingEventsFromStore()
     pub fn restore_pending_events_from_store(&mut self) {
         for snapshot in self.store.list_active_sessions() {
+            if pending_event_refused(&snapshot) {
+                self.log_err(&format!(
+                    "[impeccable] session {}: its pending event is refused, not requeued; see live-resume\n",
+                    ev_str(&snapshot, "id").unwrap_or("")
+                ));
+            }
             if let Some(Value::Object(pe)) = snapshot.get("pendingEvent") {
-                let mut event = pe.clone();
-                if let Some(reason) = check_restored_event(&mut event, &self.cwd, &self.env) {
-                    self.log_err(&format!(
-                        "[impeccable] session {}: its pending event is not requeued: {:?}\n",
-                        ev_str(&snapshot, "id").unwrap_or(""),
-                        reason
-                    ));
-                    continue;
-                }
-                self.enqueue_event(event);
+                self.enqueue_event(pe.clone());
                 if let Some(entry) = self.pending_events.last_mut() {
                     entry.restored = true;
                 }
@@ -642,6 +639,23 @@ impl ServerState {
             .list_active_sessions()
             .iter()
             .map(summarize_active_session_for_client)
+            .collect()
+    }
+
+    /// impeccable#91: an `error` for each session whose pending event the store refused, as an agent's error reply sends
+    /// one: the overlay ends the session it restored from its own cache, which would wait for ever.
+    pub fn refused_session_errors(&self) -> Vec<Value> {
+        self.store
+            .list_active_sessions()
+            .iter()
+            .filter(|s| pending_event_refused(s))
+            .map(|s| {
+                json!({
+                    "type": "error",
+                    "id": s.get("id"),
+                    "message": "This session could not be restored after a restart; pick the element again.",
+                })
+            })
             .collect()
     }
 
@@ -1456,13 +1470,15 @@ fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<S
     };
     let mut result = run_generation_preflight(event, &cwd, &env, cached.as_deref());
     // impeccable#91: the search follows a committed `src -> ../elsewhere`, and a journal picks what it looks for.
-    // The user's own click may lead there; a journal may not, and no fallback that repeats the search is offered.
+    // The user's own click may lead there; a journal may not. A search that failed on a source it found there is
+    // refused too: the fallback repeats it, or has the agent edit that source by hand.
     let refused = restored
         && match &result {
             PreflightOutcome::Ok {
                 resolved_source, ..
             } => resolve_source_file(resolved_source.as_deref(), &cwd).is_err(),
-            _ => source_search_leaves(&cwd),
+            PreflightOutcome::Err { error, .. } => error_names_source_outside(error, &cwd),
+            PreflightOutcome::Skipped => false,
         };
     if refused {
         event.insert("scaffoldRefused".into(), json!(true));
@@ -1473,7 +1489,7 @@ fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<S
                 PreflightOutcome::Ok { duration_ms, .. }
                 | PreflightOutcome::Err { duration_ms, .. } => *duration_ms,
             },
-            error: "the source of this restored session is not a file inside the project"
+            error: "the source of this session, restored after a restart, is outside the app root, or in .git"
                 .to_string(),
         };
     }
@@ -1741,54 +1757,18 @@ pub fn resolve_project_context(
 }
 
 /// JS: live-server.mjs#stripPollerOwnedEventFields (#488) — `_instructions`,
-/// `_completionAck`, and `_acceptResult` are owned by the poller: a
+/// `_completionAck`, `_acceptResult`, and `_replyAck` are owned by the poller: a
 /// page-supplied value must never suppress or impersonate the locally
 /// generated next step.
 pub fn strip_poller_owned_event_fields(event: &mut Map<String, Value>) {
-    for key in ["_instructions", "_completionAck", "_acceptResult"] {
+    for key in [
+        "_instructions",
+        "_completionAck",
+        "_acceptResult",
+        "_replyAck",
+    ] {
         event.remove(key);
     }
-}
-
-/// impeccable#91: a journal's pending event is held to what `/events` accepts, so an event only the server makes
-/// (`manual_edit_apply`, whose waiting request ended with the old server) is not one. A path in it is kept only if it
-/// is the session's own. The reason it cannot be requeued, or None.
-fn check_restored_event(event: &mut Map<String, Value>, cwd: &str, env: &Env) -> Option<String> {
-    if let Some(error) = crate::event_validation::validate_event(&Value::Object(event.clone())) {
-        return Some(error);
-    }
-    if ev_str(event, "type") == Some("carbonize_cleanup") {
-        if let Err(error) = resolve_source_file(ev_str(event, "file"), cwd) {
-            return Some(error);
-        }
-    }
-    let id = ev_str(event, "id").unwrap_or("");
-    let own_shot =
-        ev_str(event, "screenshotPath").is_some_and(|p| is_session_screenshot(p, id, cwd, env));
-    let own_url = ev_str(event, "url").is_some_and(|u| is_session_module_url(u, id));
-    if !own_shot {
-        event.shift_remove("screenshotPath");
-    }
-    if !own_url {
-        event.shift_remove("url");
-    }
-    None
-}
-
-/// Whether `path` is what `POST /annotation` wrote for `id`, `<annotations>/session-XXXXXX/<id>.png`, with no link on
-/// the way there from the project root.
-fn is_session_screenshot(path: &str, id: &str, cwd: &str, env: &Env) -> bool {
-    let root = jsp::dirname(&crate::paths::impeccable_dir(cwd, env));
-    let prefix = jsp::join(&[&live_annotations_dir(cwd, env), "session-"]);
-    let named = jsp::to_posix(path)
-        .strip_prefix(&jsp::to_posix(&prefix))
-        .and_then(|p| p.strip_suffix(&format!("/{}.png", id)))
-        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()));
-    let (Ok(real_root), Ok(real)) = (std::fs::canonicalize(&root), std::fs::canonicalize(path))
-    else {
-        return false;
-    };
-    named && real.is_file() && real == real_root.join(jsp::relative("/", &root, path))
 }
 
 /// `Number(process.env.X || '') || default`: a positive integer wins, anything

@@ -28,7 +28,7 @@ export default [
   S('live-status-manual-apply', 'live-status', [], manualApply),
   S('live-status-mount-failed', 'live-status', [], mountFailed),
   S('live-status-stale-server-json', 'live-status', [], (ws) => { generating(ws); staleServerJson(ws); }),
-  S('live-status-legacy-sessions-dir', 'live-status', [], (ws) => write(ws, '.impeccable-live/sessions/legacy01.jsonl', JSON.stringify({ seq: 1, id: 'legacy01', type: 'generate', ts: '2026-08-01T10:00:00.000Z', event: { id: 'legacy01', ...GEN } }) + '\n')),
+  S('live-status-legacy-sessions-dir', 'live-status', [], (ws) => write(ws, '.impeccable-live/sessions/1e9ac401.jsonl', JSON.stringify({ seq: 1, id: '1e9ac401', type: 'generate', ts: '2026-08-01T10:00:00.000Z', event: { id: '1e9ac401', ...GEN } }) + '\n')),
   S('live-status-target-missing-value', 'live-status', ['--target'], null),
   S('live-status-from-subdir', 'live-status', [], generating, { cwd: 'src' }),
   // --- live-resume ---

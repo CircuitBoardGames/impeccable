@@ -77,7 +77,7 @@ The append-only journal under `.impeccable/live/sessions/` is canonical durable 
 {{scripts_path}}/impeccable live-complete --id SESSION_ID # canonical manual final acknowledgement after verified cleanup
 ```
 
-Server restart rule: start `impeccable live-server` again, then poll; startup requeues unacknowledged events, so never ask the user to click Go again unless `impeccable live-resume` says no active session exists.
+Server restart rule: start `impeccable live-server` again, then poll; startup requeues unacknowledged events, so never ask the user to click Go again unless `impeccable live-resume` says no active session exists, or that the session's pending event was refused (its journal holds what the browser would not have sent); then follow its `nextAction`.
 
 ## Handle `generate`
 
