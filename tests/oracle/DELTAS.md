@@ -174,3 +174,4 @@ journal is not handed to the agent. The staged id of `live-status-legacy-session
 
 - Moved: `live-resume-manual-apply`, `live-status-manual-apply`: phase `agent_error`, no pending event, a `pending_event_refused` diagnostic, and the refusal as the next step.
 - Moved: `live-resume-mount-failed`, `live-status-mount-failed`: a module is named from `node_modules/` on.
+- Moved: `live-daemon-server-status-poll-complete`: the polled event is one read from a journal, and says `"restored":true`.
