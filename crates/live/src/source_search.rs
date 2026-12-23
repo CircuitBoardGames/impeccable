@@ -224,7 +224,8 @@ pub fn find_source_file(
 /// impeccable#97: whether a search may start at `dir`, one of its named folders, its links followed. A monorepo has
 /// `components -> ../packages/ui`; a checkout can also commit `src -> ../other-project`, and give its own page the ids
 /// of a page there, so that a click on the one names the other's file. The folder must end up in the project, or in the
-/// git repository the project is in, and not under `.git/`. Below these folders the searches follow no link.
+/// git repository the project is in, and not under `.git/`. Below these folders the searches follow no link. A project
+/// with no `.git` of its own, inside a repository (an archive unpacked in a home folder that is one), counts as part of it.
 pub fn may_search(dir: &str, cwd: &str) -> bool {
     let (Ok(root), Ok(real)) = (std::fs::canonicalize(cwd), std::fs::canonicalize(dir)) else {
         return false;
@@ -247,6 +248,25 @@ pub fn may_search(dir: &str, cwd: &str) -> bool {
         !rel.components()
             .any(|c| crate::svelte_component::is_git_name(c.as_os_str()))
     })
+}
+
+/// What an answer that found nothing adds: a skipped folder looks like the project's source, and the agent goes on to look
+/// by hand. The names are of the list above, not the checkout's.
+pub fn skipped_folders_hint(cwd: &str) -> String {
+    let skipped: Vec<&str> = SOURCE_SEARCH_DIRS
+        .into_iter()
+        .filter(|dir| {
+            let dir = jsp::join(&[cwd, dir]);
+            exists(&dir) && !may_search(&dir, cwd)
+        })
+        .collect();
+    if skipped.is_empty() {
+        return String::new();
+    }
+    format!(
+        " Not searched, because it is a link that leaves this git repository: {}. Edit nothing there, and tell the user if the element may be there.",
+        skipped.join(", ")
+    )
 }
 
 /// impeccable#91: whether the search above can leave the project. It follows a link only at one of the directories it
@@ -333,15 +353,18 @@ mod link_tests {
     fn a_search_folder_may_lead_only_to_the_project_or_its_own_repository() {
         let dirs = [
             "mono/.git/hooks", "mono/app/.impeccable", "mono/app/web", "mono/packages/ui", "mono/vendored/.git", "mono/vendored/ui",
-            "mono/Mono.git", "other/.git", "other/src", "plain/app/web", "plain/beside",
+            "mono/Mono.git", "mono/submodule/ui", "other/.git", "other/src", "plain/app/web", "plain/beside",
         ];
         let tmp = tree("may", &dirs);
+        // A submodule, or a linked worktree, has a file there.
+        std::fs::write(tmp.join("mono/submodule/.git"), "gitdir: ../.git/modules/submodule\n").unwrap();
         for (app, target, may) in [
             ("mono/app", "web", true),
             ("mono/app", "..", true),
             ("mono/app", "../packages/ui", true),
             ("mono/app", "../Mono.git", true),
             ("mono/app", "../vendored/ui", false),
+            ("mono/app", "../submodule/ui", false),
             ("mono/app", "../../other/src", false),
             ("mono/app", "../..", false),
             ("mono/app", "../.git/hooks", false),

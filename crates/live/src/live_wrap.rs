@@ -5,7 +5,7 @@
 use crate::inject::resolve_source_traits;
 use crate::pending_edits::read_buffer;
 use crate::roots::enter_live_root;
-use crate::source_search::is_generated_file;
+use crate::source_search::{is_generated_file, skipped_folders_hint};
 use crate::svelte_component::{
     file_leaves_project,
     build_svelte_component_css_authoring, scaffold_svelte_component_session,
@@ -158,7 +158,7 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
                             "error": "element_not_in_source",
                             "fallback": "agent-driven",
                             "generatedMatch": jsp::relative("/", &cwd, &hit),
-                            "hint": "Element found only in a generated file. See \"Handle fallback\" in live.md.",
+                            "hint": format!("Element found only in a generated file. See \"Handle fallback\" in live.md.{}", skipped_folders_hint(&cwd)),
                         })),
                     );
                 } else {
@@ -167,7 +167,7 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
                         &json_compact(&json!({
                             "error": "element_not_found",
                             "fallback": "agent-driven",
-                            "hint": "Element not found in any project file. It may be runtime-injected (JS component, etc.). See \"Handle fallback\" in live.md.",
+                            "hint": format!("Element not found in any project file. It may be runtime-injected (JS component, etc.). See \"Handle fallback\" in live.md.{}", skipped_folders_hint(&cwd)),
                         })),
                     );
                 }

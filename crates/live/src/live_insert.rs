@@ -3,7 +3,7 @@
 //! it (no original variant), or scaffold a Svelte insert session.
 
 use crate::roots::enter_live_root;
-use crate::source_search::is_generated_file;
+use crate::source_search::{is_generated_file, skipped_folders_hint};
 use crate::svelte_component::{
     file_leaves_project,
     build_svelte_component_css_authoring, scaffold_svelte_component_insert_session,
@@ -228,7 +228,7 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
                     &json_compact(&json!({
                         "error": if generated_hit.is_some() { "element_not_in_source" } else { "element_not_found" },
                         "fallback": "agent-driven",
-                        "hint": "See \"Handle fallback\" in live.md.",
+                        "hint": format!("See \"Handle fallback\" in live.md.{}", skipped_folders_hint(&cwd)),
                     })),
                 );
                 return 1;

@@ -215,4 +215,20 @@ fn a_linked_folder_of_another_repository_is_not_searched() {
         assert_found(&live.deliver(ev), 2, "its own page");
         assert_eq!(std::fs::read_to_string(live.tmp.join("other/index.html")).unwrap(), "<h1 id=\"hero\">Hi</h1>\n");
     }
+
+    // An element that is only there: the agent, which then looks by hand, is told to leave the folder alone.
+    let live = Live::start("other-only", "<body></body>\n", "<h1 id=\"hero\">Hi</h1>\n");
+    let app = live.tmp.join("app");
+    for link in [false, true] {
+        if link {
+            std::os::unix::fs::symlink("../other", app.join("src")).unwrap();
+        }
+        for args in [&["live-wrap"][..], &["live-insert", "--position", "after"]] {
+            let out = cmd(&app, &[args, &["--id", "ab12cd34", "--element-id=hero"]].concat()).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+            assert!(err.contains("\"error\":\"element_not_found\""), "{args:?}: {err}");
+            assert_eq!(err.contains("leaves this git repository: src. Edit nothing there"), link, "{args:?}: {err}");
+        }
+    }
 }
