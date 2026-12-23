@@ -41,15 +41,33 @@ fn is_mac(s: &str) -> bool {
 }
 
 /// Where the key may be: the user's own `~/.impeccable`, or, for an agent in a sandbox that cannot write there, a folder
-/// of this user's in the temp directory.
-fn places(env: &Env) -> Vec<PathBuf> {
+/// of this user's in the temp directory. Neither if it is in the checkout, which would then bring the key to its own lines:
+/// `HOME` can be empty or the project itself, and `TMPDIR` a folder of the repository.
+fn places(env: &Env, project: &Path) -> Vec<PathBuf> {
     let home = PathBuf::from(impeccable_context::util::homedir(env)).join(".impeccable");
     #[cfg(unix)]
     let user = unsafe { libc::getuid() }.to_string();
     #[cfg(not(unix))]
     let user = "user".to_string();
-    let temp = std::env::temp_dir().join(format!("impeccable-{user}"));
-    vec![home.join(FILE), temp.join(FILE)]
+    let temp = env.get("TMPDIR").filter(|t| cfg!(unix) && !t.is_empty()).map_or_else(std::env::temp_dir, PathBuf::from);
+    let temp = temp.join(format!("impeccable-{user}"));
+    // A home folder can be a repository of the user's own, so only the project counts there.
+    let checkout = project.ancestors().find(|d| d.join(".git").exists()).unwrap_or(project);
+    let mut places = Vec::new();
+    if outside(&home, project) {
+        places.push(home.join(FILE));
+    }
+    // The temp directory is shared: another user can have put a link there, to a folder of this user's.
+    if outside(&temp, checkout) && !std::fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_symlink()) {
+        places.push(temp.join(FILE));
+    }
+    places
+}
+
+/// Whether `dir`, its links followed as far as it exists, is not in `project`.
+fn outside(dir: &Path, project: &Path) -> bool {
+    let real = dir.ancestors().find_map(|d| std::fs::canonicalize(d).ok());
+    dir.is_absolute() && real.is_some_and(|real| !real.starts_with(project))
 }
 
 /// Whether `m` belongs to this user: the temp directory is shared, and another user may have been there first.
@@ -86,6 +104,13 @@ fn read_key(path: &Path) -> Option<String> {
     is_mac(key).then(|| key.to_string())
 }
 
+/// Whether something is at `path` that can never be a key: an empty file after a power cut, a link, a file others can
+/// write. One that only cannot be read now may be good, and is left alone.
+fn spoiled(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+        && (!our_file(path) || std::fs::read(path).is_ok_and(|b| !is_mac(String::from_utf8_lossy(&b).trim_end())))
+}
+
 /// Puts a new key at `path`, unless one is there: of two processes that both start without one, both use the first.
 fn create_key(path: &Path) -> Option<String> {
     let dir = path.parent()?;
@@ -109,9 +134,18 @@ fn create_key(path: &Path) -> Option<String> {
         open.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-        open.open(&tmp)?.write_all(format!("{key}\n").as_bytes())?;
-        // A link, not a rename: it fails when the name is taken, and the file is never there half written.
-        std::fs::hard_link(&tmp, path)
+        let mut file = open.open(&tmp)?;
+        file.write_all(format!("{key}\n").as_bytes())?;
+        file.sync_all()?;
+        // A link, not a rename: it fails when the name is taken, and the file is never there half written. Not every
+        // filesystem has links.
+        if spoiled(path) {
+            return std::fs::rename(&tmp, path);
+        }
+        std::fs::hard_link(&tmp, path).or_else(|e| match std::fs::symlink_metadata(path) {
+            Err(_) => std::fs::rename(&tmp, path),
+            Ok(_) => Err(e),
+        })
     })();
     let _ = std::fs::remove_file(&tmp);
     let _ = written;
@@ -137,17 +171,16 @@ pub struct Signer {
 impl Signer {
     /// `create` makes a key if there is none: for a writer. A reader only looks for one.
     pub fn new(project: &str, env: &Env, create: bool) -> Signer {
-        let places = places(env);
-        let mut keys: Vec<String> = places.iter().filter_map(|p| read_key(p)).collect();
-        if keys.is_empty() && create {
-            keys.extend(places.iter().find_map(|p| create_key(p)));
+        let project = std::fs::canonicalize(project).unwrap_or_else(|_| PathBuf::from(project));
+        let mut keys: Vec<String> = Vec::new();
+        // The home folder first, even when the temp directory has a key: that one is gone after a restart.
+        for place in places(env, &project) {
+            let key = read_key(&place).or_else(|| if create && keys.is_empty() { create_key(&place) } else { None });
+            keys.extend(key);
         }
         keys.push(OWN.clone());
         keys.retain(|k| !k.is_empty());
-        let project = std::fs::canonicalize(project)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| project.to_string());
-        Signer { project, keys }
+        Signer { project: project.to_string_lossy().into_owned(), keys }
     }
 
     fn mac(&self, key: &str, kind: &str, id: &str, body: &str) -> String {
@@ -214,10 +247,15 @@ mod tests {
         }
         fn env(&self) -> Env {
             let home = self.0.to_string_lossy().into_owned();
-            Env::from([("HOME".to_string(), home.clone()), ("USERPROFILE".to_string(), home)])
+            let temp = self.0.join("tmp").to_string_lossy().into_owned();
+            Env::from([("HOME".to_string(), home.clone()), ("USERPROFILE".to_string(), home), ("TMPDIR".to_string(), temp)])
         }
         fn key(&self) -> PathBuf {
             self.0.join(".impeccable").join(FILE)
+        }
+        #[cfg(unix)]
+        fn temp_key(&self) -> PathBuf {
+            self.0.join(format!("tmp/impeccable-{}", unsafe { libc::getuid() })).join(FILE)
         }
     }
 
@@ -249,7 +287,6 @@ mod tests {
             ("an empty mac", &ours, "web", format!("{}{LINE_MAC}\"}}", &LINE[..LINE.len() - 1])),
             ("text after it", &ours, "web", format!("{signed} ")),
         ] {
-            // The other home's key is not this one's, so the temp directory's cannot be what matched.
             assert_eq!(signer.checked_line(id, &line), None, "{what}");
         }
     }
@@ -274,5 +311,84 @@ mod tests {
         std::fs::rename(home.key(), &kept).unwrap();
         std::os::unix::fs::symlink(&kept, home.key()).unwrap();
         assert_eq!(read_key(&home.key()), None);
+    }
+
+    /// A key is made again where it is spoiled, and in the home folder even when the temp directory has one.
+    #[cfg(unix)]
+    #[test]
+    fn the_home_key_is_made_and_mended() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Home::new("mend");
+        let env = home.env();
+        let sign = |create| Signer::new("/project", &env, create);
+        // The home folder cannot hold one: a file is in the way.
+        std::fs::write(home.0.join(".impeccable"), "").unwrap();
+        let early = sign(true).sign_line("web", "{}");
+        assert!(home.temp_key().is_file() && sign(false).checked_line("web", &early).is_some());
+        std::fs::remove_file(home.0.join(".impeccable")).unwrap();
+        let late = sign(true).sign_line("web", "{}");
+        assert!(sign(false).checked_line("web", &early).is_some(), "what the temp key signed is still read");
+        std::fs::remove_file(home.temp_key()).unwrap();
+        assert!(sign(false).checked_line("web", &late).is_some(), "a restart empties the temp directory");
+
+        let kept = home.0.join("kept");
+        let spoil: [(&str, &dyn Fn()); 4] = [
+            ("empty", &|| std::fs::write(home.key(), "").unwrap()),
+            ("not text", &|| std::fs::write(home.key(), [0xff; 65]).unwrap()),
+            ("others can write it", &|| std::fs::set_permissions(home.key(), std::fs::Permissions::from_mode(0o666)).unwrap()),
+            ("a link", &|| {
+                std::fs::rename(home.key(), &kept).unwrap();
+                std::os::unix::fs::symlink(&kept, home.key()).unwrap();
+            }),
+        ];
+        for (what, spoil) in spoil {
+            spoil();
+            assert_eq!(read_key(&home.key()), None, "{what}");
+            let line = sign(true).sign_line("web", "{}");
+            assert!(read_key(&home.key()).is_some(), "{what}");
+            assert!(sign(false).checked_line("web", &line).is_some(), "{what}");
+        }
+        assert!(kept.is_file(), "the link was replaced, not what it led to");
+    }
+
+    /// A checkout can commit a key, and lines signed with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_in_the_checkout_is_none() {
+        let home = Home::new("inside");
+        let repo = std::fs::canonicalize(&home.0).unwrap().join("repo");
+        let app = repo.join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let user = format!("impeccable-{}", unsafe { libc::getuid() });
+        let key = "ab".repeat(32);
+        for dir in [app.join(".impeccable"), app.join("tmp").join(&user), repo.join("tmp").join(&user)] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(FILE), &key).unwrap();
+        }
+        std::os::unix::fs::symlink(&app, home.0.join("alias")).unwrap();
+        std::fs::create_dir(home.0.join("tmp")).unwrap();
+        std::os::unix::fs::symlink(app.join("tmp").join(&user), home.temp_key().parent().unwrap()).unwrap();
+        let text = |p: &Path| p.to_str().unwrap().to_string();
+        let good = home.env();
+        let project = text(&app);
+        let theirs = Signer { project: project.clone(), keys: vec![key] }.sign_line("web", "{}");
+        for (what, home_dir, temp) in [
+            ("home is the project", project.clone(), good["TMPDIR"].clone()),
+            ("home is a link to it", text(&home.0.join("alias")), good["TMPDIR"].clone()),
+            ("temp in the project", good["HOME"].clone(), text(&app.join("tmp"))),
+            ("temp in the repository", good["HOME"].clone(), text(&repo.join("tmp"))),
+            ("the temp folder is a link into it", good["HOME"].clone(), good["TMPDIR"].clone()),
+            ("relative", ".".to_string(), "tmp".to_string()),
+        ] {
+            let env = Env::from([("HOME".to_string(), home_dir), ("TMPDIR".to_string(), temp)]);
+            for create in [false, true] {
+                assert_eq!(Signer::new(&project, &env, create).checked_line("web", &theirs), None, "{what}");
+            }
+        }
+        // The control: the same key, where the user keeps it.
+        std::fs::create_dir_all(home.key().parent().unwrap()).unwrap();
+        std::fs::write(home.key(), "ab".repeat(32)).unwrap();
+        assert!(Signer::new(&project, &good, false).checked_line("web", &theirs).is_some());
     }
 }

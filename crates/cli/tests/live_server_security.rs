@@ -76,6 +76,7 @@ fn free_port() -> u16 {
 fn live_server_source_ignores_and_poller_fields() {
     let dir = std::env::temp_dir().join(format!("impeccable-live-sec-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir.with_extension("home"));
     std::fs::create_dir_all(dir.join("prototype")).unwrap();
     let dir = std::fs::canonicalize(&dir).unwrap();
     std::fs::write(dir.join("prototype/index.html"), "<h1>page</h1>\n").unwrap();
@@ -95,7 +96,7 @@ fn live_server_source_ignores_and_poller_fields() {
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
         .args(["live-server", &format!("--port={}", port)])
         .current_dir(&dir)
-        .env("HOME", dir.join("home"))
+        .env("HOME", dir.with_extension("home"))
         .env("IMPECCABLE_LIVE_COPY_AGENT", "off")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -185,5 +186,6 @@ fn live_server_source_ignores_and_poller_fields() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir.with_extension("home"));
     result.expect("live-server security scenario");
 }

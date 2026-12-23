@@ -135,8 +135,7 @@ export function normalize(text, { ws, home = os.homedir() }) {
   // Audit entries record the rendered message length, which includes that command's path.
   out = out.replace(/"chars":\s*\d+/g, '"chars": <N>');
   // The MAC of a journal line or a snapshot covers the workspace's path and the key: another one in every run.
-  // Its length is always the same, so `__journalBytes` still counts it: 73 bytes a line more than the journal shown here.
-  out = out.replace(/,\s*"(?:mac|__mac)":\s*"[0-9a-f]{64}"/g, '');
+  out = out.replace(/("(?:mac|__mac)":\s*")[0-9a-f]{64}"/g, '$1<MAC>"');
   // The binary's own path: it may sit under $HOME or the repo.
   if (process.env.IMPECCABLE_BIN) {
     const bin = process.env.IMPECCABLE_BIN;
@@ -262,10 +261,15 @@ export function caseRunsHere(c, platform = process.platform) {
   return !Array.isArray(c.platforms) || c.platforms.includes(platform);
 }
 
+/** The home folder of a case: beside the workspace, because the engine takes no key from inside a project (impeccable#95). */
+export function homeOf(ws) {
+  return `${fs.realpathSync(ws)}-home`;
+}
+
 export function runCase(c, { impl = 'js', bin = process.env.IMPECCABLE_BIN } = {}) {
   const ws = stageWorkspace(c.workspace);
   try {
-    const isolatedHome = path.join(ws, '.oracle-home');
+    const isolatedHome = homeOf(ws);
     if (c.isolateHome !== false) fs.mkdirSync(isolatedHome, { recursive: true });
     if (typeof c.setup === 'function') c.setup(ws);
     const steps = c.steps || [c];
@@ -304,6 +308,7 @@ export function runCase(c, { impl = 'js', bin = process.env.IMPECCABLE_BIN } = {
     if (c.steps) return { steps: results.map(norm), files: filesNorm, ...daemonOut };
     return { ...norm(results[0]), files: filesNorm, ...daemonOut };
   } finally {
+    fs.rmSync(homeOf(ws), { recursive: true, force: true });
     fs.rmSync(ws, { recursive: true, force: true });
   }
 }

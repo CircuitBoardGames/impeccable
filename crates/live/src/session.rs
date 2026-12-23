@@ -176,6 +176,23 @@ impl SessionStore {
         Ok(None)
     }
 
+    /// The snapshot cache of `id`, if it is this machine's and of the journal as it is now. The journal is then not read:
+    /// an open session grows by a line with every change of a slider.
+    fn cached(&self, id: &str) -> Option<(Map<String, Value>, i64)> {
+        // The cache lives in the primary store only.
+        let size = self.root_ok().then(|| file_size(&journal_path(&self.root_dir, id).ok()?)).flatten()?;
+        read_snapshot_file(&snapshot_path(&self.root_dir, id).ok()?, id, size, &self.signer(false))
+    }
+
+    /// Whether `id` has a journal and none of it is this machine's (impeccable#95): of a checkout, of an older version, of a
+    /// project since moved, or of a process that has another key.
+    fn refused(&self, id: &str) -> bool {
+        let there = [(self.root_ok(), &self.root_dir), (self.legacy_ok(), &self.legacy_root_dir)]
+            .into_iter()
+            .any(|(ok, root)| ok && journal_path(root, id).is_ok_and(|p| file_size(&p).is_some_and(|n| n > 0)));
+        there && !self.has(id)
+    }
+
     fn signer(&self, create: bool) -> Signer {
         Signer::new(&self.project, &self.env, create)
     }
@@ -215,23 +232,17 @@ impl SessionStore {
         id: &str,
         allow_snapshot_file: bool,
     ) -> Result<DerivedState, String> {
+        if allow_snapshot_file {
+            if let Some((snapshot, next_seq)) = self.cached(id) {
+                return Ok(DerivedState { snapshot, next_seq });
+            }
+        }
         let Some(journal) = self.readable_journal(id)? else {
             return Ok(DerivedState {
                 snapshot: base_snapshot(id),
                 next_seq: 1,
             });
         };
-        // The snapshot cache lives in the primary store only; with only the legacy journal usable, it is not read.
-        if allow_snapshot_file && self.root_ok() {
-            if let Some((snapshot, next_seq)) = read_snapshot_file(
-                &snapshot_path(&self.root_dir, id)?,
-                id,
-                journal.size,
-                &self.signer(false),
-            ) {
-                return Ok(DerivedState { snapshot, next_seq });
-            }
-        }
         let (snapshot, next_seq) = rebuild_snapshot(&journal, id);
         Ok(DerivedState { snapshot, next_seq })
     }
@@ -241,12 +252,13 @@ impl SessionStore {
         id: &str,
         snapshot: &Map<String, Value>,
         next_seq: i64,
+        size: Option<i64>,
     ) -> Result<(), String> {
         if !self.root_ok() {
             return Ok(());
         }
         let sp = snapshot_path(&self.root_dir, id)?;
-        let size = self.readable_journal(id)?.map_or(-1, |j| j.size);
+        let size = size.unwrap_or(-1);
         write_snapshot(&sp, id, snapshot, size, next_seq, &self.signer(true));
         Ok(())
     }
@@ -269,6 +281,13 @@ impl SessionStore {
         }
         let jp = journal_path(&self.root_dir, &id)?;
         let legacy = journal_path(&self.legacy_root_dir, &id)?;
+        // A line added to it would be the only one that is read, and whoever wrote the rest would not read that one: a
+        // `discard` said to be done would leave the session open there.
+        if self.refused(&id) {
+            return Err(format!(
+                "the journal of session {id} was not written here with this machine's key (~/.impeccable/live-journal.key), so the session cannot go on. Start a new one"
+            ));
+        }
         if nothing_at(&jp) && self.legacy_ok() && regular_file(&legacy) {
             let _ = std::fs::create_dir_all(jsp::dirname(&jp));
             let _ = copy_new(&legacy, &jp);
@@ -297,13 +316,13 @@ impl SessionStore {
             let _ = f.write_all(format!("{}\n", line).as_bytes());
         }
         let next = apply_event(&prior.snapshot, &entry);
-        self.persist(&id, &next, prior.next_seq + 1)?;
+        self.persist(&id, &next, prior.next_seq + 1, file_size(&jp))?;
         Ok(next)
     }
 
     /// JS: has(id)
     pub fn has(&self, id: &str) -> bool {
-        !id.is_empty() && matches!(self.readable_journal(id), Ok(Some(_)))
+        !id.is_empty() && (self.cached(id).is_some() || matches!(self.readable_journal(id), Ok(Some(_))))
     }
 
     /// JS: getSnapshot(id, { includeCompleted }); None for terminal sessions
@@ -328,13 +347,13 @@ impl SessionStore {
     /// JS: flush(id)
     pub fn flush(&self, id: &str) -> Result<Map<String, Value>, String> {
         let state = self.read_state(id, false)?;
-        self.persist(id, &state.snapshot, state.next_seq)?;
+        let size = self.readable_journal(id)?.map(|j| j.size);
+        self.persist(id, &state.snapshot, state.next_seq, size)?;
         Ok(state.snapshot)
     }
 
-    /// JS: listActiveSessions(): all `*.jsonl` ids in legacy + primary,
-    /// sorted, non-terminal.
-    pub fn list_active_sessions(&self) -> Vec<Map<String, Value>> {
+    /// All `*.jsonl` ids in legacy + primary, sorted.
+    fn journal_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = Vec::new();
         for (dir, ok) in [
             (&self.legacy_root_dir, self.legacy_ok()),
@@ -358,7 +377,18 @@ impl SessionStore {
             }
         }
         ids.sort();
-        ids.iter()
+        ids
+    }
+
+    /// The sessions there are only journals of that this machine did not write.
+    pub fn refused_sessions(&self) -> Vec<String> {
+        self.journal_ids().into_iter().filter(|id| self.refused(id)).collect()
+    }
+
+    /// JS: listActiveSessions(): the non-terminal ones.
+    pub fn list_active_sessions(&self) -> Vec<Map<String, Value>> {
+        self.journal_ids()
+            .iter()
             .filter(|id| self.has(id))
             .filter_map(|id| self.get_snapshot(id, false).ok().flatten())
             .collect()
@@ -1298,7 +1328,8 @@ mod tests {
         /// The key is in a home folder of the test's own.
         fn env(&self) -> Env {
             let home = self.0.join("home").to_string_lossy().into_owned();
-            Env::from([("HOME".to_string(), home.clone()), ("USERPROFILE".to_string(), home)])
+            let temp = self.0.join("tmp").to_string_lossy().into_owned();
+            Env::from([("HOME".to_string(), home.clone()), ("USERPROFILE".to_string(), home), ("TMPDIR".to_string(), temp)])
         }
         fn signer(&self, dir: &str) -> Signer {
             Signer::new(&self.0.join(dir).to_string_lossy(), &self.env(), true)
@@ -1653,5 +1684,50 @@ mod tests {
         std::fs::write(&journal, p.journal_text("ab12cd34")).unwrap();
         std::fs::write(&cache, p.marked_snapshot("ab12cd34")).unwrap();
         assert_eq!(store.get_snapshot("ab12cd34", true).unwrap().unwrap()["marker"], json!("theirs"));
+    }
+
+    /// impeccable#95: a process with another key, in a sandbox, cannot close a session it cannot read, and says so.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_added_to_a_journal_that_is_not_read() {
+        let p = Proj::new();
+        let store = p.store();
+        store.append_event(&json!({ "type": "steer", "id": "ab12cd34", "message": "calmer" })).unwrap();
+        let journal = p.sessions().join("ab12cd34.jsonl");
+        let before = std::fs::read_to_string(&journal).unwrap();
+        let text = |dir: &str| p.0.join(dir).to_string_lossy().into_owned();
+        let env = Env::from([("HOME".to_string(), text("home2")), ("TMPDIR".to_string(), text("tmp2"))]);
+        let sandbox = create_live_session_store(&p.cwd(), &env, None);
+        assert!(!sandbox.has("ab12cd34") && sandbox.list_active_sessions().is_empty());
+        assert_eq!(sandbox.refused_sessions(), ["ab12cd34"]);
+        let error = sandbox.append_event(&json!({ "type": "discarded", "id": "ab12cd34" })).unwrap_err();
+        assert!(error.contains("ab12cd34"), "{error}");
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), before);
+        // One of its own is no matter.
+        sandbox.append_event(&json!({ "type": "steer", "id": "cafe0123", "message": "bolder" })).unwrap();
+        assert_eq!(sandbox.refused_sessions(), ["ab12cd34"]);
+
+        assert_eq!(store.refused_sessions(), ["cafe0123"]);
+        store.append_event(&json!({ "type": "discarded", "id": "ab12cd34" })).unwrap();
+        assert!(store.list_active_sessions().is_empty());
+    }
+
+    /// An append reads the cache, not the journal, or a long session gets slower with every line.
+    #[cfg(unix)]
+    #[test]
+    fn a_long_session_is_not_read_again_for_every_event() {
+        let p = Proj::new();
+        let store = p.store();
+        store.append_event(&generate("ab12cd34")).unwrap();
+        // Of the same size, and nothing in it verifies: read, it would be no session at all.
+        let journal = p.sessions().join("ab12cd34.jsonl");
+        let size = std::fs::metadata(&journal).unwrap().len() as usize;
+        std::fs::write(&journal, "x".repeat(size - 1) + "\n").unwrap();
+        assert!(store.has("ab12cd34"));
+        store.append_event(&json!({ "type": "agent_phase", "id": "ab12cd34", "phase": "picked_up", "at": 1 })).unwrap();
+        assert_eq!(store.get_snapshot("ab12cd34", true).unwrap().unwrap()["pageUrl"], json!("/"));
+        // Without the cache it is the journal that counts.
+        std::fs::remove_file(p.sessions().join("ab12cd34.snapshot.json")).unwrap();
+        assert!(store.get_snapshot("ab12cd34", true).unwrap().unwrap()["pageUrl"].is_null());
     }
 }

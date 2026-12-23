@@ -225,7 +225,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(String::from))
             .filter(|s| !s.is_empty())
             .collect();
-        let sweep = sweep_inactive_svelte_component_sessions(&active_ids, &cwd);
+        // Nor are those of a session whose journal is not read (impeccable#95) thrown away: its variants may be all that the
+        // user has left of it, after an update or a move of the project.
+        let kept_ids: Vec<String> = active_ids.into_iter().chain(st.store.refused_sessions()).collect();
+        let sweep = sweep_inactive_svelte_component_sessions(&kept_ids, &cwd);
         let removed_n = sweep
             .get("removed")
             .and_then(|v| v.as_array())
@@ -1314,8 +1317,10 @@ fn handle_events_post(
         }
     }
     let missed = st.detect_missed_generation_completion(&msg_obj);
+    let orphaned_discard = ty == "discard" && msg_obj.get("orphaned") == Some(&Value::Bool(true));
     if id_truthy {
-        if let Err(e) = st.store.append_event(&msg) {
+        // The browser lets go of a session this server does not have: that it is not journaled changes nothing.
+        if let Err(e) = st.store.append_event(&msg).map(drop).or_else(|e| if orphaned_discard { Ok(()) } else { Err(e) }) {
             drop(st);
             respond(
                 stream,
@@ -1338,7 +1343,6 @@ fn handle_events_post(
     if ty == "exit" {
         remove_all_svelte_component_sessions(&st.cwd);
     }
-    let orphaned_discard = ty == "discard" && msg_obj.get("orphaned") == Some(&Value::Bool(true));
     if orphaned_discard && id_truthy {
         let _ = st
             .store

@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { REPO_ROOT } from './lib.mjs';
+import { REPO_ROOT, homeOf } from './lib.mjs';
 
 export const LIVE_FILES = ['.impeccable/**', '.gitignore', '.gitfake/**', 'node_modules/.impeccable-live/**'];
 
@@ -42,7 +42,7 @@ export function linkSvelte(ws) {
  * An unsigned one is not read.
  */
 export function signLine(ws, id, line) {
-  const file = path.join(ws, '.oracle-home', '.impeccable', 'live-journal.key');
+  const file = path.join(homeOf(ws), '.impeccable', 'live-journal.key');
   if (!fs.existsSync(file)) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, 'ab'.repeat(32) + '\n', { mode: 0o600 });

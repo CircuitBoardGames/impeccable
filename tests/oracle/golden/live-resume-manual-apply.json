@@ -5,6 +5,6 @@
   "signal": null,
   "files": {
     ".impeccable/live/config.json": "{\n  \"files\": [\"index.html\", \"public/**/*.html\"],\n  \"insertBefore\": \"</body>\",\n  \"commentSyntax\": \"html\"\n}\n",
-    ".impeccable/live/sessions/c0ffee01.jsonl": "{\"seq\":1,\"id\":\"c0ffee01\",\"type\":\"manual_edit_apply\",\"ts\":\"<ISO>\",\"event\":{\"id\":\"c0ffee01\",\"type\":\"manual_edit_apply\",\"pageUrl\":\"/\",\"chunk\":{\"index\":1,\"total\":2,\"opCount\":2,\"totalOpCount\":3},\"batch\":{\"version\":1,\"pageUrl\":\"/\",\"count\":1,\"entries\":[{\"id\":\"e1\",\"pageUrl\":\"/\",\"ops\":[{\"ref\":\"h1\",\"tag\":\"h1\",\"originalText\":\"A\",\"newText\":\"B\",\"sourceHint\":{\"file\":\"index.html\",\"line\":12}},{\"ref\":\"p\",\"tag\":\"p\",\"originalText\":\"C\",\"newText\":\"D\"}]}]},\"evidencePath\":\"/tmp/x.json\"}}\n"
+    ".impeccable/live/sessions/c0ffee01.jsonl": "{\"seq\":1,\"id\":\"c0ffee01\",\"type\":\"manual_edit_apply\",\"ts\":\"<ISO>\",\"event\":{\"id\":\"c0ffee01\",\"type\":\"manual_edit_apply\",\"pageUrl\":\"/\",\"chunk\":{\"index\":1,\"total\":2,\"opCount\":2,\"totalOpCount\":3},\"batch\":{\"version\":1,\"pageUrl\":\"/\",\"count\":1,\"entries\":[{\"id\":\"e1\",\"pageUrl\":\"/\",\"ops\":[{\"ref\":\"h1\",\"tag\":\"h1\",\"originalText\":\"A\",\"newText\":\"B\",\"sourceHint\":{\"file\":\"index.html\",\"line\":12}},{\"ref\":\"p\",\"tag\":\"p\",\"originalText\":\"C\",\"newText\":\"D\"}]}]},\"evidencePath\":\"/tmp/x.json\"},\"mac\":\"<MAC>\"}\n"
   }
 }

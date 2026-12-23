@@ -317,12 +317,12 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
         None => store.list_active_sessions().into_iter().next(),
     };
     let Some(snapshot) = snapshot else {
-        println(
-            io,
-            &json_pretty(
-                &json!({ "active": false, "nextAction": "No active durable live session found." }),
-            ),
-        );
+        let mut answer = json!({ "active": false, "nextAction": "No active durable live session found." });
+        let unread = store.refused_sessions();
+        if !unread.is_empty() {
+            answer["unreadSessions"] = json!({ "ids": unread, "reason": crate::live_status::UNREAD_REASON });
+        }
+        println(io, &json_pretty(&answer));
         return 0;
     };
     let pending = snapshot

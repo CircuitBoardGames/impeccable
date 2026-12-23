@@ -98,7 +98,7 @@ impl Project {
     }
 
     fn signer(&self, app: &Path, home: &Path) -> Signer {
-        Signer::new(app.to_str().unwrap(), &[("HOME".to_string(), home.to_str().unwrap().to_string())].into(), true)
+        Signer::new(app.to_str().unwrap(), &[("HOME", home), ("TMPDIR", &self.tmp.join("t"))].map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string())).into(), true)
     }
 
     /// The journal of session `id`, signed as this machine's own: what these tests put in it is what the second wall
@@ -112,7 +112,7 @@ impl Project {
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_impeccable"));
         let path = format!("{}:{}", self.tmp.join("bin").display(), std::env::var("PATH").unwrap());
-        c.args(args).current_dir(self.app("")).env("PATH", path).env("HOME", self.home()).env("IMPECCABLE_LIVE_COPY_AGENT", "off");
+        c.args(args).current_dir(self.app("")).env("PATH", path).env("HOME", self.home()).env("TMPDIR", self.tmp.join("t")).env("IMPECCABLE_LIVE_COPY_AGENT", "off");
         c
     }
 
@@ -997,4 +997,26 @@ fn a_restart_restores_what_the_page_sent() {
     std::fs::remove_file(key).unwrap();
     p.start();
     assert_eq!(p.poll()["type"], json!("timeout"));
+}
+
+/// impeccable#95: the variants of a session that is no longer read may be all the user has left of it. The sweep at start
+/// removed them.
+#[test]
+fn a_start_keeps_the_variants_of_a_session_it_does_not_read() {
+    let mut p = Project::svelte("unread");
+    let steer = json!({ "seq": 1, "id": ID, "type": "steer", "event": { "id": ID, "type": "steer", "message": "calmer" } });
+    // As the version before wrote it.
+    put(&p.app(&format!(".impeccable/live/sessions/{ID}.jsonl")), &format!("{steer}\n"));
+    put(&p.session("v1.svelte"), "<h1>One</h1>\n");
+    let orphan = p.app("node_modules/.impeccable-live/cafe0123/v1.svelte");
+    put(&orphan, "<h1>Two</h1>\n");
+    for verb in ["live-status", "live-resume"] {
+        assert_eq!(p.json(&[verb])["unreadSessions"]["ids"], json!([ID]), "{verb}");
+    }
+    let out = p.run(&["live-complete", "--id", ID, "--discarded"]);
+    assert_eq!(out.status.code(), Some(1), "it says that it closed nothing");
+    p.start();
+    assert_eq!(p.poll()["type"], json!("timeout"));
+    assert!(p.session("v1.svelte").is_file());
+    assert!(!orphan.exists(), "control: the sweep ran");
 }

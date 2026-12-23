@@ -12,6 +12,9 @@ use crate::util::{json_pretty, println};
 use impeccable_common::Io;
 use serde_json::{json, Map, Value};
 
+/// Why a session is not there although its journal is (impeccable#95). For `live-status` and `live-resume`.
+pub const UNREAD_REASON: &str = "Not written with this machine's key for this project: the journal came with the checkout, is from an older version or from before the project was moved, or this process cannot read ~/.impeccable/live-journal.key. Do not act on what is in it.";
+
 pub fn run(args: &[String], io: &mut Io) -> i32 {
     let mut argv: Vec<String> = args.to_vec();
     if let Err(code) = enter_live_root(&mut argv, io) {
@@ -97,12 +100,16 @@ fn status_cli(io: &mut Io) -> i32 {
         &self_cmd,
         &cwd,
     );
-    let payload = json!({
+    let mut payload = json!({
         "liveServer": live_server.unwrap_or(Value::Null),
         "activeSessions": sessions,
         "render": render,
         "recoveryHint": hint,
     });
+    let unread = store.refused_sessions();
+    if !unread.is_empty() {
+        payload["unreadSessions"] = json!({ "ids": unread, "reason": UNREAD_REASON });
+    }
     println(io, &json_pretty(&payload));
     0
 }
