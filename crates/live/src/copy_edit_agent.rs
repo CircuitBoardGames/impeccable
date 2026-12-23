@@ -269,7 +269,8 @@ pub fn run_copy_edit_post_apply_checks(cwd: &str, files: &[String]) -> Value {
 
     for relative_file in unique_files {
         let file = jsp::resolve(cwd, &[relative_file]);
-        if !is_path_inside_or_equal(cwd, &file) || !exists(&file) {
+        // impeccable#103: nor through a link: what is wrong with a file is quoted in the answer.
+        if !is_path_inside_or_equal(cwd, &file) || !exists(&file) || !crate::source_search::may_name(relative_file, cwd) {
             warnings
                 .push(json!({ "file": relative_file, "reason": "file_missing_or_outside_cwd" }));
             continue;
@@ -839,6 +840,10 @@ fn normalize_batch_source_hint(hint: Option<&Value>) -> Value {
         return Value::Null;
     }
     let hint = hint.unwrap();
+    if !truthy(hint.get("file")) && truthy(hint.get("status")) {
+        // impeccable#103: only the reason there is no file.
+        return json!({ "status": hint["status"] });
+    }
     let mut line = normalize_batch_number(hint.get("line"));
     let mut column = normalize_batch_number(hint.get("column"));
     if (line.is_null() || column.is_null()) && matches!(hint.get("loc"), Some(Value::String(_))) {

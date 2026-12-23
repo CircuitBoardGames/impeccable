@@ -2463,6 +2463,7 @@ fn handle_manual_edit_commit(
     let mut routed_provider = "subprocess";
     let mut transaction: Option<Value> = None;
     let mut commit_batch: Option<Value> = None;
+    let mut not_started: Option<String> = None;
     if pending_count > 0 {
         let transaction_batch = crate::manual_edits::evidence::build_manual_edit_evidence(
             cwd,
@@ -2470,12 +2471,10 @@ fn handle_manual_edit_commit(
             page_url.as_deref(),
         );
         if !repair_only && manual_apply::count_manual_apply_ops(&transaction_batch) > 0 {
-            transaction = Some(manual_apply::write_manual_apply_transaction(
-                cwd,
-                env,
-                &page_url_val,
-                &transaction_batch,
-            ));
+            match manual_apply::write_manual_apply_transaction(cwd, env, &page_url_val, &transaction_batch) {
+                Ok(t) => transaction = Some(t),
+                Err(e) => not_started = Some(e),
+            }
         } else if repair_only && existing_transaction.is_some() {
             transaction = existing_transaction.clone();
         }
@@ -2510,7 +2509,9 @@ fn handle_manual_edit_commit(
                 .and_then(|v| v.as_str())
                 .map(String::from)
         });
-    let result: Result<Value, String> = if use_chat {
+    let result: Result<Value, String> = if let Some(message) = not_started {
+        Err(message)
+    } else if use_chat {
         routed_provider = "chat";
         let shared_c = shared.clone();
         let page_url_c = page_url_val.clone();

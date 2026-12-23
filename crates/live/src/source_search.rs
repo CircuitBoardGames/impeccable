@@ -256,16 +256,15 @@ pub fn may_search(dir: &str, cwd: &str) -> bool {
 pub fn may_name(file: &str, cwd: &str) -> bool {
     let at = std::path::Path::new(cwd).join(file);
     let text = jsp::resolve(cwd, &[file]);
-    // Only for a person or an agent is `~` the home folder; a real folder of that name is judged like any other.
-    if file.starts_with('~') && !exists(&text) {
-        return false;
-    }
-    // A missing file is judged by the nearest folder that is there. A link to nowhere leads nobody can say where.
+    // A missing file is judged by the nearest folder that is there. A link to nowhere leads nobody can say where. What is
+    // not there yet may not become a `.git`: a rollback that writes `web/.git` makes `web` a repository with its own hooks.
     let judge = |p: &std::path::Path| {
-        p.ancestors()
-            .find(|a| std::fs::symlink_metadata(a).is_ok())
-            .and_then(|a| a.to_str())
-            .is_some_and(|a| may_search(a, cwd))
+        let there = p.ancestors().find(|a| std::fs::symlink_metadata(a).is_ok());
+        there.is_some_and(|a| {
+            let missing = p.strip_prefix(a).unwrap_or(p);
+            a.to_str().is_some_and(|a| may_search(a, cwd))
+                && !missing.components().any(|c| crate::svelte_component::is_git_name(c.as_os_str()))
+        })
     };
     judge(&at) && judge(std::path::Path::new(&text))
 }
@@ -452,7 +451,12 @@ mod link_tests {
             ("../../new.html", false),
             (&abs("other/index.html"), false),
             ("../.git/hooks/pre-commit", false),
-            ("~/.bashrc", false),
+            // Not there yet.
+            ("web/.git", false),
+            ("web/.git/config", false),
+            ("web/.GIT/HEAD", false),
+            ("web/new/../.git/config", false),
+            ("web/.github/new.yml", true),
         ] {
             assert_eq!(may_name(file, app.to_str().unwrap()), may, "{file}");
         }

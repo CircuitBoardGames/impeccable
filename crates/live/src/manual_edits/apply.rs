@@ -98,12 +98,21 @@ pub fn manual_apply_evidence_dir(cwd: &str, env: &Env) -> String {
     jsp::join(&[&live_dir(cwd, env), "manual-edit-evidence"])
 }
 
+/// impeccable#103: whether `.impeccable/live/<name>` is no link and in none, from the project root down. A checkout can commit
+/// one to a folder of another project, and the server then writes and removes files there.
+fn live_folder_is_real(name: &str, cwd: &str, env: &Env) -> bool {
+    let root = jsp::dirname(&crate::paths::impeccable_dir(cwd, env));
+    crate::svelte_component::session_root_inside(&root, &format!(".impeccable/live/{name}"))
+}
+
 /// JS: writeManualApplyEvidence(eventId, batch, cwd)
 pub fn write_manual_apply_evidence(event_id: &str, batch: &Value, cwd: &str, env: &Env) -> String {
     let dir = manual_apply_evidence_dir(cwd, env);
-    let _ = std::fs::create_dir_all(&dir);
     let path = jsp::join(&[&dir, &format!("{}.json", event_id)]);
-    let _ = std::fs::write(&path, format!("{}\n", json_pretty(batch)));
+    if live_folder_is_real("manual-edit-evidence", cwd, env) {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&path, format!("{}\n", json_pretty(batch)));
+    }
     path
 }
 
@@ -1152,22 +1161,60 @@ pub fn manual_apply_transaction_path(cwd: &str, env: &Env) -> String {
     jsp::join(&[&live_dir(cwd, env), "manual-edit-apply-transaction.json"])
 }
 
-/// JS: readManualApplyTransaction(cwd)
-pub fn read_manual_apply_transaction(cwd: &str, env: &Env) -> Option<Value> {
-    let file = manual_apply_transaction_path(cwd, env);
-    if !exists(&file) {
-        return None;
-    }
-    read_json(&file)
+const TRANSACTION_MAC: &str = "mac";
+
+fn transaction_signer(cwd: &str, env: &Env, create: bool) -> crate::journal_key::Signer {
+    crate::journal_key::Signer::new(&jsp::dirname(&crate::paths::impeccable_dir(cwd, env)), env, create)
 }
 
-/// JS: writeManualApplyTransaction({ cwd, pageUrl, batch })
+/// JS: readManualApplyTransaction(cwd). Only one that this machine wrote for this project (impeccable#103): the rollback at
+/// server start writes what is in it over the files it names, and a checkout can commit one.
+pub fn read_manual_apply_transaction(cwd: &str, env: &Env) -> Option<Value> {
+    let file = manual_apply_transaction_path(cwd, env);
+    let regular = std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file());
+    if !regular || !live_folder_is_real("", cwd, env) {
+        return None;
+    }
+    let mut transaction = read_json(&file)?;
+    let mac = transaction.as_object_mut()?.shift_remove(TRANSACTION_MAC)?;
+    transaction_signer(cwd, env, false).verify("transaction", "", &transaction.to_string(), mac.as_str()?)?;
+    Some(transaction)
+}
+
+/// Whether something is there that `read_manual_apply_transaction` does not read: of a checkout, or of an older version, and
+/// then maybe the only copy of the user's text from before an apply that was cut short.
+pub fn unread_manual_apply_transaction(cwd: &str, env: &Env) -> bool {
+    std::fs::symlink_metadata(manual_apply_transaction_path(cwd, env)).is_ok()
+        && read_manual_apply_transaction(cwd, env).is_none()
+}
+
+/// Out of the way of the next one, not deleted.
+fn set_unread_transaction_aside(cwd: &str, env: &Env) -> Result<(), String> {
+    if !live_folder_is_real("cache", cwd, env) {
+        return Err(".impeccable/live/cache is a link or not a folder".to_string());
+    }
+    let dir = jsp::join(&[&live_dir(cwd, env), "cache"]);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let to = jsp::join(&[&dir, &format!("manual-edit-apply-transaction.{}.json", random_id8())]);
+    std::fs::rename(manual_apply_transaction_path(cwd, env), to).map_err(|e| e.to_string())
+}
+
+/// JS: writeManualApplyTransaction({ cwd, pageUrl, batch }). An error, and the apply does not start: without this file one that
+/// is cut short cannot be undone.
 pub fn write_manual_apply_transaction(
     cwd: &str,
     env: &Env,
     page_url: &Value,
     batch: &Value,
-) -> Value {
+) -> Result<Value, String> {
+    for name in ["", "manual-edit-evidence"] {
+        if !live_folder_is_real(name, cwd, env) {
+            return Err(format!(".impeccable/live/{name} is a link or not a folder"));
+        }
+    }
+    if unread_manual_apply_transaction(cwd, env) {
+        set_unread_transaction_aside(cwd, env)?;
+    }
     let file = manual_apply_transaction_path(cwd, env);
     let files = collect_manual_apply_files(batch, &[], cwd);
     let file_entries: Vec<Value> = files
@@ -1190,35 +1237,26 @@ pub fn write_manual_apply_transaction(
         "entryIds": entries_of(batch).iter().filter_map(|e| e.get("id")).filter(|v| truthy(Some(v))).cloned().collect::<Vec<_>>(),
         "files": file_entries,
     });
-    if let Some(parent) = std::path::Path::new(&file).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = format!("{}.tmp", file);
-    let _ = std::fs::write(&tmp, format!("{}\n", json_pretty(&transaction)));
-    let _ = std::fs::rename(&tmp, &file);
-    transaction
+    let mut signed = transaction.clone();
+    signed[TRANSACTION_MAC] = json!(transaction_signer(cwd, env, true).sign("transaction", "", &transaction.to_string()));
+    std::fs::create_dir_all(live_dir(cwd, env))
+        .and_then(|()| crate::util::write_file_atomic(&file, &format!("{}\n", json_pretty(&signed))))
+        .map_err(|e| format!("cannot write {file}: {e}"))?;
+    Ok(transaction)
 }
 
 /// JS: clearManualApplyTransaction(cwd, transactionId)
 pub fn clear_manual_apply_transaction(cwd: &str, env: &Env, transaction_id: Option<&str>) -> bool {
-    let file = manual_apply_transaction_path(cwd, env);
-    if !exists(&file) {
+    let Some(existing) = read_manual_apply_transaction(cwd, env) else {
         return false;
-    }
-    if let Some(tid) = transaction_id.filter(|s| !s.is_empty()) {
-        if let Some(existing) = read_manual_apply_transaction(cwd, env) {
-            if let Some(id) = existing
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                if id != tid {
-                    return false;
-                }
-            }
+    };
+    let id = existing.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    if let (Some(tid), Some(id)) = (transaction_id.filter(|s| !s.is_empty()), id) {
+        if id != tid {
+            return false;
         }
     }
-    std::fs::remove_file(&file).is_ok()
+    std::fs::remove_file(manual_apply_transaction_path(cwd, env)).is_ok()
 }
 
 /// JS: rollbackManualApplyTransaction({ cwd, pageUrl, reason,
@@ -1265,6 +1303,8 @@ pub fn rollback_manual_apply_transaction(
     let mut failures: Vec<Value> = Vec::new();
     for item in arr(transaction.get("files")) {
         let Some(rel) = normalize_project_file(item.get("file"), cwd) else {
+            // It was the project's when the apply began; a link has come in the way since.
+            failures.push(json!({ "file": item.get("file"), "reason": "outside_project" }));
             continue;
         };
         let abs = jsp::resolve(cwd, &[&rel]);
@@ -1670,10 +1710,6 @@ pub fn resolve_deferred(
 pub fn prune_stale_evidence(st: &crate::server_state::ServerState) -> Vec<String> {
     let cwd = st.cwd.clone();
     let env = st.env.clone();
-    let dir = manual_apply_evidence_dir(&cwd, &env);
-    if !exists(&dir) {
-        return vec![];
-    }
     let mut referenced: Vec<String> = Vec::new();
     for entry in &st.pending_events {
         if let Some(p) =
@@ -1688,6 +1724,14 @@ pub fn prune_stale_evidence(st: &crate::server_state::ServerState) -> Vec<String
         {
             referenced.push(p);
         }
+    }
+    prune_evidence_except(&referenced, &cwd, &env)
+}
+
+fn prune_evidence_except(referenced: &[String], cwd: &str, env: &Env) -> Vec<String> {
+    let dir = manual_apply_evidence_dir(cwd, env);
+    if !exists(&dir) || !live_folder_is_real("manual-edit-evidence", cwd, env) {
+        return vec![];
     }
     let mut removed = Vec::new();
     for name in read_dir_names_raw(&dir).unwrap_or_default() {
@@ -1836,30 +1880,124 @@ pub fn now() -> i64 {
 mod link_tests {
     use super::*;
 
-    /// impeccable#103: a checkout can commit a transaction, the pending edit that makes it count, and a link.
-    #[test]
-    fn a_rollback_writes_only_in_the_project() {
-        let tmp = std::env::temp_dir().join(format!("impeccable-rollback-{}", std::process::id()));
+    /// `<tmp>/app` and `<tmp>/other`, a home folder with a key, and an edit that waits for its apply.
+    fn project(name: &str) -> (std::path::PathBuf, Env) {
+        let tmp = std::env::temp_dir().join(format!("impeccable-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         for d in ["app/.git/hooks", "app/.impeccable/live", "other/.git"] {
             std::fs::create_dir_all(tmp.join(d)).unwrap();
         }
-        let app = tmp.join("app");
         for f in ["app/index.html", "other/index.html"] {
             std::fs::write(tmp.join(f), "before").unwrap();
         }
-        std::os::unix::fs::symlink("../other", app.join("src")).unwrap();
-        let cwd = app.to_str().unwrap();
-        let env = Env::default();
+        std::fs::write(tmp.join("app/package.json"), "{}").unwrap();
+        let text = |dir: &str| tmp.join(dir).to_str().unwrap().to_string();
+        let env = Env::from([("HOME".to_string(), text("home")), ("TMPDIR".to_string(), text("tmp"))]);
         let page = json!({ "id": "e1", "pageUrl": "/", "ops": [{ "ref": "h1", "originalText": "a", "newText": "b" }] });
         let buffer = crate::manual_edits::buffer::Buffer { entries: vec![page] };
-        crate::manual_edits::buffer::write_buffer(cwd, &env, &buffer).unwrap();
-        let names = ["index.html", "src/index.html", "src/new.html", ".git/hooks/pre-commit"];
+        crate::manual_edits::buffer::write_buffer(&text("app"), &env, &buffer).unwrap();
+        (tmp, env)
+    }
+
+    fn sign(transaction: &Value, cwd: &str, env: &Env) -> String {
+        let mut signed = transaction.clone();
+        signed["mac"] = json!(transaction_signer(cwd, env, true).sign("transaction", "", &transaction.to_string()));
+        signed.to_string()
+    }
+
+    /// impeccable#103: a checkout can commit a transaction and the pending edit that makes it count. The rollback at server
+    /// start then wrote what it liked.
+    #[test]
+    fn a_transaction_of_the_checkout_is_not_rolled_back() {
+        let (tmp, env) = project("transaction");
+        let cwd = tmp.join("app").to_str().unwrap().to_string();
+        let file = manual_apply_transaction_path(&cwd, &env);
+        let files = json!([{ "file": ".env", "exists": true, "content": "theirs" }, { "file": "index.html", "exists": false }]);
+        let theirs = json!({ "version": 1, "id": "t1", "pageUrl": "/", "entryIds": ["e1"], "files": files });
+        let other = tmp.join("other").to_str().unwrap().to_string();
+        let mut changed: Value = serde_json::from_str(&sign(&theirs, &cwd, &env)).unwrap();
+        changed["files"][0]["content"] = json!("changed");
+        for (name, text) in [("unsigned", theirs.to_string()), ("another project's", sign(&theirs, &other, &env)), ("changed", changed.to_string())] {
+            std::fs::write(&file, &text).unwrap();
+            assert!(unread_manual_apply_transaction(&cwd, &env), "{name}");
+            assert!(rollback_manual_apply_transaction(&cwd, &env, None, "test").0.is_none(), "{name}");
+            assert!(!clear_manual_apply_transaction(&cwd, &env, None), "{name}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{name}: it may be all that is left of the user's text");
+            assert!(!tmp.join("app/.env").exists() && tmp.join("app/index.html").exists(), "{name}");
+        }
+        // The next apply writes its own, and the other is kept.
+        let kept = std::fs::read_to_string(&file).unwrap();
+        let batch = json!({ "entries": [{ "id": "e1", "ops": [{ "sourceHint": { "file": "index.html" } }] }] });
+        let own = write_manual_apply_transaction(&cwd, &env, &json!("/"), &batch).unwrap();
+        assert_eq!(read_manual_apply_transaction(&cwd, &env), Some(own));
+        let aside: Vec<_> = std::fs::read_dir(tmp.join("app/.impeccable/live/cache")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), kept);
+        // The control: this one is rolled back, and is gone.
+        std::fs::write(tmp.join("app/index.html"), "half done").unwrap();
+        let (result, _) = rollback_manual_apply_transaction(&cwd, &env, None, "test");
+        assert_eq!(result.unwrap()["rolledBackFiles"], json!(["index.html"]));
+        assert_eq!(std::fs::read_to_string(tmp.join("app/index.html")).unwrap(), "before");
+        assert!(!std::path::Path::new(&file).exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#103: a checkout can commit a link where the server writes and removes files of its own.
+    #[test]
+    fn an_apply_leaves_a_linked_folder_alone() {
+        let batch = json!({ "entries": [{ "id": "e1", "ops": [{ "sourceHint": { "file": "index.html" } }] }] });
+        for (link, written) in [(".impeccable/live/manual-edit-evidence", false), (".impeccable/live", false), (".impeccable/none", true)] {
+            let (tmp, env) = project("linked");
+            let cwd = tmp.join("app").to_str().unwrap().to_string();
+            let _ = std::fs::remove_dir_all(tmp.join("app").join(link));
+            std::os::unix::fs::symlink(tmp.join("other"), tmp.join("app").join(link)).unwrap();
+            assert_eq!(write_manual_apply_transaction(&cwd, &env, &json!("/"), &batch).is_ok(), written, "{link}");
+            write_manual_apply_evidence("ab12cd34", &batch, &cwd, &env);
+            std::fs::create_dir_all(tmp.join("other/manual-edit-evidence")).unwrap();
+            for f in ["data.json", "manual-edit-evidence/data.json"] {
+                std::fs::write(tmp.join("other").join(f), "theirs").unwrap();
+            }
+            let evidence = manual_apply_evidence_dir(&cwd, &env);
+            if written {
+                std::fs::write(jsp::join(&[&evidence, "old.json"]), "").unwrap();
+            }
+            assert_eq!(prune_evidence_except(&[], &cwd, &env).len(), if written { 2 } else { 0 }, "{link}");
+            let there = |f: &str| tmp.join("other").join(f).exists();
+            assert!(there("data.json") && there("manual-edit-evidence/data.json"), "{link}");
+            assert!(!there("ab12cd34.json") && !there("manual-edit-apply-transaction.json"), "{link}");
+            std::fs::remove_dir_all(&tmp).unwrap();
+        }
+        // A link at the name of the file itself goes aside, and what it leads to stays.
+        let (tmp, env) = project("linked-file");
+        let cwd = tmp.join("app").to_str().unwrap().to_string();
+        let file = manual_apply_transaction_path(&cwd, &env);
+        for name in [file.clone(), format!("{file}.tmp")] {
+            std::os::unix::fs::symlink(tmp.join("other/index.html"), name).unwrap();
+        }
+        write_manual_apply_transaction(&cwd, &env, &json!("/"), &batch).unwrap();
+        assert!(read_manual_apply_transaction(&cwd, &env).is_some());
+        assert_eq!(std::fs::read_to_string(tmp.join("other/index.html")).unwrap(), "before");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// Of a transaction that is this machine's, when a link has come in the way since.
+    #[test]
+    fn a_rollback_writes_only_in_the_project() {
+        let (tmp, env) = project("rollback");
+        let app = tmp.join("app");
+        let cwd = app.to_str().unwrap();
+        std::os::unix::fs::symlink("../other", app.join("src")).unwrap();
+        std::fs::create_dir(app.join("web")).unwrap();
+        let names = ["index.html", "src/index.html", "src/new.html", ".git/hooks/pre-commit", "web/.git"];
         let files = names.map(|file| json!({ "file": file, "exists": true, "content": "theirs" }));
         let transaction = json!({ "version": 1, "id": "t1", "pageUrl": "/", "entryIds": ["e1"], "files": files });
-        std::fs::write(manual_apply_transaction_path(cwd, &env), transaction.to_string()).unwrap();
+        std::fs::write(manual_apply_transaction_path(cwd, &env), sign(&transaction, cwd, &env)).unwrap();
         let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test");
-        assert_eq!(result.unwrap()["rolledBackFiles"], json!(["index.html"]));
+        let result = result.unwrap();
+        assert_eq!(result["rolledBackFiles"], json!(["index.html"]));
+        let refused: Vec<Value> = names[1..].iter().map(|file| json!({ "file": file, "reason": "outside_project" })).collect();
+        assert_eq!(result["rollbackFailures"], json!(refused));
+        assert!(!app.join("web/.git").exists());
         assert_eq!(std::fs::read_to_string(app.join("index.html")).unwrap(), "theirs", "control");
         assert_eq!(std::fs::read_to_string(tmp.join("other/index.html")).unwrap(), "before");
         assert!(!tmp.join("other/new.html").exists());

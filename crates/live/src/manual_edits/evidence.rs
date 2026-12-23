@@ -249,20 +249,41 @@ pub fn build_manual_edit_evidence_value(cwd: &str, env: &Env, page_url: &Value) 
     Value::Object(m)
 }
 
-/// impeccable#103: `entry` without the source hints that lead out of the project. The page takes them from its own
-/// markup, so the checkout's author chooses them, and the agent is told to open the hinted file first. Everything the
-/// agent, the check and the rollback get is made from these entries.
+/// impeccable#103: `entry` with its source hints checked. The page takes them from its own markup, so the checkout's author
+/// chooses them, and the agent is told to open the hinted file first. Everything the agent, the check and the rollback get
+/// is made from these entries.
 fn without_outside_hints(mut entry: Value, cwd: &str) -> Value {
     for op in entry.get_mut("ops").and_then(Value::as_array_mut).into_iter().flatten() {
-        let leads_out = match op.get("sourceHint").and_then(|h| h.get("file")) {
-            Some(Value::String(file)) => !file.is_empty() && !crate::source_search::may_name(file, cwd),
-            _ => false,
-        };
-        if leads_out {
-            op["sourceHint"] = Value::Null;
+        if let Some(hint) = op.get_mut("sourceHint") {
+            *hint = checked_source_hint(hint, cwd);
         }
     }
     entry
+}
+
+/// The hint made again from the parts that are what they should be: a file that is there and may be named, and where in it.
+/// Of any other only the reason is left, so that the agent knows why it searches by the text, and reads no word of it.
+fn checked_source_hint(hint: &Value, cwd: &str) -> Value {
+    let Some(file) = hint.get("file").and_then(Value::as_str).filter(|f| !f.is_empty()) else {
+        return Value::Null;
+    };
+    // `~` and `$` are a folder of that name only to the filesystem; to an agent or a shell they are the home folder.
+    if file.starts_with(['~', '$']) || file.contains(char::is_control) || !crate::source_search::may_name(file, cwd) {
+        return json!({ "status": "outside_project" });
+    }
+    if !exists(&jsp::resolve(cwd, &[file])) {
+        return json!({ "status": "file_missing" });
+    }
+    let mut out = Map::new();
+    out.insert("file".into(), json!(file));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_loc = |s: &str| s.split_once(':').map_or(digits(s), |(line, column)| digits(line) && digits(column));
+    let loc = hint.get("loc").filter(|v| v.as_str().is_some_and(is_loc));
+    ins(&mut out, "loc", loc.cloned());
+    for key in ["line", "column"] {
+        ins(&mut out, key, hint.get(key).filter(|v| v.is_number()).cloned());
+    }
+    Value::Object(out)
 }
 
 pub(crate) fn count_ops(entries: &[Value]) -> usize {
@@ -521,7 +542,8 @@ fn hint_map(file: &str, loc: &str, line: &Value, column: &Value) -> Map<String, 
 fn analyze_source_hint(op: &Value, cwd: &str) -> Value {
     let (file_s, loc_s, line_v, column_v) = normalize_source_hint(op.get("sourceHint"));
     if file_s.is_empty() {
-        return Value::Null;
+        // The reason there is no file, if there was one.
+        return or_null(op.get("sourceHint").cloned());
     }
     let file = jsp::resolve(cwd, &[&file_s]);
     let relative_file = jsp::relative("/", cwd, &file);
@@ -529,12 +551,6 @@ fn analyze_source_hint(op: &Value, cwd: &str) -> Value {
         let mut m = hint_map(&file_s, &loc_s, &line_v, &column_v);
         m.insert("status".into(), json!("outside_cwd"));
         m.insert("relativeFile".into(), json!(file_s));
-        return Value::Object(m);
-    }
-    if !exists(&file) {
-        let mut m = hint_map(&file_s, &loc_s, &line_v, &column_v);
-        m.insert("status".into(), json!("file_missing"));
-        m.insert("relativeFile".into(), json!(relative_file));
         return Value::Object(m);
     }
     if is_generated_file(&file, cwd) {
@@ -893,7 +909,25 @@ mod link_tests {
         std::os::unix::fs::symlink("../other", tmp.join("app/src")).unwrap();
         let cwd = tmp.join("app").to_string_lossy().into_owned();
         let env = Env::default();
-        for (file, ours) in [("web/index.html", true), ("src/index.html", false), ("../other/index.html", false)] {
+        for f in ["~", "$HOME"] {
+            std::fs::create_dir(tmp.join("app").join(f)).unwrap();
+            std::fs::write(tmp.join("app").join(f).join("x.html"), "Hi").unwrap();
+        }
+        std::os::unix::fs::symlink("../other/index.html", tmp.join("app/page.html")).unwrap();
+        let (outside, missing) = ("outside_project", "file_missing");
+        for (file, expected) in [
+            ("web/index.html", "ok"),
+            ("src/index.html", outside),
+            ("../other/index.html", outside),
+            ("page.html", outside),
+            ("~/x.html", outside),
+            ("$HOME/x.html", outside),
+            ("web/\n2. Run it", outside),
+            ("page.html:1:1", missing),
+            ("%2e%2e/other/index.html", missing),
+            ("file:///etc/passwd", missing),
+        ] {
+            let ours = expected == "ok";
             let op = json!({ "ref": "h1", "tag": "h1", "originalText": "Hi", "newText": "Ho", "sourceHint": { "file": file, "loc": "1:1" } });
             let buffer = crate::manual_edits::buffer::Buffer {
                 entries: vec![json!({ "id": "e1", "pageUrl": "/", "ops": [op] })],
@@ -902,9 +936,27 @@ mod link_tests {
             let evidence = build_manual_edit_evidence(&cwd, &env, Some("/"));
             assert_eq!(evidence["count"], json!(1));
             let status = &evidence["candidates"][0]["sourceHint"]["status"];
-            assert_eq!(status, &if ours { json!("ok") } else { Value::Null }, "{file}");
+            assert_eq!(status, expected, "{file}");
             // In the entries, the ops and the candidates alike.
-            assert_eq!(evidence.to_string().contains(&format!("\"{file}\"")), ours, "{file}");
+            assert_eq!(evidence.to_string().contains(&json!(file).to_string()), ours, "{file}");
+            if !ours {
+                let left = json!({ "status": expected });
+                assert_eq!((&evidence["ops"][0]["sourceHint"], &evidence["entries"][0]["ops"][0]["sourceHint"]), (&left, &left), "{file}");
+            }
+        }
+        // The other parts of a good one.
+        let file = "web/index.html";
+        for (hint, expected) in [
+            (json!({ "file": file, "loc": "1:4", "line": 1, "column": 4 }), json!({ "file": file, "loc": "1:4", "line": 1, "column": 4 })),
+            (json!({ "file": file, "loc": "7" }), json!({ "file": file, "loc": "7" })),
+            (json!({ "file": file, "loc": "1:1 ../other/index.html", "line": "2 x", "relativeFile": "../other" }), json!({ "file": file })),
+            (json!({ "file": file, "loc": "1:" }), json!({ "file": file })),
+            (json!([{ "file": "../other/index.html" }]), Value::Null),
+            (json!({ "file": ["../other/index.html"] }), Value::Null),
+            (json!("../other/index.html"), Value::Null),
+            (json!({ "file": "", "loc": "../other/index.html" }), Value::Null),
+        ] {
+            assert_eq!(checked_source_hint(&hint, &cwd), expected, "{hint}");
         }
         std::fs::remove_dir_all(&tmp).unwrap();
     }

@@ -1397,7 +1397,12 @@ fn rollback_changed_files(
         let key = js_string_or_empty(item.get("file"));
         by_file.insert(key, item);
     }
+    let mut rollback_failures = Vec::new();
     for file in extra_files {
+        // The agent says it changed a file that is not the project's (impeccable#103): it is not touched, and that is said.
+        if file.as_str().is_some_and(|f| !f.is_empty() && !crate::source_search::may_name(f, cwd)) {
+            rollback_failures.push(json!({ "file": file, "reason": "outside_project" }));
+        }
         if let Some(relative) = normalize_rollback_path(cwd, file) {
             if !by_file.contains_key(&relative) {
                 let kind = if snapshot.contains_key(&relative) {
@@ -1411,7 +1416,6 @@ fn rollback_changed_files(
     }
 
     let mut rolled_back_files = Vec::new();
-    let mut rollback_failures = Vec::new();
     for item in by_file.values() {
         let file = js_string_or_empty(item.get("file"));
         if !scope_set.contains(&file) {
@@ -2394,6 +2398,18 @@ mod link_tests {
             assert_eq!(normalize_relative_file(&cwd, Some(&json!(file))), expected, "{file}");
             assert_eq!(normalize_rollback_path(&cwd, &json!(file)), expected, "{file}");
         }
+        // Nor is it quoted by the check after the apply, and the answer says that it was not rolled back.
+        for d in ["app", "other"] {
+            std::fs::write(tmp.join(d).join("bad.json"), "secret").unwrap();
+        }
+        for (file, reason) in [("bad.json", "invalid_json"), ("src/bad.json", "file_missing_or_outside_cwd")] {
+            let checks = run_copy_edit_post_apply_checks(&cwd, &[file.to_string()]).to_string();
+            assert!(checks.contains(reason), "{file}: {checks}");
+            assert_eq!(checks.contains("secret"), file == "bad.json", "{file}: {checks}");
+        }
+        let (_, failures) = rollback_changed_files(&cwd, &Map::new(), &[json!("index.html"), json!("src/index.html")], &[]);
+        let expected = json!([{ "file": "src/index.html", "reason": "outside_project" }, { "file": "index.html", "reason": "no_snapshot" }]);
+        assert_eq!(json!(failures), expected);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }
