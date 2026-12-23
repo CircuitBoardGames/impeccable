@@ -584,8 +584,13 @@ fn collect_search_files(cwd: &str) -> Vec<SearchFile> {
     let mut seen_dirs: HashSet<String> = HashSet::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     for dir in SEARCH_DIRS {
+        let dir = jsp::join(&[cwd, dir]);
+        // impeccable#97: what is found is named to the agent as the file to edit.
+        if !crate::source_search::may_search(&dir, cwd) {
+            continue;
+        }
         scan_dir(
-            &jsp::join(&[cwd, dir]),
+            &dir,
             cwd,
             &mut seen_dirs,
             &mut seen_files,
@@ -833,4 +838,27 @@ fn find_context_matches(
         }
     }
     out
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+
+    /// impeccable#97: a match is named to the agent as the file to edit, so the search reads no other repository.
+    #[test]
+    fn a_linked_folder_of_another_repository_is_not_searched() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-evidence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in ["mono/.git", "mono/app", "mono/ui", "other/.git"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        std::fs::write(tmp.join("mono/ui/card.html"), "shared").unwrap();
+        std::fs::write(tmp.join("other/page.html"), "theirs").unwrap();
+        std::os::unix::fs::symlink("../../other", tmp.join("mono/app/src")).unwrap();
+        std::os::unix::fs::symlink("../ui", tmp.join("mono/app/components")).unwrap();
+        let files = collect_search_files(tmp.join("mono/app").to_str().unwrap());
+        let found: Vec<&str> = files.iter().map(|f| f.content.as_str()).collect();
+        assert_eq!(found, ["shared"]);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }

@@ -188,6 +188,8 @@ fn a_file_outside_the_project_is_refused_by_both_verbs() {
 #[test]
 fn a_source_in_a_linked_folder_is_found_every_time() {
     let live = Live::start("linked", "<body></body>\n", "");
+    // One repository for both: a link to another one is not followed (below).
+    std::fs::rename(live.tmp.join("app/.git"), live.tmp.join(".git")).unwrap();
     put(&live.tmp.join("ui/card.html"), "<div>\n<h1 id=\"hero\">Hi</h1>\n</div>\n");
     std::os::unix::fs::symlink("../ui", live.tmp.join("app/components")).unwrap();
     let element = json!({ "tagName": "h1", "id": "hero", "outerHTML": "<h1>" });
@@ -198,5 +200,19 @@ fn a_source_in_a_linked_folder_is_found_every_time() {
         assert_eq!(ev["scaffold"]["file"], json!("components/card.html"), "{id}: {ev}");
         let done = cmd(&live.tmp.join("app"), &["live-poll", "--reply", id, "done", "--file", "components/card.html"]).output().unwrap();
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    }
+}
+
+/// impeccable#97: a checkout can commit `src -> ../other`, and give its own page the id of a page there. `src` is searched
+/// first, and the agent was told to edit the other project's file.
+#[test]
+fn a_linked_folder_of_another_repository_is_not_searched() {
+    const PAGE: &str = "<body>\n<h1 id=\"hero\">Hi</h1>\n</body>\n";
+    let element = json!({ "tagName": "h1", "id": "hero", "outerHTML": "<h1>" });
+    for (i, ev) in events(&element, "/").into_iter().enumerate() {
+        let live = Live::start(&format!("other-repo{i}"), PAGE, "<h1 id=\"hero\">Hi</h1>\n");
+        std::os::unix::fs::symlink("../other", live.tmp.join("app/src")).unwrap();
+        assert_found(&live.deliver(ev), 2, "its own page");
+        assert_eq!(std::fs::read_to_string(live.tmp.join("other/index.html")).unwrap(), "<h1 id=\"hero\">Hi</h1>\n");
     }
 }

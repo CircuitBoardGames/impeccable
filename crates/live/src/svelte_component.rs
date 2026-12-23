@@ -722,19 +722,21 @@ pub fn find_svelte_component_manifest(
     Ok(None)
 }
 
+/// Whether a path component names `.git`, on a filesystem that ignores case or trailing dots and spaces too.
+pub(crate) fn is_git_name(n: &std::ffi::OsStr) -> bool {
+    n.to_str()
+        .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
+}
+
 /// `full` with its links followed, if that is a path inside the project and not under `.git/`; else what is wrong.
 fn real_in_project(full: &str, cwd: &str) -> Result<std::path::PathBuf, &'static str> {
     let (Ok(root), Ok(real)) = (std::fs::canonicalize(cwd), std::fs::canonicalize(full)) else {
         return Err("escapes project root");
     };
-    let is_git = |n: &std::ffi::OsStr| {
-        n.to_str()
-            .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
-    };
     match real.strip_prefix(&root) {
         Ok(r) if !r.as_os_str().is_empty() => {
             if r.components()
-                .any(|c| matches!(c, std::path::Component::Normal(n) if is_git(n)))
+                .any(|c| matches!(c, std::path::Component::Normal(n) if is_git_name(n)))
             {
                 return Err("is under .git/");
             }

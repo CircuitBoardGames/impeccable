@@ -52,6 +52,14 @@ impl Project {
         p
     }
 
+    /// One repository for all of `<tmp>`: a monorepo, where the search follows a link from the app to a folder beside it
+    /// (impeccable#97).
+    fn monorepo(name: &str) -> Project {
+        let p = Project::new(name);
+        std::fs::rename(p.app(".git"), p.tmp.join(".git")).unwrap();
+        p
+    }
+
     /// The hero is on line 3 of `index.html`.
     fn html(name: &str) -> Project {
         let p = Project::new(name);
@@ -313,7 +321,7 @@ fn a_session_directory_that_is_a_link_is_not_named() {
 
 #[test]
 fn a_source_found_through_a_link_out_of_the_project_is_refused() {
-    let mut p = Project::new("srclink");
+    let mut p = Project::monorepo("srclink");
     put(&p.tmp.join("elsewhere/page.html"), "<h1 id=\"hero\">Hi</h1>\n");
     std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
     let ev = p.restored(&forged_wrapper("src/page.html", 1, 1));
@@ -324,7 +332,7 @@ fn a_source_found_through_a_link_out_of_the_project_is_refused() {
     assert!(text(&ev).contains("is outside the app root"), "{ev}");
 
     // Nor when the search fails on what it found there: the fallback has the agent search again, or edit by hand what it found.
-    let mut p = Project::new("srclink-two");
+    let mut p = Project::monorepo("srclink-two");
     put(&p.tmp.join("elsewhere/page.html"), "<h1 id=\"hero\">Hi, you two</h1>\n<h1 id=\"hero\">Hi, you two</h1>\n");
     std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
     let mut event = generate();
@@ -333,7 +341,7 @@ fn a_source_found_through_a_link_out_of_the_project_is_refused() {
     assert!(text(&ev).starts_with("Edit nothing"), "{ev}");
     assert!(!ev.to_string().contains("src/page.html"), "{ev}");
 
-    let mut p = Project::new("srclink-three");
+    let mut p = Project::monorepo("srclink-three");
     put(&p.tmp.join("elsewhere/page.html"), "<!-- id=\"hero\" -->\n");
     std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
     let ev = p.restored(&generate());
@@ -344,7 +352,7 @@ fn a_source_found_through_a_link_out_of_the_project_is_refused() {
     assert!(text(&ev).starts_with("Edit nothing"), "insert: {ev}");
 
     // Nor when it is only in a generated file there.
-    let mut p = Project::new("srclink-generated");
+    let mut p = Project::monorepo("srclink-generated");
     put(&p.tmp.join("elsewhere/page.html"), "<!-- @generated -->\n<h1 id=\"hero\">Hi</h1>\n");
     std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
     for event in [generate(), insert()] {
@@ -384,7 +392,7 @@ fn the_command_for_a_restored_event_stays_in_the_project() {
         ("says-live", HERO, with(element(json!({ "id": ["hero"] })), json!({ "restored": false }))),
     ];
     for (name, page, event) in &cases {
-        let mut p = Project::new(&format!("command-{name}"));
+        let mut p = Project::monorepo(&format!("command-{name}"));
         let outside = p.tmp.join("elsewhere/page.html");
         put(&outside, page);
         std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
@@ -408,7 +416,7 @@ fn the_command_for_a_restored_event_stays_in_the_project() {
 
     // The controls: the plain events are refused by the preflight, and are not given a command.
     for (name, event) in [("plain", generate()), ("plain-insert", insert())] {
-        let mut p = Project::new(&format!("command-{name}"));
+        let mut p = Project::monorepo(&format!("command-{name}"));
         put(&p.tmp.join("elsewhere/page.html"), HERO);
         std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
         let ev = p.restored(&event);
@@ -480,7 +488,7 @@ fn the_printed_command_names_the_page() {
 /// The server remembers the source of a locator, and passes it as `--file` for the next event with the same one.
 #[test]
 fn a_remembered_source_that_became_a_link_out_is_refused() {
-    let mut p = Project::new("remembered");
+    let mut p = Project::monorepo("remembered");
     put(&p.app("src/page.html"), "<h1 id=\"hero\">Hi</h1>\n");
     put(&p.tmp.join("elsewhere/page.html"), "<h1 id=\"hero\">Hi</h1>\n");
     p.journal(&generate());
@@ -537,6 +545,7 @@ fn a_search_that_runs_out_of_time_is_not_handed_to_the_agent() {
     // The search asks `git`, here a slow one, about each file. Without a way out of the project, the agent may search again.
     let run = |link: bool| {
         let mut p = Project::html(&format!("slow-{link}"));
+        std::fs::rename(p.app(".git"), p.tmp.join(".git")).unwrap();
         put(&p.tmp.join("elsewhere/page.html"), "<h1 id=\"hero\">Hi</h1>\n");
         put(&p.tmp.join("bin/git"), "#!/bin/sh\nexec sleep 20\n");
         let run = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
@@ -564,7 +573,7 @@ fn a_link_out_of_the_project_does_not_refuse_an_ordinary_failure() {
     .iter()
     .enumerate()
     {
-        let mut p = Project::new(&format!("ordinary{i}"));
+        let mut p = Project::monorepo(&format!("ordinary{i}"));
         put(&p.app("index.html"), page);
         put(&p.tmp.join("packages/ui/other.html"), "<p>other</p>\n");
         std::os::unix::fs::symlink("../packages/ui", p.app("components")).unwrap();
@@ -580,7 +589,7 @@ fn a_link_out_of_the_project_does_not_refuse_an_ordinary_failure() {
 /// The control for the refusal: a journal may not lead out through a link, the user's own click may.
 #[test]
 fn a_live_event_may_lead_out_through_a_link() {
-    let mut p = Project::new("live-link");
+    let mut p = Project::monorepo("live-link");
     put(&p.tmp.join("elsewhere/page.html"), "<h1 id=\"hero\">Hi</h1>\n");
     std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
     p.start();

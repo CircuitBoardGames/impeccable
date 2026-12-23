@@ -203,7 +203,7 @@ pub fn find_source_file(
     let mut seen: Vec<String> = Vec::new();
     for dir in SOURCE_SEARCH_DIRS {
         let abs_dir = jsp::join(&[cwd, dir]);
-        if !exists(&abs_dir) {
+        if !exists(&abs_dir) || !may_search(&abs_dir, cwd) {
             continue;
         }
         if let Some(r) = walk(
@@ -221,6 +221,34 @@ pub fn find_source_file(
     None
 }
 
+/// impeccable#97: whether a search may start at `dir`, one of its named folders, its links followed. A monorepo has
+/// `components -> ../packages/ui`; a checkout can also commit `src -> ../other-project`, and give its own page the ids
+/// of a page there, so that a click on the one names the other's file. The folder must end up in the project, or in the
+/// git repository the project is in, and not under `.git/`. Below these folders the searches follow no link.
+pub fn may_search(dir: &str, cwd: &str) -> bool {
+    let (Ok(root), Ok(real)) = (std::fs::canonicalize(cwd), std::fs::canonicalize(dir)) else {
+        return false;
+    };
+    // The nearest one: a submodule, or another checkout inside this one, is a repository of its own.
+    let repo_of = |p: &std::path::Path| {
+        p.ancestors()
+            .find(|d| std::fs::symlink_metadata(d.join(".git")).is_ok())
+            .map(|d| d.to_path_buf())
+    };
+    let base = if real.starts_with(&root) {
+        root
+    } else {
+        match (repo_of(&root), repo_of(&real)) {
+            (Some(ours), Some(theirs)) if ours == theirs => ours,
+            _ => return false,
+        }
+    };
+    real.strip_prefix(&base).is_ok_and(|rel| {
+        !rel.components()
+            .any(|c| crate::svelte_component::is_git_name(c.as_os_str()))
+    })
+}
+
 /// impeccable#91: whether the search above can leave the project. It follows a link only at one of the directories it
 /// starts from.
 pub fn source_search_leaves(cwd: &str) -> bool {
@@ -228,7 +256,8 @@ pub fn source_search_leaves(cwd: &str) -> bool {
         return true;
     };
     SOURCE_SEARCH_DIRS.iter().any(|dir| {
-        std::fs::canonicalize(jsp::join(&[cwd, dir])).is_ok_and(|real| !real.starts_with(&root))
+        let dir = jsp::join(&[cwd, dir]);
+        std::fs::canonicalize(&dir).is_ok_and(|real| !real.starts_with(&root)) && may_search(&dir, cwd)
     })
 }
 
@@ -284,4 +313,66 @@ fn walk(
         }
     }
     None
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn tree(name: &str, dirs: &[&str]) -> std::path::PathBuf {
+        let tmp = std::env::temp_dir().join(format!("impeccable-search-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in dirs {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        std::fs::canonicalize(&tmp).unwrap()
+    }
+
+    #[test]
+    fn a_search_folder_may_lead_only_to_the_project_or_its_own_repository() {
+        let dirs = [
+            "mono/.git/hooks", "mono/app/.impeccable", "mono/app/web", "mono/packages/ui", "mono/vendored/.git", "mono/vendored/ui",
+            "mono/Mono.git", "other/.git", "other/src", "plain/app/web", "plain/beside",
+        ];
+        let tmp = tree("may", &dirs);
+        for (app, target, may) in [
+            ("mono/app", "web", true),
+            ("mono/app", "..", true),
+            ("mono/app", "../packages/ui", true),
+            ("mono/app", "../Mono.git", true),
+            ("mono/app", "../vendored/ui", false),
+            ("mono/app", "../../other/src", false),
+            ("mono/app", "../..", false),
+            ("mono/app", "../.git/hooks", false),
+            ("mono/app", "missing", false),
+            // The repository itself is the project here.
+            ("mono", ".git/hooks", false),
+            ("mono", "vendored/ui", true),
+            // With no repository, only the project.
+            ("plain/app", "web", true),
+            ("plain/app", "../beside", false),
+            ("plain/app", "../../other/src", false),
+        ] {
+            let app_dir = tmp.join(app);
+            let link = app_dir.join("src");
+            symlink(target, &link).unwrap();
+            let (cwd, dir) = (app_dir.to_str().unwrap(), link.to_str().unwrap());
+            assert_eq!(may_search(dir, cwd), may, "{app}/src -> {target}");
+            // Whether the search can leave the project, for a journal's event: only through a link it follows.
+            let leaves = may && target.starts_with("..");
+            assert_eq!(source_search_leaves(cwd), leaves, "leaves: {app}/src -> {target}");
+            std::fs::remove_file(&link).unwrap();
+        }
+        // An ordinary folder, and the project folder reached through a link.
+        std::fs::create_dir(tmp.join("mono/app/src")).unwrap();
+        symlink("mono/app", tmp.join("alias")).unwrap();
+        for cwd in ["mono/app", "alias"] {
+            let cwd = tmp.join(cwd);
+            for dir in ["src", "."] {
+                assert!(may_search(cwd.join(dir).to_str().unwrap(), cwd.to_str().unwrap()), "{cwd:?} {dir}");
+            }
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }
