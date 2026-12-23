@@ -5,7 +5,7 @@
 use crate::manifests::{read_manifest_at, read_pointer_entries, RootsManifest};
 use crate::server;
 use crate::util::{
-    exists, inside_or_equal, is_dir, jsp, kill0, read_dir_names_raw, read_dir_raw, read_json,
+    exists, inside_or_equal, is_dir, jsp, kill0, read_dir_raw, read_json,
     rel_fwd, Env,
 };
 use impeccable_common::Io;
@@ -346,27 +346,12 @@ fn has_live_server(app_root: &str) -> bool {
     }
 }
 
-const TERMINAL_SESSION_PHASES: [&str; 2] = ["completed", "discarded"];
-
-/// JS: hasActiveDurableSession(appRoot)
-fn has_active_durable_session(app_root: &str) -> bool {
-    let dir = jsp::join(&[app_root, ".impeccable", "live", "sessions"]);
-    let Some(entries) = read_dir_names_raw(&dir) else {
-        return false;
-    };
-    for name in entries {
-        if !name.ends_with(".snapshot.json") {
-            continue;
-        }
-        if let Some(snap) = read_json(&jsp::join(&[&dir, &name])) {
-            if let Some(phase) = snap.get("phase").and_then(|p| p.as_str()) {
-                if !phase.is_empty() && !TERMINAL_SESSION_PHASES.contains(&phase) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+/// Whether `app_root` has an open session that this machine wrote. A checkout can commit a snapshot or a journal, and
+/// with it chose the app of a monorepo that the live commands use (impeccable#106).
+fn has_active_durable_session(app_root: &str, env: &Env) -> bool {
+    // The store makes its folder; to ask is no reason to make one in every app.
+    [".impeccable/live/sessions", ".impeccable-live/sessions"].iter().any(|dir| is_dir(&jsp::join(&[app_root, dir])))
+        && !crate::session::create_live_session_store(app_root, env, None).list_active_sessions().is_empty()
 }
 
 pub struct LiveRootsResolution {
@@ -409,7 +394,7 @@ pub fn resolve_live_roots(
                 } else {
                     candidates
                         .iter()
-                        .filter(|m| has_active_durable_session(&m.app_root))
+                        .filter(|m| has_active_durable_session(&m.app_root, &env))
                         .cloned()
                         .collect()
                 };

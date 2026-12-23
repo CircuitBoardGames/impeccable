@@ -1279,6 +1279,37 @@ fn a_queued_mount_failure_hides_nothing_from_another_key() {
     }
 }
 
+/// impeccable#106: which app of a monorepo the live commands use from its root is not for a session of the checkout to say.
+#[test]
+fn a_session_of_the_checkout_chooses_no_app() {
+    let p = Project::monorepo("chooses");
+    let roots = ["first", "app", "third"].map(|name| p.tmp.join(name));
+    for root in &roots {
+        put(&root.join("package.json"), "{}\n");
+        put(&root.join(".impeccable/live/roots.json"), &json!({ "version": 1, "appRoot": root, "repoRoot": p.tmp }).to_string());
+    }
+    let entries: Vec<Value> = roots.iter().map(|root| json!({ "appRoot": root })).collect();
+    put(&p.tmp.join(".impeccable/live/app-root.json"), &json!({ "version": 2, "appRoots": entries }).to_string());
+    let chosen = || {
+        let out = p.cmd(&["live-resume"]).current_dir(&p.tmp).output().unwrap();
+        let (answer, said): (Value, _) = (serde_json::from_slice(&out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
+        (answer["active"].clone(), said.contains(&format!("using {}. Other", roots[0].display())))
+    };
+    let first = (json!(false), true);
+    assert_eq!(chosen(), first, "control: with no session it is the first of the list");
+    put(&p.app(&format!(".impeccable/live/sessions/{ID}.snapshot.json")), &json!({ "id": ID, "phase": "generating" }).to_string());
+    assert_eq!(chosen(), first, "a snapshot alone");
+    let event = json!({ "id": ID, "type": "steer", "message": "calmer", "pageUrl": "/" });
+    put(&p.app(&format!(".impeccable/live/sessions/{ID}.jsonl")), &(json!({ "seq": 1, "id": ID, "type": "steer", "event": event }).to_string() + "\n"));
+    assert_eq!(chosen(), first, "with a journal that nobody signed");
+    p.journal(&event);
+    assert_eq!(chosen(), (json!(true), false), "control: the session of this machine");
+    p.journal(&json!({ "id": ID, "type": "discarded" }));
+    let _ = std::fs::remove_file(p.app(&format!(".impeccable/live/sessions/{ID}.snapshot.json")));
+    assert_eq!(chosen(), first, "one that has ended");
+    assert!(!roots[2].join(".impeccable/live/sessions").exists(), "an app that is only asked gets no folder");
+}
+
 /// A key file that goes away while the server runs takes no session from it, and a command with the new key does not close one.
 #[test]
 fn a_running_server_keeps_the_key_it_read() {
