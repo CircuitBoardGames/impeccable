@@ -94,7 +94,9 @@ pub struct HealOutcome {
 fn heal_artifact(cwd: &str, artifact: &Value) -> Option<HealOutcome> {
     let path = artifact.get("path")?.as_str()?.to_string();
     let abs = jsp::resolve(cwd, &[&path]);
-    if !inside_project(cwd, &abs) {
+    // A checkout can commit the journal, and a link on the way to the file: this deleted or rewrote the file of another
+    // project (impeccable#104).
+    if !crate::source_search::may_name(&path, cwd) {
         return Some(HealOutcome {
             path,
             action: "refused_outside_project",

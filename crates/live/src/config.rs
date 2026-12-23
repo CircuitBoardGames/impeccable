@@ -183,11 +183,26 @@ pub fn resolve_files(root_dir: &str, config: &LiveConfig) -> Vec<String> {
     out
 }
 
-/// `files` as `resolve_files` gives them, in two lists: those the tool may write, and those that end outside the project
-/// and its repository, their links followed. A checkout commits the list, and live mode wrote its tag to `../other/index.html`
+/// The files of `resolve_files` that the tool may write, and the entries it refuses: those that end outside the project and
+/// its repository, their links followed. A checkout commits the list, and live mode wrote its tag to `../other/index.html`
 /// at the start, with no click (impeccable#104). A monorepo may name a page of its own repository, as in the search (#97).
-pub fn split_files(root_dir: &str, files: Vec<String>) -> (Vec<String>, Vec<String>) {
-    files.into_iter().partition(|file| crate::source_search::may_name(file, root_dir))
+/// A glob that begins outside is refused as it is written, so no name of a file there gets into an answer.
+pub fn page_files(root_dir: &str, config: &LiveConfig) -> (Vec<String>, Vec<String>) {
+    let ours = |file: &String| crate::source_search::may_name(file, root_dir);
+    let (entries, mut refused): (Vec<String>, Vec<String>) = config.files().into_iter().partition(|entry| {
+        if !is_glob(entry) {
+            return ours(entry);
+        }
+        let fixed = &entry[..entry.find(['*', '?', '[']).unwrap_or(0)];
+        fixed.rfind('/').is_none_or(|end| ours(&entry[..end.max(1)].to_string()))
+    });
+    let mut raw = config.raw.clone();
+    if let Some(raw) = raw.as_object_mut() {
+        raw.insert("files".into(), entries.into());
+    }
+    let (files, more) = resolve_files(root_dir, &LiveConfig { raw }).into_iter().partition(ours);
+    refused.extend(more);
+    (files, refused)
 }
 
 #[derive(Debug, Clone)]

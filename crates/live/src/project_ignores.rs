@@ -33,7 +33,7 @@
 //! appRoot's path inside the repo is prefixed), so waivers spelled from
 //! either root match through the resolver's suffix expansion.
 
-use crate::config::{resolve_files, LiveConfig};
+use crate::config::{page_files, LiveConfig};
 use crate::paths::resolve_live_config_path;
 use crate::util::{jsp, safe_read, Env};
 use serde_json::{Map, Value};
@@ -192,7 +192,8 @@ fn read_live_served_pages(
             Value::Array(files.iter().map(|f| Value::String(f.clone())).collect()),
         );
     }
-    let mut page_files: Vec<String> = resolve_files(app_root, &LiveConfig { raw: with_files })
+    let mut page_files: Vec<String> = page_files(app_root, &LiveConfig { raw: with_files })
+        .0
         .into_iter()
         .filter(|rel| {
             // resolveFiles passes literal entries through even when they do

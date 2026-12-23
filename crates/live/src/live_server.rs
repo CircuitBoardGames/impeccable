@@ -494,6 +494,13 @@ fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
                 .map(String::from);
             if let Some(line) = line {
                 if let Ok(j) = serde_json::from_str::<Value>(&line) {
+                    let refused = |r: &&Value| r["error"] == "file_outside_project";
+                    for result in j["results"].as_array().into_iter().flatten().filter(refused) {
+                        println(io, &format!(
+                            "Not touched, outside this project: {}. If an older version put its tag there, take out the lines from impeccable-live-start to impeccable-live-end.",
+                            crate::instructions::one_line(&js_display(&result["file"]))
+                        ));
+                    }
                     if j.get("removed") == Some(&Value::Bool(true)) {
                         let file = j
                             .get("file")

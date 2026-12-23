@@ -2,7 +2,7 @@
 //! persist the roots manifest, check config, start/reuse the helper server,
 //! inject, scan for config drift, print the boot payload.
 
-use crate::config::{glob_to_regex, resolve_files, split_files, LiveConfig};
+use crate::config::{glob_to_regex, page_files, LiveConfig};
 use crate::instructions::boot_instructions;
 use crate::live_target::resolve_live_target;
 use crate::manifests::write_roots_manifest;
@@ -230,7 +230,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     let config = LiveConfig {
         raw: check_result.get("config").cloned().unwrap_or(Value::Null),
     };
-    let (resolved_files, _) = split_files(&active_cwd, resolve_files(&active_cwd, &config));
+    let (resolved_files, refused_files) = page_files(&active_cwd, &config);
     let drift = scan_for_drift(&active_cwd, &resolved_files, &config);
 
     // 5. Surface brief.
@@ -327,6 +327,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     if let Some(obj) = payload.as_object_mut() {
         if let Some(warning) = status.as_ref().and_then(|s| s.get("sessionWarning")) {
             obj.insert("sessionWarning".into(), warning.clone());
+        }
+        if !refused_files.is_empty() {
+            obj.insert("refusedFiles".into(), json!(refused_files));
         }
         if no_live_bar {
             obj.insert("liveBarHidden".into(), json!(live_bar_hidden));

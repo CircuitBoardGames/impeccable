@@ -1323,7 +1323,7 @@ fn a_committed_config_names_no_page_outside_the_project() {
     for link in ["public", "linked"] {
         std::os::unix::fs::symlink("../other", p.app(link)).unwrap();
     }
-    let outside = ["../other/index.html", "linked/index.html", "public/index.html", "../other/none.html"];
+    let outside = ["../other/index.html", "linked/index.html", "public/**/*.html", "../other/none.html"];
     let config = |files: &[&str]| json!({ "files": files, "insertBefore": "</body>", "commentSyntax": "html" }).to_string();
     let files = ["../other/index.html", "index.html", "linked/index.html", "public/**/*.html", "../other/none.html"];
     put(&p.app(".impeccable/live/config.json"), &config(&files));
@@ -1342,10 +1342,29 @@ fn a_committed_config_names_no_page_outside_the_project() {
     put(&p.tmp.join("other/index.html"), &tagged);
     check(&p.json(&["live-inject", "--remove"])["results"], "removed", &refused);
     assert_eq!(other(&p), tagged, "its own live mode may be running");
+    // An older version's journal names them, and so can the checkout.
+    let journal = |path: &str| json!({ "version": 1, "artifacts": [
+        { "kind": "created", "path": path, "marker": "<html>" }, { "kind": "patched", "path": path, "patch": "live-tag" },
+    ] }).to_string();
+    for (path, args) in [("linked/index.html", &["live-inject", "--remove"][..]), ("../other/index.html", &["live-inject", "--port", "8400"])] {
+        put(&p.app(".impeccable/live/inject-journal.json"), &journal(path));
+        let answer = p.json(args);
+        assert!(answer["healed"].is_null(), "{path}: {answer}");
+        assert_eq!(other(&p), tagged, "{path}");
+    }
+    put(&p.app("mine.html"), &tagged);
+    put(&p.app(".impeccable/live/inject-journal.json"), &journal("mine.html"));
+    assert_eq!(p.json(&["live-inject", "--remove"])["healed"][0]["action"], json!("removed"), "control: a file of the project");
     // What the start of live mode tells the agent.
     p.start();
     let boot = p.json(&["live", "--allow-missing-context"]);
     assert_eq!((&boot["pageFiles"], &boot["configDrift"]), (&json!(["index.html"]), &json!(null)), "{boot}");
+    assert!(outside.iter().all(|file| boot["refusedFiles"].as_array().unwrap().contains(&json!(file))), "{boot}");
+    let script = p.request("GET", "/live.js", &json!({}));
+    let names = script.lines().find(|line| line.contains("__IMPECCABLE_PROJECT_IGNORES__") && line.contains("pageFiles")).unwrap();
+    assert!(names.contains("index.html") && !names.contains("other") && !names.contains("public/"), "{names}");
+    let stopped = String::from_utf8(p.run(&["live-server", "stop"]).stdout).unwrap();
+    assert_eq!(stopped.matches("Not touched, outside this project: ").count(), outside.len(), "{stopped}");
     p.kill();
     // With nothing else in the list, live mode does not start.
     refused.truncate(1);

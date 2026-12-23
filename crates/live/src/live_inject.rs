@@ -2,7 +2,7 @@
 //! the live script tag (or framework adapter) named by
 //! `.impeccable/live/config.json`.
 
-use crate::config::{resolve_files, split_files, validate_config, LiveConfig};
+use crate::config::{page_files, validate_config, LiveConfig};
 use crate::gitignore::ensure_live_git_ignores;
 use crate::inject::tag_strategy::{insert_tag, patch_csp_meta, remove_tag, revert_csp_meta};
 use crate::inject::{
@@ -115,7 +115,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
         return 1;
     }
     let config = LiveConfig { raw: cfg };
-    let (resolved_files, outside) = split_files(&cwd, resolve_files(&cwd, &config));
+    let (resolved_files, outside) = page_files(&cwd, &config);
     let refused = outside.into_iter().map(|file| json!({ "file": file, "error": "file_outside_project" }));
     let resolved = resolve_framework(&cwd, Some(&config));
     let is_adapter = resolved.as_ref().map(|r| r.is_adapter()).unwrap_or(false);
