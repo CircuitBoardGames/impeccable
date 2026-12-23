@@ -1053,6 +1053,12 @@ fn a_session_the_server_has_is_not_unread() {
         assert_eq!((&resume["active"], &resume["snapshot"]["id"]), (&json!(true), &json!(ID)), "{resume}");
         assert!(resume["nextAction"].as_str().unwrap().contains("live-poll"), "{resume}");
     }
+    // With nothing queued, the next poll is still the way to go on: only the server can read the journal.
+    let answer = p.request("POST", "/poll", &json!({ "id": ID, "type": "steer_done", "message": "calmer now" }));
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let resume = from_sandbox(&p, &["live-resume", "--id", ID]);
+    assert!(resume["pendingEvent"].is_null(), "control: {resume}");
+    assert!(resume["nextAction"].as_str().unwrap().contains("the running server has session"), "{resume}");
     // The source is checked for leftovers whatever the key: the server would close the session.
     let checkpoint = json!({ "id": ID, "type": "checkpoint", "revision": 1, "phase": "generating", "sourceFile": "index.html" });
     let answer = p.request("POST", "/events", &checkpoint);
