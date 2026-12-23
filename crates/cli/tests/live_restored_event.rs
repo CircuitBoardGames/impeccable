@@ -966,11 +966,13 @@ fn a_journal_this_machine_did_not_write_gives_no_orders() {
                 p.start();
             }
             assert_eq!(p.json(&["live-resume"])["active"], json!(ours), "{name}");
-            // `live-status` lists the session, and never its text.
-            for (verb, shown) in [("live-resume", "evil"), ("live-status", ID)] {
-                let out = p.run(&[verb]);
-                assert_eq!(String::from_utf8_lossy(&out.stdout).contains(shown), ours, "{name} {verb} {up}");
-            }
+            // `live-status` names a session that is not read, but not as an active one, and no verb shows its text.
+            let status = p.json(&["live-status"]);
+            assert_eq!(status["activeSessions"].to_string().contains(ID), ours, "{name} {up}");
+            assert_eq!(status["unreadSessions"]["ids"], if ours { json!(null) } else { json!([ID]) }, "{name} {up}");
+            assert!(ours || !status.to_string().contains("evil"), "{name} {up}");
+            let out = p.run(&["live-resume"]);
+            assert_eq!(String::from_utf8_lossy(&out.stdout).contains("evil"), ours, "{name} {up}");
         }
         let ev = p.poll();
         assert_eq!(ev["type"], json!(if ours { "steer" } else { "timeout" }), "{name}: {ev}");

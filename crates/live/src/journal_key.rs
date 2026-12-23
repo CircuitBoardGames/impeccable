@@ -362,13 +362,17 @@ mod tests {
         std::fs::create_dir_all(&app).unwrap();
         let user = format!("impeccable-{}", unsafe { libc::getuid() });
         let key = "ab".repeat(32);
-        for dir in [app.join(".impeccable"), app.join("tmp").join(&user), repo.join("tmp").join(&user)] {
+        // Another project this user cloned: outside this checkout, and its files are this user's.
+        let clone = home.0.join("clone");
+        for dir in [app.join(".impeccable"), app.join("tmp").join(&user), repo.join("tmp").join(&user), clone.clone()] {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(FILE), &key).unwrap();
         }
         std::os::unix::fs::symlink(&app, home.0.join("alias")).unwrap();
         std::fs::create_dir(home.0.join("tmp")).unwrap();
         std::os::unix::fs::symlink(app.join("tmp").join(&user), home.temp_key().parent().unwrap()).unwrap();
+        std::fs::create_dir(home.0.join("tmp2")).unwrap();
+        std::os::unix::fs::symlink(&clone, home.0.join("tmp2").join(&user)).unwrap();
         let text = |p: &Path| p.to_str().unwrap().to_string();
         let good = home.env();
         let project = text(&app);
@@ -379,6 +383,7 @@ mod tests {
             ("temp in the project", good["HOME"].clone(), text(&app.join("tmp"))),
             ("temp in the repository", good["HOME"].clone(), text(&repo.join("tmp"))),
             ("the temp folder is a link into it", good["HOME"].clone(), good["TMPDIR"].clone()),
+            ("the temp folder is a link to another project", good["HOME"].clone(), text(&home.0.join("tmp2"))),
             ("relative", ".".to_string(), "tmp".to_string()),
         ] {
             let env = Env::from([("HOME".to_string(), home_dir), ("TMPDIR".to_string(), temp)]);
