@@ -1171,8 +1171,7 @@ fn transaction_signer(cwd: &str, env: &Env, create: bool) -> crate::journal_key:
 /// server start writes what is in it over the files it names, and a checkout can commit one.
 pub fn read_manual_apply_transaction(cwd: &str, env: &Env) -> Option<Value> {
     let file = manual_apply_transaction_path(cwd, env);
-    let regular = std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file());
-    if !regular || !live_folder_is_real("", cwd, env) {
+    if !live_folder_is_real("", cwd, env) {
         return None;
     }
     let mut transaction = read_json(&file)?;

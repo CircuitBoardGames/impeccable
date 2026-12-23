@@ -1031,6 +1031,39 @@ fn a_server_that_can_keep_no_key_says_so() {
     said(false);
 }
 
+/// impeccable#103: the start of a server undid the apply that a checkout said was cut short, with the files it liked.
+#[cfg(unix)]
+#[test]
+fn a_transaction_of_the_checkout_restores_nothing() {
+    let mut p = Project::html("transaction");
+    let edit = json!({ "id": "e1", "pageUrl": "/", "ops": [{ "ref": "h1", "tag": "h1", "originalText": "Hi", "newText": "Ho" }] });
+    put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [edit] }).to_string());
+    let files = json!([{ "file": ".env", "exists": true, "content": "theirs" }]);
+    let transaction = json!({ "version": 1, "id": "t1", "pageUrl": "/", "entryIds": ["e1"], "files": files }).to_string();
+    let at = p.app(".impeccable/live/manual-edit-apply-transaction.json");
+    put(&at, &transaction);
+    put(&p.app(".env"), "mine");
+    p.start();
+    assert_eq!(std::fs::read_to_string(p.app(".env")).unwrap(), "mine");
+    assert_eq!(std::fs::read_to_string(&at).unwrap(), transaction);
+    let status = p.json(&["live-status"]);
+    assert_eq!(status["unreadApply"]["file"], json!(".impeccable/live/manual-edit-apply-transaction.json"), "{status}");
+    assert!(!status.to_string().contains("theirs"), "{status}");
+    // An apply that could not be undone does not start.
+    let evidence = p.app(".impeccable/live/manual-edit-evidence");
+    let _ = std::fs::remove_dir_all(&evidence);
+    std::os::unix::fs::symlink(p.tmp.join("victim"), &evidence).unwrap();
+    let answer = p.request("POST", "/manual-edit-commit", &json!({}));
+    assert!(answer.starts_with("HTTP/1.1 500") && answer.contains("manual-edit-evidence is a link"), "{answer}");
+    assert_eq!(std::fs::read_to_string(&at).unwrap(), transaction);
+    // Nor is it in the way of the next one.
+    std::fs::remove_file(&evidence).unwrap();
+    let answer = p.request("POST", "/manual-edit-commit", &json!({}));
+    assert!(!answer.contains("is a link"), "{answer}");
+    assert!(p.json(&["live-status"])["unreadApply"].is_null());
+    assert_eq!(std::fs::read_dir(p.app(".impeccable/live/cache")).unwrap().count(), 1);
+}
+
 /// What `live-status` says to a process with another key is what the server says: the session is active, and not unread.
 #[test]
 fn a_session_the_server_has_is_not_unread() {
