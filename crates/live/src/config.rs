@@ -145,7 +145,7 @@ pub fn glob_to_regex(pattern: &str) -> Regex {
     Regex::new(&re).unwrap_or_else(|_| Regex::new("^$").unwrap())
 }
 
-fn is_glob(s: &str) -> bool {
+pub fn is_glob(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('[')
 }
 

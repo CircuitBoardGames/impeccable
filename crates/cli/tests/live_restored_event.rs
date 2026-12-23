@@ -1370,7 +1370,7 @@ fn a_committed_config_names_no_page_outside_the_project() {
     assert!(names.contains("index.html") && !names.contains("other") && !names.contains("public/"), "{names}");
     let stopped = String::from_utf8(p.run(&["live-server", "stop"]).stdout).unwrap();
     assert_eq!(stopped.matches("Not touched, outside this project: ").count(), outside.len() + 1, "{stopped}");
-    assert!(stopped.contains("outside this project: linked/old.html."), "{stopped}");
+    assert!(["linked/old.html.", "what public/**/*.html finds there."].iter().all(|what| stopped.contains(&format!("outside this project: {what}"))), "{stopped}");
     p.kill();
     // With nothing else in the list, live mode does not start.
     refused.truncate(1);
@@ -1384,7 +1384,7 @@ fn a_committed_config_names_no_page_outside_the_project() {
     assert_eq!(answer["results"][0]["inserted"], json!(true), "{answer}");
     // Its journal takes the tag out of that page again, and deletes no file of the repository around the app.
     put(&p.app(".impeccable/live/config.json"), &config(&["index.html"]));
-    let (env, text) = (p.tmp.join("other/.env"), "KEY=1\n\n\n\n<ImpeccableLiveRoot />\n\n\n\n");
+    let (env, text) = (p.tmp.join("other/.env"), "KEY=1\n\n\n\nimport ImpeccableLiveRoot from 'x';\n\n\n\n");
     put(&env, text);
     put(&p.app(".impeccable/live/inject-journal.json"), &json!({ "version": 1, "artifacts": [
         { "kind": "created", "path": "../other/.env", "marker": "KEY" }, { "kind": "created", "path": "linked/.env", "marker": "KEY" },
@@ -1396,6 +1396,49 @@ fn a_committed_config_names_no_page_outside_the_project() {
     assert_eq!(answer["healed"], json!([{ "path": "../other/index.html", "action": "unpatched" }]), "{answer}");
     assert_eq!(std::fs::read_to_string(&env).unwrap(), text);
     assert!(!other(&p).contains("localhost:8400"));
+}
+
+/// impeccable#104: a glob that finds one page outside still serves its pages inside, each page once and in the list's order. A
+/// page that only the journal knows stays there until it has been named.
+#[test]
+fn a_glob_that_finds_a_page_outside_serves_those_inside() {
+    let p = Project::html("partly");
+    let page = "<html>\n<body>\n</body>\n</html>\n";
+    let other = p.tmp.join("other/index.html");
+    for file in [other.clone(), p.app("docs/a.html"), p.app("src/b.html"), p.app("src/c.html"), p.app("src/x.html")] {
+        put(&file, page);
+    }
+    std::os::unix::fs::symlink("../../other/index.html", p.app("docs/old.html")).unwrap();
+    let files = ["src/c.html", "src/*.html", "docs/*.html", "index.html", "src/c.html", "none.html"];
+    put(&p.app(".impeccable/live/config.json"), &json!({ "files": files, "exclude": ["src/x.html"], "insertBefore": "</body>", "commentSyntax": "html" }).to_string());
+    let journal = p.app(".impeccable/live/inject-journal.json");
+    let record = json!({ "kind": "patched", "path": "../other/index.html", "patch": "live-tag" });
+    let old = json!({ "version": 1, "artifacts": [record] }).to_string();
+    put(&journal, &old);
+    let told = |answer: &Value| answer["results"].as_array().unwrap().iter()
+        .map(|r| format!("{} {}", r["file"].as_str().unwrap_or("-"), r["error"].as_str().unwrap_or("done"))).collect::<Vec<_>>();
+    let expected = [
+        "docs/*.html file_outside_project", "../other/index.html file_outside_project",
+        "src/c.html done", "src/b.html done", "docs/a.html done", "index.html done", "none.html file_not_found",
+    ];
+    for _ in 0..3 {
+        assert_eq!(told(&p.json(&["live-inject", "--port", "8400"])), expected);
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(&journal).unwrap()).unwrap();
+        let artifacts = kept["artifacts"].as_array().unwrap();
+        assert_eq!((artifacts.len(), artifacts.iter().filter(|a| **a == record).count()), (5, 1), "{kept}");
+    }
+    let mut removed = told(&p.json(&["live-inject", "--remove"]));
+    removed.sort();
+    let mut sorted = expected.to_vec();
+    sorted.sort();
+    assert_eq!(removed, sorted);
+    assert!(!journal.exists() && std::fs::read_to_string(p.app("docs/a.html")).unwrap() == page);
+    // A framework that has its own way in says so too.
+    put(&p.app("nuxt.config.ts"), "export default defineNuxtConfig({});\n");
+    put(&journal, &old);
+    assert!(p.json(&["live-inject", "--port", "8400"])["adapter"] == "nuxt" && journal.exists());
+    assert_eq!(told(&p.json(&["live-inject", "--remove"])).last().unwrap(), "../other/index.html file_outside_project");
+    assert!(!journal.exists() && std::fs::read_to_string(&other).unwrap() == page);
 }
 
 /// A key file that goes away while the server runs takes no session from it, and a command with the new key does not close one.

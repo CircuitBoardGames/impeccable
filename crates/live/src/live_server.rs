@@ -496,9 +496,11 @@ fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
                 if let Ok(j) = serde_json::from_str::<Value>(&line) {
                     let refused = |r: &&Value| r["error"] == "file_outside_project";
                     for result in j["results"].as_array().into_iter().flatten().filter(refused) {
+                        let file = crate::instructions::one_line(&js_display(&result["file"]));
+                        // The pages that a glob finds inside were cleaned.
+                        let what = if crate::config::is_glob(&file) { format!("what {file} finds there") } else { file };
                         println(io, &format!(
-                            "Not touched, outside this project: {}. If an older version put its tag there, take out the lines from impeccable-live-start to impeccable-live-end.",
-                            crate::instructions::one_line(&js_display(&result["file"]))
+                            "Not touched, outside this project: {what}. If an older version put its tag there, take out the lines from impeccable-live-start to impeccable-live-end."
                         ));
                     }
                     if j.get("removed") == Some(&Value::Bool(true)) {
