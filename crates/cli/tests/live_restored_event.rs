@@ -1007,21 +1007,51 @@ fn a_restart_restores_what_the_page_sent() {
     assert_eq!(p.poll()["type"], json!("timeout"));
 }
 
+/// Where no folder can hold a key, the server says at its start that nothing will be restored.
+#[test]
+fn a_server_that_can_keep_no_key_says_so() {
+    let mut p = Project::monorepo("keyless");
+    let mut said = |home_can: bool| {
+        p.start();
+        p.kill();
+        let log = std::fs::read_to_string(p.tmp.join("server.log")).unwrap();
+        assert_eq!(log.contains("no folder can keep the key"), !home_can, "{log}");
+        assert_eq!(p.home().join(".impeccable/live-journal.key").is_file(), home_can);
+        std::fs::remove_dir_all(p.home()).unwrap();
+        // The temp folder of these tests is in the repository.
+        put(&p.home().join(".impeccable"), "");
+    };
+    said(true);
+    said(false);
+}
+
 /// What `live-status` says to a process with another key is what the server says: the session is active, and not unread.
 #[test]
 fn a_session_the_server_has_is_not_unread() {
     let mut p = Project::html("sandbox");
     p.journal(&json!({ "id": ID, "type": "steer", "message": "calmer", "pageUrl": "/" }));
-    let from_sandbox = |p: &Project| -> Value {
-        let mut c = p.cmd(&["live-status"]);
+    let from_sandbox = |p: &Project, args: &[&str]| -> Value {
+        let mut c = p.cmd(args);
         let out = c.env("HOME", p.tmp.join("home2")).env("TMPDIR", p.tmp.join("t2")).output().unwrap();
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    assert_eq!(from_sandbox(&p)["unreadSessions"]["ids"], json!([ID]), "control: it cannot read it");
+    assert_eq!(from_sandbox(&p, &["live-status"])["unreadSessions"]["ids"], json!([ID]), "control: it cannot read it");
     p.start();
-    let status = from_sandbox(&p);
+    let status = from_sandbox(&p, &["live-status"]);
     assert_eq!(status["activeSessions"][0]["id"], json!(ID));
     assert!(status["unreadSessions"].is_null(), "{status}");
+    assert!(from_sandbox(&p, &["live-resume"])["unreadSessions"].is_null());
+    // The source is checked for leftovers whatever the key: the server would close the session.
+    let checkpoint = json!({ "id": ID, "type": "checkpoint", "revision": 1, "phase": "generating", "sourceFile": "index.html" });
+    let answer = p.request("POST", "/events", &checkpoint);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let clean = std::fs::read_to_string(p.app("index.html")).unwrap();
+    put(&p.app("index.html"), &format!("<!-- impeccable-carbonize-start {ID} -->\n{clean}"));
+    let complete = from_sandbox(&p, &["live-complete", "--id", ID]);
+    assert_eq!((&complete["ok"], &complete["error"]), (&json!(false), &json!("source_dirty")), "{complete}");
+    put(&p.app("index.html"), &clean);
+    let complete = from_sandbox(&p, &["live-complete", "--id", ID]);
+    assert_eq!((&complete["ok"], &complete["phase"], &complete["snapshot"]), (&json!(true), &json!("complete"), &json!(null)), "{complete}");
 }
 
 /// A `discard` that cannot be written is not said to be done: the session is open again after a restart.

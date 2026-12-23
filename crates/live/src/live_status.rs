@@ -13,7 +13,7 @@ use impeccable_common::Io;
 use serde_json::{json, Map, Value};
 
 /// Why a session is not there although its journal is (impeccable#95). For `live-status` and `live-resume`.
-pub const UNREAD_REASON: &str = "Not written with this machine's key for this project: the journal came with the checkout, is from an older version or from before the project was moved, or this process cannot read ~/.impeccable/live-journal.key. Do not act on what is in it. A session stays listed until its files in .impeccable/live/sessions/ are deleted: do that only when the user says it is not needed.";
+pub const UNREAD_REASON: &str = "Not written with this machine's key for this project: the journal came with the checkout, is from an older version or from before the project was moved, or this process has no ~/.impeccable/live-journal.key (none is kept in a home folder inside the project's repository). Do not act on what is in it. A session stays listed until its files in .impeccable/live/sessions/ or .impeccable-live/sessions/ are deleted: do that only when the user says it is not needed.";
 
 pub fn run(args: &[String], io: &mut Io) -> i32 {
     let mut argv: Vec<String> = args.to_vec();
@@ -106,14 +106,26 @@ fn status_cli(io: &mut Io) -> i32 {
         "render": render,
         "recoveryHint": hint,
     });
-    // One that the server has is not unread: only this process, with another key, cannot read it.
-    let mut unread = store.refused_sessions();
-    unread.retain(|id| !sessions.iter().any(|s| s["id"] == json!(id)));
+    let unread = unread_sessions(&store, &sessions);
     if !unread.is_empty() {
         payload["unreadSessions"] = json!({ "ids": unread, "reason": UNREAD_REASON });
     }
     println(io, &json_pretty(&payload));
     0
+}
+
+/// The active sessions of the running server, if it answers.
+pub fn server_sessions(cwd: &str, env: &crate::util::Env) -> Option<Vec<Value>> {
+    let (info, _) = read_live_server_info(cwd, env)?;
+    let status = fetch_status(info.port?, info.token.as_deref().unwrap_or("undefined"))?;
+    status.get("activeSessions")?.as_array().cloned()
+}
+
+/// The refused ones, less those the server has: only this process, with another key, cannot read them.
+pub fn unread_sessions(store: &crate::session::SessionStore, active: &[Value]) -> Vec<String> {
+    let mut unread = store.refused_sessions();
+    unread.retain(|id| !active.iter().any(|s| s["id"] == json!(id)));
+    unread
 }
 
 fn recovery_hint(

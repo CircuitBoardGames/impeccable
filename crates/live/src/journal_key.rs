@@ -56,8 +56,8 @@ fn places(env: &Env, project: &Path) -> Vec<PathBuf> {
     let repos: Vec<&Path> = project.ancestors().filter(|d| d.join(".git").exists()).collect();
     let (repo, outer) = (*repos.first().unwrap_or(&project), *repos.last().unwrap_or(&project));
     // A home folder can be a repository of the user's own, with the project in it. What tells it from a checkout is the
-    // mode of the key: git and an archive do not keep 0600, see `our_file`.
-    let is_repo = std::fs::canonicalize(&user_home).is_ok_and(|h| h == repo);
+    // number in the key file, see `key_in`; where files have none, it is refused.
+    let is_repo = cfg!(unix) && std::fs::canonicalize(&user_home).is_ok_and(|h| h == repo);
     let mut places = Vec::new();
     if outside(&home, project) && (is_repo || outside(&home, repo)) {
         places.push(home.join(FILE));
@@ -100,20 +100,48 @@ fn our_file(path: &Path) -> bool {
     })
 }
 
+/// The file's own number. A link and a rename keep it, and a copy has another one.
+#[cfg(unix)]
+fn number(m: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(m)
+}
+#[cfg(not(unix))]
+fn number(_: &std::fs::Metadata) -> u64 {
+    0
+}
+
+/// The key in `text`, the content of the file that `m` is of: `<key> <the file's number>`. A checkout or an unpacked archive
+/// can bring a key file, with its mode too, but not know the number it gets.
+fn key_in(text: &str, m: &std::fs::Metadata) -> Option<String> {
+    let (key, of) = text.trim_end().split_once(' ')?;
+    (is_mac(key) && of == number(m).to_string()).then(|| key.to_string())
+}
+
 fn read_key(path: &Path) -> Option<String> {
     if !our_folder(path.parent()?) || !our_file(path) {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
-    let key = text.trim_end();
-    is_mac(key).then(|| key.to_string())
+    key_in(&std::fs::read_to_string(path).ok()?, &std::fs::symlink_metadata(path).ok()?)
 }
 
 /// Whether something is at `path` that can never be a key: an empty file after a power cut, a link, a file others can
-/// read. One that only cannot be read now may be good, and is left alone.
+/// read, a copy. One that only cannot be read now may be good, and is left alone.
 fn spoiled(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
-        && (!our_file(path) || std::fs::read(path).is_ok_and(|b| !is_mac(String::from_utf8_lossy(&b).trim_end())))
+    std::fs::symlink_metadata(path).is_ok_and(|m| {
+        !our_file(path) || std::fs::read(path).is_ok_and(|b| key_in(&String::from_utf8_lossy(&b), &m).is_none())
+    })
+}
+
+/// `dir`, locked, or None if another process holds it for a second: a stopped one would hold this one for ever.
+fn lock_folder(dir: &Path) -> Option<std::fs::File> {
+    let folder = std::fs::File::open(dir).ok()?;
+    let free = |i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        !matches!(folder.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    };
+    (0..50).any(free).then_some(folder)
 }
 
 /// Puts a new key at `path`, unless one is there: of two processes that both start without one, both use the first.
@@ -140,11 +168,11 @@ fn create_key(path: &Path) -> Option<String> {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
         let mut file = open.open(&tmp)?;
-        file.write_all(format!("{key}\n").as_bytes())?;
+        file.write_all(format!("{key} {}\n", number(&file.metadata()?)).as_bytes())?;
         file.sync_all()?;
         // One process at a time, or the rename below puts this key over a good one that another has just made. Where a folder
         // cannot be locked, that can still happen.
-        let _held = std::fs::File::open(dir).and_then(|d| d.lock().map(|()| d));
+        let _held = lock_folder(dir);
         // A link, not a rename: it fails when the name is taken, and the file is never there half written. Not every
         // filesystem has links.
         if spoiled(path) {
@@ -193,6 +221,11 @@ impl Signer {
 
     fn mac(&self, key: &str, kind: &str, id: &str, body: &str) -> String {
         hmac_hex(key.as_bytes(), &["impeccable-live-1", kind, &self.project, id, body])
+    }
+
+    /// Whether there is only the key of this process, so that nothing it writes is read after it.
+    pub fn keeps_nothing(&self) -> bool {
+        self.keys.iter().all(|k| *k == *OWN)
     }
 
     /// The same, but signing with `key`. What goes on is signed like what is there, or one who has only the key it began with
@@ -376,13 +409,29 @@ mod tests {
         assert!(kept.is_file(), "the link was replaced, not what it led to");
     }
 
+    /// A stopped process that holds the folder does not hold every other one.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_folder_is_waited_for_a_second() {
+        let home = Home::new("held");
+        let dir = home.key().parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let held = std::fs::File::open(&dir).unwrap();
+        held.lock().unwrap();
+        assert!(lock_folder(&dir).is_none());
+        assert!(create_key(&home.key()).is_some());
+        drop(held);
+        assert!(lock_folder(&dir).is_some(), "control");
+    }
+
     /// Many starts at once, all of them with a key file that is none.
     #[cfg(unix)]
     #[test]
     fn a_spoiled_key_is_mended_once() {
         let home = Home::new("race");
         std::fs::create_dir_all(home.key().parent().unwrap()).unwrap();
-        for round in 0..40 {
+        // Without the lock, 40 rounds pass now and then.
+        for round in 0..120 {
             std::fs::write(home.key(), "").unwrap();
             let start = std::sync::Barrier::new(16);
             let made: Vec<_> = std::thread::scope(|s| {
@@ -415,11 +464,13 @@ mod tests {
         let module = outer.join("module");
         std::fs::create_dir_all(module.join(".git")).unwrap();
         std::fs::create_dir_all(outer.join(".git")).unwrap();
-        // With the mode of a key: these rows are about the place.
+        // With the mode and the number of a key: these rows are about the place.
         let put_key = |dir: &Path, mode| {
             use std::os::unix::fs::PermissionsExt;
             std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join(FILE), &key).unwrap();
+            std::fs::write(dir.join(FILE), "").unwrap();
+            let own = number(&std::fs::metadata(dir.join(FILE)).unwrap());
+            std::fs::write(dir.join(FILE), format!("{key} {own}\n")).unwrap();
             std::fs::set_permissions(dir.join(FILE), std::fs::Permissions::from_mode(mode)).unwrap();
         };
         for dir in [app.join(".impeccable"), app.join("tmp").join(&user), repo.join("tmp").join(&user), clone.clone()] {
@@ -460,6 +511,15 @@ mod tests {
         for (mode, ours) in [(0o600, true), (0o644, false)] {
             put_key(&repo.join(".impeccable"), mode);
             assert_eq!(Signer::new(&project, &env, false).checked_line("web", &theirs).is_some(), ours, "{mode:o}");
+        }
+        // Unpacked by `tar`, it has the mode, and the number of another file.
+        put_key(&repo.join(".impeccable"), 0o600);
+        let at = repo.join(".impeccable").join(FILE);
+        std::fs::copy(&at, repo.join("copy")).unwrap();
+        std::fs::rename(repo.join("copy"), &at).unwrap();
+        assert!(our_file(&at) && spoiled(&at));
+        for create in [false, true] {
+            assert_eq!(Signer::new(&project, &env, create).checked_line("web", &theirs), None, "a copy");
         }
         // The control: the same key, where the user keeps it.
         put_key(home.key().parent().unwrap(), 0o600);

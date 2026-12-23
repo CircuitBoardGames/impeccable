@@ -199,6 +199,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     // Startup sweeps (JS order).
     {
         let mut st = lock(&shared);
+        if st.store.keeps_nothing() {
+            io.err("[impeccable] no folder can keep the key of the live journals: the home folder and the temp directory are not writable or are in the project's repository. No session is restored after this server stops.\n");
+        }
         manual_apply::rollback_transaction(
             &mut st,
             None,

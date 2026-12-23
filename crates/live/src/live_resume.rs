@@ -319,7 +319,8 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
     };
     let Some(snapshot) = snapshot else {
         let mut answer = json!({ "active": false, "nextAction": "No active durable live session found." });
-        let unread = store.refused_sessions();
+        let active = crate::live_status::server_sessions(&cwd, &env).unwrap_or_default();
+        let unread = crate::live_status::unread_sessions(&store, &active);
         if !unread.is_empty() {
             answer["unreadSessions"] = json!({ "ids": unread, "reason": crate::live_status::UNREAD_REASON });
         }

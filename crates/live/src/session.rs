@@ -200,6 +200,11 @@ impl SessionStore {
                 .any(|(ok, root)| ok && journal_path(root, id).is_ok_and(whole))
     }
 
+    /// Whether no folder can hold a key, so that no session is read after this process.
+    pub fn keeps_nothing(&self) -> bool {
+        self.signer(true).keeps_nothing()
+    }
+
     fn signer(&self, create: bool) -> Signer {
         Signer::new(&self.project, &self.env, create)
     }
@@ -208,8 +213,11 @@ impl SessionStore {
     fn signer_of(&self, id: &str) -> Signer {
         let signer = self.signer(true);
         let cache = snapshot_path(&self.root_dir, id).ok().filter(|_| self.root_ok());
+        let size = journal_path(&self.root_dir, id).ok().and_then(|p| file_size(&p));
         let key = cache
-            .and_then(|p| signed_snapshot(&p, id, &signer).map(|(_, key)| key))
+            .and_then(|p| signed_snapshot(&p, id, &signer))
+            .filter(|(cache, _)| size.is_some() && cache.get(META_JOURNAL_BYTES).and_then(Value::as_i64) == size)
+            .map(|(_, key)| key)
             .or_else(|| self.readable_journal(id).ok().flatten().map(|j| j.key));
         match key {
             Some(key) => signer.with(&key),
@@ -306,7 +314,7 @@ impl SessionStore {
         // `discard` said to be done would leave the session open there.
         if self.refused(&id) {
             return Err(format!(
-                "the journal of session {id} was not written here with this machine's key (~/.impeccable/live-journal.key), so the session cannot go on. Start a new one"
+                "the journal of session {id} was not written here with this machine's key (~/.impeccable/live-journal.key, which is not kept in a home folder inside the project's repository), so the session cannot go on. Start a new one"
             ));
         }
         if nothing_at(&jp) && self.legacy_ok() && regular_file(&legacy) {

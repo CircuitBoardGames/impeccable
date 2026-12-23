@@ -81,11 +81,19 @@ fn complete_cli(argv: &[String], io: &mut Io) -> i32 {
 
     if args.status == "complete" && !args.force {
         let store = create_live_session_store(&cwd, &env, Some(&id));
-        let snapshot = match store.get_snapshot(&id, true) {
-            Ok(s) => s,
-            Err(e) => {
-                crate::util::eprintln(io, &format!("Error: {}", e));
-                return 1;
+        let snapshot = if store.refused(&id) {
+            // impeccable#95: this process has another key than the server, which has the session and would close it.
+            // With no server, `append_event` refuses below.
+            crate::live_status::server_sessions(&cwd, &env)
+                .and_then(|active| active.into_iter().find(|s| s["id"] == json!(id)))
+                .and_then(|s| s.as_object().cloned())
+        } else {
+            match store.get_snapshot(&id, true) {
+                Ok(s) => s,
+                Err(e) => {
+                    crate::util::eprintln(io, &format!("Error: {}", e));
+                    return 1;
+                }
             }
         };
         let source_file = snapshot
@@ -144,7 +152,7 @@ fn complete_cli(argv: &[String], io: &mut Io) -> i32 {
         .unwrap_or(false)
     {
         let store = create_live_session_store(&cwd, &env, Some(&id));
-        let snapshot = store.get_snapshot(&id, true).ok().flatten();
+        let snapshot = if store.refused(&id) { None } else { store.get_snapshot(&id, true).ok().flatten() };
         let phase = snapshot
             .as_ref()
             .and_then(|s| s.get("phase"))
