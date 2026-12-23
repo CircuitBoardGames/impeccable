@@ -339,7 +339,7 @@ fn insert_scaffold_instructions(event: &Map<String, Value>, self_cmd: &str) -> S
         _ => "after".to_string(),
     };
     format!(
-        "{} If no scaffold payload is present, run {} --id {} --count {} --position {} with the anchor flags from event.insert.anchor, then splice variants at the returned insertLine.",
+        "{} If no scaffold payload is present, run {} --id {} --count {} --position {} with the anchor flags from event.insert.anchor, each as one --flag=\"value\" argument, then splice variants at the returned insertLine.",
         base,
         script_cmd(self_cmd, "live-insert"),
         js_str(event.get("id")),

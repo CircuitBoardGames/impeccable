@@ -5,6 +5,7 @@
 use crate::roots::enter_live_root;
 use crate::source_search::is_generated_file;
 use crate::svelte_component::{
+    file_leaves_project,
     build_svelte_component_css_authoring, scaffold_svelte_component_insert_session,
     session_dir_inside, should_use_svelte_component_injection,
 };
@@ -141,15 +142,15 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
     let cwd = io.cwd.to_string_lossy().into_owned();
     let env = io.env.clone();
 
-    let id = nonempty(arg_val(args, "--id"));
-    let count = parse_count(arg_val(args, "--count").as_deref());
-    let position = nonempty(arg_val(args, "--position"));
-    let element_id = nonempty(arg_val(args, "--element-id"));
-    let classes = nonempty(arg_val(args, "--classes"));
-    let tag = nonempty(arg_val(args, "--tag"));
-    let query = nonempty(arg_val(args, "--query"));
-    let file_path = nonempty(arg_val(args, "--file"));
-    let text = nonempty(arg_val(args, "--text"));
+    let id = nonempty(arg_val_eq(args, "--id"));
+    let count = parse_count(arg_val_eq(args, "--count").as_deref());
+    let position = nonempty(arg_val_eq(args, "--position"));
+    let element_id = nonempty(arg_val_eq(args, "--element-id"));
+    let classes = nonempty(arg_val_eq(args, "--classes"));
+    let tag = nonempty(arg_val_eq(args, "--tag"));
+    let query = nonempty(arg_val_eq(args, "--query"));
+    let file_path = nonempty(arg_val_eq(args, "--file"));
+    let text = nonempty(arg_val_eq(args, "--text"));
     let defer_source_write = args.iter().any(|a| a == "--defer-source-write");
 
     let Some(id) = id else {
@@ -182,6 +183,10 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
     );
     let target_file: String;
     if let Some(fp) = &file_path {
+        if file_leaves_project(fp, &cwd) {
+            eprintln(io, &file_outside_project(fp));
+            return 1;
+        }
         if is_generated_file(fp, &cwd) {
             eprintln(
                 io,

@@ -11,7 +11,7 @@ use crate::svelte_component::{
     find_svelte_component_manifest, inline_svelte_component_accept, remove_svelte_component_session,
 };
 use crate::util::{eprintln, iso_now, json_compact, json_pretty, jsp, println, safe_read, Env};
-use crate::wrap_common::{arg_val, leading_ws, min_leading_spaces, slice_chars};
+use crate::wrap_common::{arg_val, arg_val_eq, leading_ws, min_leading_spaces, slice_chars};
 use impeccable_common::Io;
 use impeccable_core::js::{trim, trim_start, WS};
 use once_cell::sync::Lazy;
@@ -191,7 +191,7 @@ fn accept_cli(args: &[String], io: &mut Io) -> i32 {
     let id = nonempty(arg_val(args, "--id"));
     let variant_num = nonempty(arg_val(args, "--variant"));
     let param_values_raw = nonempty(arg_val(args, "--param-values"));
-    let page_url = nonempty(arg_val(args, "--page-url"));
+    let page_url = nonempty(arg_val_eq(args, "--page-url"));
     let is_discard = args.iter().any(|a| a == "--discard");
     let bake_flag = args.iter().any(|a| a == "--bake");
     let no_bake = args.iter().any(|a| a == "--no-bake");
@@ -1407,6 +1407,25 @@ mod bake_tests {
         // Idempotent: the receipt answers a rerun.
         let again = accept(&dir, &["--id", SESSION, "--variant", "2", "--bake"]);
         assert_eq!(again["alreadyApplied"], json!(true), "{again}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// impeccable#45: the poll passes the page's url as one argument.
+    #[test]
+    fn a_page_url_in_one_argument_names_the_page_to_scrub() {
+        let env: Env = std::env::vars().collect();
+        let dir = project("page-url");
+        let cwd = dir.to_string_lossy().into_owned();
+        let entries = ["/", "/other"]
+            .iter()
+            .map(|page| json!({ "id": page, "pageUrl": page, "ops": [{ "ref": "a", "originalText": "Starter", "newText": "Begin" }] }))
+            .collect();
+        crate::manual_edits::buffer::write_buffer(&cwd, &env, &crate::manual_edits::buffer::Buffer { entries }).unwrap();
+        let result = accept(&dir, &["--id", SESSION, "--variant", "2", "--page-url=/"]);
+        assert_eq!(result["handled"], json!(true), "{result}");
+        let left = crate::manual_edits::buffer::read_buffer(&cwd, &env).entries;
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0]["pageUrl"], json!("/other"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

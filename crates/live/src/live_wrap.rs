@@ -7,6 +7,7 @@ use crate::pending_edits::read_buffer;
 use crate::roots::enter_live_root;
 use crate::source_search::is_generated_file;
 use crate::svelte_component::{
+    file_leaves_project,
     build_svelte_component_css_authoring, scaffold_svelte_component_session,
     should_use_svelte_component_injection, Scaffold,
 };
@@ -109,6 +110,10 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
 
     let target_file: String;
     if let Some(fp) = &file_path {
+        if file_leaves_project(fp, &cwd) {
+            eprintln(io, &file_outside_project(fp));
+            return 1;
+        }
         if is_generated_file(fp, &cwd) {
             eprintln(
                 io,

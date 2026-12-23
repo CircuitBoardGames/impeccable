@@ -722,6 +722,40 @@ pub fn find_svelte_component_manifest(
     Ok(None)
 }
 
+/// `full` with its links followed, if that is a path inside the project and not under `.git/`; else what is wrong.
+fn real_in_project(full: &str, cwd: &str) -> Result<std::path::PathBuf, &'static str> {
+    let (Ok(root), Ok(real)) = (std::fs::canonicalize(cwd), std::fs::canonicalize(full)) else {
+        return Err("escapes project root");
+    };
+    let is_git = |n: &std::ffi::OsStr| {
+        n.to_str()
+            .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
+    };
+    match real.strip_prefix(&root) {
+        Ok(r) if !r.as_os_str().is_empty() => {
+            if r.components()
+                .any(|c| matches!(c, std::path::Component::Normal(n) if is_git(n)))
+            {
+                return Err("is under .git/");
+            }
+        }
+        _ => return Err("escapes project root"),
+    }
+    Ok(real)
+}
+
+/// Whether `live-wrap` or `live-insert` must refuse `--file` (impeccable#45): both read that file into their answer and
+/// write to it, so it is held to the project as the `/source` route is, absolute or not. A file that is not there is
+/// judged by its text, and the verb then reports it missing.
+pub fn file_leaves_project(file: &str, cwd: &str) -> bool {
+    let full = jsp::resolve(cwd, &[file]);
+    if exists(&full) {
+        return real_in_project(&full, cwd).is_err();
+    }
+    let rel = jsp::relative("/", cwd, &full);
+    rel == ".." || rel.starts_with("../") || jsp::is_absolute(&rel)
+}
+
 /// JS: resolveSourceFile(sourceFile, cwd) → abs path or the thrown message.
 pub fn resolve_source_file(source_file: Option<&str>, cwd: &str) -> Result<String, String> {
     let Some(sf) = source_file.filter(|s| !s.is_empty()) else {
@@ -743,24 +777,9 @@ pub fn resolve_source_file(source_file: Option<&str>, cwd: &str) -> Result<Strin
     // `/source` route does (#618), the file must still be inside the project, and not under `.git/` (a committed
     // `src/page.svelte -> ../.git/config`), which a checkout cannot commit and the auditLog rule (#81) also refuses.
     // The resolved path is what is returned, so the read and the write go to the file that was checked.
-    let (Ok(root), Ok(real)) = (std::fs::canonicalize(cwd), std::fs::canonicalize(&full)) else {
-        return Err("Svelte-component source file escapes project root".to_string());
-    };
-    let is_git = |n: &std::ffi::OsStr| {
-        n.to_str()
-            .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
-    };
-    match real.strip_prefix(&root) {
-        Ok(r) if !r.as_os_str().is_empty() => {
-            if r.components()
-                .any(|c| matches!(c, std::path::Component::Normal(n) if is_git(n)))
-            {
-                return Err("Svelte-component source file is under .git/".to_string());
-            }
-        }
-        _ => return Err("Svelte-component source file escapes project root".to_string()),
-    }
-    real.into_os_string()
+    real_in_project(&full, cwd)
+        .map_err(|why| format!("Svelte-component source file {}", why))?
+        .into_os_string()
         .into_string()
         .map_err(|_| "Invalid svelte-component source file".to_string())
 }

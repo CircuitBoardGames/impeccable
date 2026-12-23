@@ -12,8 +12,17 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
 
+/// The answer to a `--file` that is not in the project (`file_leaves_project`).
+pub fn file_outside_project(file: &str) -> String {
+    crate::util::json_compact(&serde_json::json!({
+        "error": "file_outside_project",
+        "file": file,
+        "hint": "--file leaves this project, its links followed. Leave --file out, and the element is searched for, or name a source file inside this project.",
+    }))
+}
+
 /// JS: argVal(args, flag) as live-wrap.mjs spells it: `--flag=value` first,
-/// then `--flag value`.
+/// then `--flag value`. A value from the page is passed the first way: on its own it can look like a flag.
 pub fn arg_val_eq(args: &[String], flag: &str) -> Option<String> {
     let prefix = format!("{}=", flag);
     for a in args {
@@ -24,7 +33,7 @@ pub fn arg_val_eq(args: &[String], flag: &str) -> Option<String> {
     arg_val(args, flag)
 }
 
-/// JS: argVal(args, flag) as live-insert.mjs / live-accept.mjs spell it.
+/// JS: argVal(args, flag) as live-accept.mjs spells it.
 pub fn arg_val(args: &[String], flag: &str) -> Option<String> {
     let idx = args.iter().position(|a| a == flag)?;
     args.get(idx + 1).cloned()

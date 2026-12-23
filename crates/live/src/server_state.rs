@@ -1502,7 +1502,11 @@ fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<S
             resolved_source,
             ..
         } => {
-            if let Some(src) = resolved_source {
+            // One the search reached through a link out of the project is searched for again: as `--file` it is refused.
+            if let Some(src) = resolved_source
+                .as_ref()
+                .filter(|src| !crate::svelte_component::file_leaves_project(src, &cwd))
+            {
                 st.source_resolution_cache
                     .insert(signature.clone(), src.clone());
             }
