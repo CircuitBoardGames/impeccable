@@ -489,7 +489,9 @@ fn normalize_project_file(file: Option<&Value>, cwd: &str) -> Option<String> {
     if rel.is_empty() || rel.starts_with("..") || jsp::is_absolute(&rel) {
         return None;
     }
-    Some(rel)
+    // impeccable#103: with its links followed too. The rollback writes these files, and a checkout can commit the
+    // transaction that names them and holds what to write.
+    crate::source_search::may_name(f, cwd).then_some(rel)
 }
 
 /// JS: collectManualApplyFiles(batch, extraFiles, cwd)
@@ -1828,4 +1830,40 @@ pub fn rollback_transaction(
 /// `Date.now()`-stamped id helper re-export for the routes.
 pub fn now() -> i64 {
     now_i64()
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+
+    /// impeccable#103: a checkout can commit a transaction, the pending edit that makes it count, and a link.
+    #[test]
+    fn a_rollback_writes_only_in_the_project() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in ["app/.git/hooks", "app/.impeccable/live", "other/.git"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        let app = tmp.join("app");
+        for f in ["app/index.html", "other/index.html"] {
+            std::fs::write(tmp.join(f), "before").unwrap();
+        }
+        std::os::unix::fs::symlink("../other", app.join("src")).unwrap();
+        let cwd = app.to_str().unwrap();
+        let env = Env::default();
+        let page = json!({ "id": "e1", "pageUrl": "/", "ops": [{ "ref": "h1", "originalText": "a", "newText": "b" }] });
+        let buffer = crate::manual_edits::buffer::Buffer { entries: vec![page] };
+        crate::manual_edits::buffer::write_buffer(cwd, &env, &buffer).unwrap();
+        let names = ["index.html", "src/index.html", "src/new.html", ".git/hooks/pre-commit"];
+        let files = names.map(|file| json!({ "file": file, "exists": true, "content": "theirs" }));
+        let transaction = json!({ "version": 1, "id": "t1", "pageUrl": "/", "entryIds": ["e1"], "files": files });
+        std::fs::write(manual_apply_transaction_path(cwd, &env), transaction.to_string()).unwrap();
+        let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test");
+        assert_eq!(result.unwrap()["rolledBackFiles"], json!(["index.html"]));
+        assert_eq!(std::fs::read_to_string(app.join("index.html")).unwrap(), "theirs", "control");
+        assert_eq!(std::fs::read_to_string(tmp.join("other/index.html")).unwrap(), "before");
+        assert!(!tmp.join("other/new.html").exists());
+        assert!(!app.join(".git/hooks/pre-commit").exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }

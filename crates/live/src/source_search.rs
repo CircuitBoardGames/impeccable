@@ -250,6 +250,26 @@ pub fn may_search(dir: &str, cwd: &str) -> bool {
     })
 }
 
+/// impeccable#103: whether a file named by the page or by the agent may be named to the agent, read, and rolled back:
+/// the rule above, for a file that may be missing. The page's author chooses the name, so it is judged as the filesystem
+/// reads it (`src/../x`, with `src` a link, is beside the link's target) and as text, which is how the rest reads it.
+pub fn may_name(file: &str, cwd: &str) -> bool {
+    let at = std::path::Path::new(cwd).join(file);
+    let text = jsp::resolve(cwd, &[file]);
+    // Only for a person or an agent is `~` the home folder; a real folder of that name is judged like any other.
+    if file.starts_with('~') && !exists(&text) {
+        return false;
+    }
+    // A missing file is judged by the nearest folder that is there. A link to nowhere leads nobody can say where.
+    let judge = |p: &std::path::Path| {
+        p.ancestors()
+            .find(|a| std::fs::symlink_metadata(a).is_ok())
+            .and_then(|a| a.to_str())
+            .is_some_and(|a| may_search(a, cwd))
+    };
+    judge(&at) && judge(std::path::Path::new(&text))
+}
+
 /// What an answer that found nothing adds: a skipped folder looks like the project's source, and the agent goes on to look
 /// by hand. The names are of the list above, not the checkout's.
 pub fn skipped_folders_hint(cwd: &str) -> String {
@@ -395,6 +415,46 @@ mod link_tests {
             for dir in ["src", "."] {
                 assert!(may_search(cwd.join(dir).to_str().unwrap(), cwd.to_str().unwrap()), "{cwd:?} {dir}");
             }
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#103. `app/src` leads to another repository and `app/ui` to a folder of its own.
+    #[test]
+    fn a_file_may_be_named_only_in_the_project_or_its_own_repository() {
+        let tmp = tree("name", &["mono/.git/hooks", "mono/app/web/deep/deeper", "mono/ui", "other/.git", "other/sub"]);
+        for f in ["mono/app/index.html", "mono/ui/a.html", "other/index.html"] {
+            std::fs::write(tmp.join(f), "").unwrap();
+        }
+        let app = tmp.join("mono/app");
+        symlink("../../other/sub", app.join("src")).unwrap();
+        symlink("../ui", app.join("ui")).unwrap();
+        symlink("../../other/index.html", app.join("page.html")).unwrap();
+        symlink("nowhere", app.join("gone.html")).unwrap();
+        symlink("web/deep/deeper", app.join("in")).unwrap();
+        let abs = |f: &str| tmp.join(f).to_str().unwrap().to_string();
+        for (file, may) in [
+            ("index.html", true),
+            ("web/new/deep.html", true),
+            ("ui/a.html", true),
+            ("../ui/a.html", true),
+            ("web/../index.html", true),
+            (&abs("mono/app/index.html"), true),
+            ("src/a.html", false),
+            ("src/new.html", false),
+            // As text it is the project's own page; the filesystem reads the other project's.
+            ("src/../index.html", false),
+            // The other way round.
+            ("in/../../../other/index.html", false),
+            ("page.html", false),
+            ("gone.html", false),
+            ("../../other/index.html", false),
+            ("../../new.html", false),
+            (&abs("other/index.html"), false),
+            ("../.git/hooks/pre-commit", false),
+            ("~/.bashrc", false),
+        ] {
+            assert_eq!(may_name(file, app.to_str().unwrap()), may, "{file}");
         }
         std::fs::remove_dir_all(&tmp).unwrap();
     }

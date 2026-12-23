@@ -450,6 +450,10 @@ fn normalize_project_source_path(
     if require_exists && !exists(&absolute) {
         return None;
     }
+    // impeccable#103: with its links followed too.
+    if !crate::source_search::may_name(&file, cwd) {
+        return None;
+    }
     if is_generated_file(&absolute, cwd) {
         return None;
     }
@@ -2367,5 +2371,29 @@ mod tests {
         assert_eq!(clear_applied_entries(&cwd, &env, &[json!("applied")]), 0);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), torn);
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+
+    /// impeccable#103: a file the agent reports is read, checked and rolled back only if it is the project's.
+    #[test]
+    fn a_reported_file_behind_a_link_out_is_not_the_projects() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-reported-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in ["app/.git", "other/.git"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+            std::fs::write(tmp.join(d).with_file_name("index.html"), "").unwrap();
+        }
+        std::os::unix::fs::symlink("../other", tmp.join("app/src")).unwrap();
+        let cwd = tmp.join("app").to_string_lossy().into_owned();
+        let own = Some("index.html".to_string());
+        for (file, expected) in [("index.html", own), ("src/index.html", None), ("src/new.html", None)] {
+            assert_eq!(normalize_relative_file(&cwd, Some(&json!(file))), expected, "{file}");
+            assert_eq!(normalize_rollback_path(&cwd, &json!(file)), expected, "{file}");
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

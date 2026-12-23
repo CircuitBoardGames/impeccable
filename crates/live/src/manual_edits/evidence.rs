@@ -209,6 +209,7 @@ pub fn build_manual_edit_evidence_value(cwd: &str, env: &Env, page_url: &Value) 
     } else {
         buffer.entries.clone()
     };
+    let entries: Vec<Value> = entries.into_iter().map(|e| without_outside_hints(e, cwd)).collect();
     let op_count = count_ops(&entries);
 
     if op_count == 0 {
@@ -246,6 +247,22 @@ pub fn build_manual_edit_evidence_value(cwd: &str, env: &Env, page_url: &Value) 
     m.insert("context".into(), Value::Object(ctx));
     m.insert("candidates".into(), Value::Array(candidates));
     Value::Object(m)
+}
+
+/// impeccable#103: `entry` without the source hints that lead out of the project. The page takes them from its own
+/// markup, so the checkout's author chooses them, and the agent is told to open the hinted file first. Everything the
+/// agent, the check and the rollback get is made from these entries.
+fn without_outside_hints(mut entry: Value, cwd: &str) -> Value {
+    for op in entry.get_mut("ops").and_then(Value::as_array_mut).into_iter().flatten() {
+        let leads_out = match op.get("sourceHint").and_then(|h| h.get("file")) {
+            Some(Value::String(file)) => !file.is_empty() && !crate::source_search::may_name(file, cwd),
+            _ => false,
+        };
+        if leads_out {
+            op["sourceHint"] = Value::Null;
+        }
+    }
+    entry
 }
 
 pub(crate) fn count_ops(entries: &[Value]) -> usize {
@@ -859,6 +876,36 @@ mod link_tests {
         let files = collect_search_files(tmp.join("mono/app").to_str().unwrap());
         let found: Vec<&str> = files.iter().map(|f| f.content.as_str()).collect();
         assert_eq!(found, ["shared"]);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#103: the page chooses the hint, and the agent opens the hinted file first.
+    #[test]
+    fn a_hint_out_of_the_project_reaches_nobody() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in ["app/.git", "app/web", "other/.git"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        for f in ["app/web/index.html", "other/index.html"] {
+            std::fs::write(tmp.join(f), "<h1>Hi</h1>\n").unwrap();
+        }
+        std::os::unix::fs::symlink("../other", tmp.join("app/src")).unwrap();
+        let cwd = tmp.join("app").to_string_lossy().into_owned();
+        let env = Env::default();
+        for (file, ours) in [("web/index.html", true), ("src/index.html", false), ("../other/index.html", false)] {
+            let op = json!({ "ref": "h1", "tag": "h1", "originalText": "Hi", "newText": "Ho", "sourceHint": { "file": file, "loc": "1:1" } });
+            let buffer = crate::manual_edits::buffer::Buffer {
+                entries: vec![json!({ "id": "e1", "pageUrl": "/", "ops": [op] })],
+            };
+            crate::manual_edits::buffer::write_buffer(&cwd, &env, &buffer).unwrap();
+            let evidence = build_manual_edit_evidence(&cwd, &env, Some("/"));
+            assert_eq!(evidence["count"], json!(1));
+            let status = &evidence["candidates"][0]["sourceHint"]["status"];
+            assert_eq!(status, &if ours { json!("ok") } else { Value::Null }, "{file}");
+            // In the entries, the ops and the candidates alike.
+            assert_eq!(evidence.to_string().contains(&format!("\"{file}\"")), ours, "{file}");
+        }
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }
