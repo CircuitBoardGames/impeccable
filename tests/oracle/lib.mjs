@@ -135,6 +135,7 @@ export function normalize(text, { ws, home = os.homedir() }) {
   // Audit entries record the rendered message length, which includes that command's path.
   out = out.replace(/"chars":\s*\d+/g, '"chars": <N>');
   // The MAC of a journal line or a snapshot covers the workspace's path and the key: another one in every run.
+  // Its length is always the same, so `__journalBytes` still counts it: 73 bytes a line more than the journal shown here.
   out = out.replace(/,\s*"(?:mac|__mac)":\s*"[0-9a-f]{64}"/g, '');
   // The binary's own path: it may sit under $HOME or the repo.
   if (process.env.IMPECCABLE_BIN) {
