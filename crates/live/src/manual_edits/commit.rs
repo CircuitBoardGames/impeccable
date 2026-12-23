@@ -1399,8 +1399,9 @@ fn rollback_changed_files(
     }
     let mut rollback_failures = Vec::new();
     for file in extra_files {
-        // The agent says it changed a file that is not the project's (impeccable#103): it is not touched, and that is said.
-        if file.as_str().is_some_and(|f| !f.is_empty() && !crate::source_search::may_name(f, cwd)) {
+        // The agent says it changed a file that is not the project's (impeccable#103), or of a package beside it: it is not
+        // touched, and that is said.
+        if file.as_str().is_some_and(|f| !f.is_empty()) && normalize_rollback_path(cwd, file).is_none() {
             rollback_failures.push(json!({ "file": file, "reason": "outside_project" }));
         }
         if let Some(relative) = normalize_rollback_path(cwd, file) {
@@ -2410,6 +2411,15 @@ mod link_tests {
         let (_, failures) = rollback_changed_files(&cwd, &Map::new(), &[json!("index.html"), json!("src/index.html")], &[]);
         let expected = json!([{ "file": "src/index.html", "reason": "outside_project" }, { "file": "index.html", "reason": "no_snapshot" }]);
         assert_eq!(json!(failures), expected);
+        // A package beside this one, in the same repository: it may be named, and is not rolled back.
+        for d in ["ui", "site"] {
+            std::fs::create_dir(tmp.join("app").join(d)).unwrap();
+        }
+        std::fs::write(tmp.join("app/ui/a.html"), "").unwrap();
+        let site = tmp.join("app/site").to_string_lossy().into_owned();
+        assert!(crate::source_search::may_name("../ui/a.html", &site));
+        let (_, failures) = rollback_changed_files(&site, &Map::new(), &[json!("../ui/a.html")], &[]);
+        assert_eq!(json!(failures), json!([{ "file": "../ui/a.html", "reason": "outside_project" }]));
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

@@ -19,7 +19,7 @@ pub const UNREAD_REASON: &str = "Not written with this machine's key for this pr
 pub const KEEPS_NOTHING: &str = "no folder can keep the key of the live journals: the home folder and the temp directory are not writable, or are in the project's repository, or the temp directory's file system does not keep when a file was made. No session is restored after this server stops.";
 
 /// impeccable#103.
-const UNREAD_APPLY_REASON: &str = "Not written with this machine's key for this project: it came with the checkout, or is from an older version, and then holds the user's files as they were before an apply of copy edits that was cut short. Nothing is restored from it. Do not act on what is in it; tell the user that it is there. The next apply moves it to .impeccable/live/cache/.";
+const UNREAD_APPLY_REASON: &str = "Not written with this machine's key for this project: it came with the checkout, or is from an older version or a server that could keep no key, and then holds the user's files as they were before an apply of copy edits that was cut short. Nothing is restored from it. Do not act on what is in it; tell the user that it is there. The next apply moves it to .impeccable/live/cache/.";
 
 pub fn run(args: &[String], io: &mut Io) -> i32 {
     let mut argv: Vec<String> = args.to_vec();
@@ -119,7 +119,12 @@ fn status_cli(io: &mut Io) -> i32 {
     if !unread.is_empty() {
         payload["unreadSessions"] = json!({ "ids": unread, "reason": UNREAD_REASON });
     }
-    if crate::manual_edits::apply::unread_manual_apply_transaction(&cwd, &env) {
+    // The server is asked first: one with another key than this process reads the transaction of the apply that is running.
+    let unread_apply = match &server {
+        Some(server) => server.get("unreadApply") == Some(&Value::Bool(true)),
+        None => crate::manual_edits::apply::unread_manual_apply_transaction(&cwd, &env),
+    };
+    if unread_apply {
         let file = ".impeccable/live/manual-edit-apply-transaction.json";
         payload["unreadApply"] = json!({ "file": file, "reason": UNREAD_APPLY_REASON });
     }

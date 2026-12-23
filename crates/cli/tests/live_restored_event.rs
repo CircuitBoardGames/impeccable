@@ -1049,6 +1049,11 @@ fn a_transaction_of_the_checkout_restores_nothing() {
     let status = p.json(&["live-status"]);
     assert_eq!(status["unreadApply"]["file"], json!(".impeccable/live/manual-edit-apply-transaction.json"), "{status}");
     assert!(!status.to_string().contains("theirs"), "{status}");
+    let log = std::fs::read_to_string(p.tmp.join("server.log")).unwrap();
+    assert!(log.contains("nothing is restored from it"), "{log}");
+    // The page says "rolled back" to any 200.
+    let answer = p.request("POST", "/manual-edit-repair-decision", &json!({ "action": "rollback", "pageUrl": "/" }));
+    assert!(answer.starts_with("HTTP/1.1 409") && answer.contains("manual_edit_transaction_not_read"), "{answer}");
     // An apply that could not be undone does not start.
     let evidence = p.app(".impeccable/live/manual-edit-evidence");
     let _ = std::fs::remove_dir_all(&evidence);
@@ -1061,6 +1066,19 @@ fn a_transaction_of_the_checkout_restores_nothing() {
     let answer = p.request("POST", "/manual-edit-commit", &json!({}));
     assert!(!answer.contains("is a link"), "{answer}");
     assert!(p.json(&["live-status"])["unreadApply"].is_null());
+    // One that the server reads is not unread, whatever key the command has.
+    let mac = p.signer(&p.app(""), &p.home()).sign("transaction", "", &transaction);
+    let mut signed: Value = serde_json::from_str(&transaction).unwrap();
+    signed["mac"] = json!(mac);
+    put(&at, &signed.to_string());
+    let from_sandbox = |p: &Project| -> Value {
+        let mut c = p.cmd(&["live-status"]);
+        let out = c.env("HOME", p.tmp.join("home2")).env("TMPDIR", p.tmp.join("t2")).output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert!(from_sandbox(&p)["unreadApply"].is_null());
+    p.kill();
+    assert!(!from_sandbox(&p)["unreadApply"].is_null(), "control: it cannot read it");
     assert_eq!(std::fs::read_dir(p.app(".impeccable/live/cache")).unwrap().count(), 1);
 }
 

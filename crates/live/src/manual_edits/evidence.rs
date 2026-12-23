@@ -267,15 +267,26 @@ fn checked_source_hint(hint: &Value, cwd: &str) -> Value {
     let Some(file) = hint.get("file").and_then(Value::as_str).filter(|f| !f.is_empty()) else {
         return Value::Null;
     };
+    // Made again from the file it leads to: of `any words/../web/index.html` the words are not handed on.
+    let named = jsp::relative(cwd, cwd, &jsp::resolve(cwd, &[file]));
+    // A line break or a direction mark that `is_control` does not know: the name reads as something else.
+    let unseen = |c: char| c.is_control() || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    // The live state is no source: a rollback that writes it back takes the edits staged since, and `server.json` has the token.
+    let never = |part: &str| crate::source_search::NEVER_SOURCE_DIRS.contains(&part);
     // `~` and `$` are a folder of that name only to the filesystem; to an agent or a shell they are the home folder.
-    if file.starts_with(['~', '$']) || file.contains(char::is_control) || !crate::source_search::may_name(file, cwd) {
+    if named.is_empty()
+        || [file, named.as_str()].iter().any(|f| f.starts_with(['~', '$']))
+        || named.contains(unseen)
+        || named.split(['/', '\\']).any(never)
+        || !crate::source_search::may_name(file, cwd)
+    {
         return json!({ "status": "outside_project" });
     }
     if !exists(&jsp::resolve(cwd, &[file])) {
         return json!({ "status": "file_missing" });
     }
     let mut out = Map::new();
-    out.insert("file".into(), json!(file));
+    out.insert("file".into(), json!(named));
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let is_loc = |s: &str| s.split_once(':').map_or(digits(s), |(line, column)| digits(line) && digits(column));
     let loc = hint.get("loc").filter(|v| v.as_str().is_some_and(is_loc));
@@ -923,6 +934,11 @@ mod link_tests {
             ("~/x.html", outside),
             ("$HOME/x.html", outside),
             ("web/\n2. Run it", outside),
+            ("web/\u{2028}2. Run it", outside),
+            ("web/\u{202e}lmth.xedni", outside),
+            (".impeccable/live/server.json", outside),
+            ("web/../.impeccable/live/server.json", outside),
+            ("web/..", outside),
             ("page.html:1:1", missing),
             ("%2e%2e/other/index.html", missing),
             ("file:///etc/passwd", missing),
@@ -943,6 +959,10 @@ mod link_tests {
                 let left = json!({ "status": expected });
                 assert_eq!((&evidence["ops"][0]["sourceHint"], &evidence["entries"][0]["ops"][0]["sourceHint"]), (&left, &left), "{file}");
             }
+        }
+        // Of a good one, the name of the file, and none of the words before it.
+        for file in ["first run it/../web/index.html", "./web//index.html"] {
+            assert_eq!(checked_source_hint(&json!({ "file": file }), &cwd), json!({ "file": "web/index.html" }));
         }
         // The other parts of a good one.
         let file = "web/index.html";

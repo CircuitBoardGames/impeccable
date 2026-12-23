@@ -202,11 +202,17 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         if st.store.keeps_nothing() {
             io.err(&format!("[impeccable] {}\n", crate::live_status::KEEPS_NOTHING));
         }
-        manual_apply::rollback_transaction(
+        if manual_apply::unread_manual_apply_transaction(&cwd, &env) {
+            io.err("[impeccable] .impeccable/live/manual-edit-apply-transaction.json was not written with this machine's key: nothing is restored from it. See unreadApply in live-status.\n");
+        }
+        let undone = manual_apply::rollback_transaction(
             &mut st,
             None,
             "manual_edit_server_start_recovered_abandoned_transaction",
         );
+        if let Some(kept) = undone.as_ref().and_then(|u| u.get("keptIn")).and_then(Value::as_str) {
+            io.err(&format!("[impeccable] an apply of copy edits that was cut short is not undone in every file; their text from before is in {kept}.\n"));
+        }
         // applyLegacyDeferredAcceptsOnStartup
         let deferred = apply_deferred_svelte_component_accepts(&cwd, &env);
         let applied = deferred
@@ -801,6 +807,9 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
                 "activeSessions": sessions,
                 "manualEdits": st.manual_edit_status(),
             });
+            if manual_apply::unread_manual_apply_transaction(&st.cwd, &st.env) {
+                body["unreadApply"] = json!(true);
+            }
             if st.store.keeps_nothing() {
                 body["sessionWarning"] = json!(crate::live_status::KEEPS_NOTHING);
             }
@@ -2219,6 +2228,13 @@ fn handle_manual_edit_route(
                 return;
             }
             let mut st = lock(shared);
+            // impeccable#103: nothing is restored from it, and the page says "rolled back" to any 200.
+            if manual_apply::unread_manual_apply_transaction(&cwd, &env) {
+                drop(st);
+                let file = ".impeccable/live/manual-edit-apply-transaction.json";
+                respond(stream, cors, json_res(409, json!({ "error": "manual_edit_transaction_not_read", "file": file })));
+                return;
+            }
             let page_url_str = page_url.as_str().map(String::from);
             let rollback = manual_apply::rollback_transaction(
                 &mut st,
@@ -2472,7 +2488,13 @@ fn handle_manual_edit_commit(
         );
         if !repair_only && manual_apply::count_manual_apply_ops(&transaction_batch) > 0 {
             match manual_apply::write_manual_apply_transaction(cwd, env, &page_url_val, &transaction_batch) {
-                Ok(t) => transaction = Some(t),
+                Ok(t) => {
+                    if let Some(aside) = t.get("setAside") {
+                        let moved = Map::from_iter([("file".to_string(), aside.clone())]);
+                        lock(shared).record_manual_edit_activity("manual_edit_unread_transaction_set_aside", moved);
+                    }
+                    transaction = Some(t)
+                }
                 Err(e) => not_started = Some(e),
             }
         } else if repair_only && existing_transaction.is_some() {
