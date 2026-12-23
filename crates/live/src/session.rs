@@ -128,6 +128,15 @@ fn nothing_at(p: &str) -> bool {
 
 /// JS: createLiveSessionStore({ cwd, sessionId })
 pub fn create_live_session_store(cwd: &str, env: &Env, session_id: Option<&str>) -> SessionStore {
+    let store = open_live_session_store(cwd, env, session_id);
+    if store.root_ok() {
+        let _ = std::fs::create_dir_all(&store.root_dir);
+    }
+    store
+}
+
+/// The same store, to read only: it makes no folder (impeccable#106).
+pub fn open_live_session_store(cwd: &str, env: &Env, session_id: Option<&str>) -> SessionStore {
     let root_dir = live_sessions_dir(cwd, env);
     let legacy_root_dir = legacy_live_sessions_dir(cwd, env);
     // impeccable#89: the #85 walk, from the project root down to each store directory. A committed
@@ -137,7 +146,7 @@ pub fn create_live_session_store(cwd: &str, env: &Env, session_id: Option<&str>)
         &impeccable_context::target_args::TargetOptions::default(),
         env,
     );
-    let store = SessionStore {
+    SessionStore {
         root_dir,
         legacy_root_dir,
         session_id: session_id.map(String::from),
@@ -145,11 +154,7 @@ pub fn create_live_session_store(cwd: &str, env: &Env, session_id: Option<&str>)
         cwd: cwd.to_string(),
         env: env.clone(),
         seen_keys: Default::default(),
-    };
-    if store.root_ok() {
-        let _ = std::fs::create_dir_all(&store.root_dir);
     }
-    store
 }
 
 impl SessionStore {
@@ -423,6 +428,11 @@ impl SessionStore {
     /// The sessions there are only journals of that this machine did not write.
     pub fn refused_sessions(&self) -> Vec<String> {
         self.journal_ids().into_iter().filter(|id| self.refused(id)).collect()
+    }
+
+    /// Whether `list_active_sessions` has any: it stops at the first.
+    pub fn has_active_session(&self) -> bool {
+        self.journal_ids().iter().any(|id| self.has(id) && matches!(self.get_snapshot(id, false), Ok(Some(_))))
     }
 
     /// JS: listActiveSessions(): the non-terminal ones.

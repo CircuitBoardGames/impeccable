@@ -1293,20 +1293,23 @@ fn a_session_of_the_checkout_chooses_no_app() {
     let chosen = || {
         let out = p.cmd(&["live-resume"]).current_dir(&p.tmp).output().unwrap();
         let (answer, said): (Value, _) = (serde_json::from_slice(&out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
-        (answer["active"].clone(), said.contains(&format!("using {}. Other", roots[0].display())))
+        let unread = format!("{} has a session that this process cannot read", roots[1].display());
+        (answer["active"].clone(), said.contains(&format!("using {}. Other", roots[0].display())), said.contains(&unread))
     };
-    let first = (json!(false), true);
+    let first = (json!(false), true, false);
     assert_eq!(chosen(), first, "control: with no session it is the first of the list");
     put(&p.app(&format!(".impeccable/live/sessions/{ID}.snapshot.json")), &json!({ "id": ID, "phase": "generating" }).to_string());
     assert_eq!(chosen(), first, "a snapshot alone");
     let event = json!({ "id": ID, "type": "steer", "message": "calmer", "pageUrl": "/" });
     put(&p.app(&format!(".impeccable/live/sessions/{ID}.jsonl")), &(json!({ "seq": 1, "id": ID, "type": "steer", "event": event }).to_string() + "\n"));
-    assert_eq!(chosen(), first, "with a journal that nobody signed");
+    assert_eq!(chosen(), (json!(false), true, true), "with a journal that nobody signed: not chosen, but named");
     p.journal(&event);
-    assert_eq!(chosen(), (json!(true), false), "control: the session of this machine");
+    assert_eq!(chosen(), (json!(true), false, false), "control: the session of this machine");
     p.journal(&json!({ "id": ID, "type": "discarded" }));
     let _ = std::fs::remove_file(p.app(&format!(".impeccable/live/sessions/{ID}.snapshot.json")));
     assert_eq!(chosen(), first, "one that has ended");
+    put(&roots[2].join(format!(".impeccable-live/sessions/{ID}.jsonl")), "{}\n");
+    chosen();
     assert!(!roots[2].join(".impeccable/live/sessions").exists(), "an app that is only asked gets no folder");
 }
 

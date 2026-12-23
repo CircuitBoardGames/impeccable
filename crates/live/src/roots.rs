@@ -346,14 +346,6 @@ fn has_live_server(app_root: &str) -> bool {
     }
 }
 
-/// Whether `app_root` has an open session that this machine wrote. A checkout can commit a snapshot or a journal, and
-/// with it chose the app of a monorepo that the live commands use (impeccable#106).
-fn has_active_durable_session(app_root: &str, env: &Env) -> bool {
-    // The store makes its folder; to ask is no reason to make one in every app.
-    [".impeccable/live/sessions", ".impeccable-live/sessions"].iter().any(|dir| is_dir(&jsp::join(&[app_root, dir])))
-        && !crate::session::create_live_session_store(app_root, env, None).list_active_sessions().is_empty()
-}
-
 pub struct LiveRootsResolution {
     pub manifest: Option<RootsManifest>,
     pub selection: Option<Vec<SelectionCandidate>>,
@@ -392,11 +384,26 @@ pub fn resolve_live_roots(
                 let recovering: Vec<RootsManifest> = if !live_apps.is_empty() {
                     live_apps
                 } else {
-                    candidates
+                    // An open session that this machine wrote. A checkout can commit a snapshot or a journal, and with it
+                    // chose the app (impeccable#106).
+                    let stores: Vec<_> = candidates
                         .iter()
-                        .filter(|m| has_active_durable_session(&m.app_root, &env))
-                        .cloned()
-                        .collect()
+                        .map(|m| crate::session::open_live_session_store(&m.app_root, &env, None))
+                        .collect();
+                    let open: Vec<RootsManifest> = std::iter::zip(&candidates, &stores)
+                        .filter(|(_, store)| store.has_active_session())
+                        .map(|(m, _)| m.clone())
+                        .collect();
+                    // The commands say what they cannot read in the app they use, which is the first one now.
+                    for (m, store) in std::iter::zip(&candidates, &stores).skip(1) {
+                        if open.is_empty() && !store.refused_sessions().is_empty() {
+                            io.err(&format!(
+                                "[impeccable live] {} has a session that this process cannot read, so it was not chosen for it. Run live-status from that directory to see why.\n",
+                                crate::instructions::one_line(&m.app_root)
+                            ));
+                        }
+                    }
+                    open
                 };
                 let tier = if !recovering.is_empty() {
                     recovering
