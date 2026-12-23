@@ -1313,6 +1313,52 @@ fn a_session_of_the_checkout_chooses_no_app() {
     assert!(!roots[2].join(".impeccable/live/sessions").exists(), "an app that is only asked gets no folder");
 }
 
+/// impeccable#104: the config that a checkout commits names no page of another project, for the tag at the start of live
+/// mode, for its removal, or as a page to add.
+#[test]
+fn a_committed_config_names_no_page_outside_the_project() {
+    let mut p = Project::html("listed");
+    let page = "<html>\n<body>\n</body>\n</html>\n";
+    put(&p.tmp.join("other/index.html"), page);
+    for link in ["public", "linked"] {
+        std::os::unix::fs::symlink("../other", p.app(link)).unwrap();
+    }
+    let outside = ["../other/index.html", "linked/index.html", "public/index.html", "../other/none.html"];
+    let config = |files: &[&str]| json!({ "files": files, "insertBefore": "</body>", "commentSyntax": "html" }).to_string();
+    let files = ["../other/index.html", "index.html", "linked/index.html", "public/**/*.html", "../other/none.html"];
+    put(&p.app(".impeccable/live/config.json"), &config(&files));
+    let other = |p: &Project| std::fs::read_to_string(p.tmp.join("other/index.html")).unwrap();
+    let mut refused: Vec<Value> = outside.iter().map(|file| json!({ "file": file, "error": "file_outside_project" })).collect();
+    let check = |results: &Value, own: &str, refused: &[Value]| {
+        let results = results.as_array().unwrap();
+        assert_eq!(results.len(), refused.len() + 1, "{results:?}");
+        assert!(refused.iter().all(|r| results.contains(r)), "{results:?}");
+        assert!(results.iter().any(|r| r["file"] == "index.html" && r[own] == json!(true)), "{results:?}");
+    };
+    check(&p.json(&["live-inject", "--port", "8400"])["results"], "inserted", &refused);
+    assert_eq!(other(&p), page);
+    let tagged = std::fs::read_to_string(p.app("index.html")).unwrap();
+    assert!(tagged.contains("localhost:8400"), "control: {tagged}");
+    put(&p.tmp.join("other/index.html"), &tagged);
+    check(&p.json(&["live-inject", "--remove"])["results"], "removed", &refused);
+    assert_eq!(other(&p), tagged, "its own live mode may be running");
+    // What the start of live mode tells the agent.
+    p.start();
+    let boot = p.json(&["live", "--allow-missing-context"]);
+    assert_eq!((&boot["pageFiles"], &boot["configDrift"]), (&json!(["index.html"]), &json!(null)), "{boot}");
+    p.kill();
+    // With nothing else in the list, live mode does not start.
+    refused.truncate(1);
+    put(&p.app(".impeccable/live/config.json"), &config(&outside[..1]));
+    let out = p.run(&["live-inject", "--port", "8400"]);
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((out.status.code(), &answer["ok"], &answer["results"]), (Some(1), &json!(false), &json!(refused)), "{answer}");
+    // A monorepo may name a page of its own repository, as in the search (impeccable#97).
+    std::fs::rename(p.app(".git"), p.tmp.join(".git")).unwrap();
+    let answer = p.json(&["live-inject", "--port", "8400"]);
+    assert_eq!(answer["results"][0]["inserted"], json!(true), "{answer}");
+}
+
 /// A key file that goes away while the server runs takes no session from it, and a command with the new key does not close one.
 #[test]
 fn a_running_server_keeps_the_key_it_read() {

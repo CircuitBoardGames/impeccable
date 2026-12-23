@@ -183,6 +183,13 @@ pub fn resolve_files(root_dir: &str, config: &LiveConfig) -> Vec<String> {
     out
 }
 
+/// `files` as `resolve_files` gives them, in two lists: those the tool may write, and those that end outside the project
+/// and its repository, their links followed. A checkout commits the list, and live mode wrote its tag to `../other/index.html`
+/// at the start, with no click (impeccable#104). A monorepo may name a page of its own repository, as in the search (#97).
+pub fn split_files(root_dir: &str, files: Vec<String>) -> (Vec<String>, Vec<String>) {
+    files.into_iter().partition(|file| crate::source_search::may_name(file, root_dir))
+}
+
 #[derive(Debug, Clone)]
 enum Seg {
     Literal(String),

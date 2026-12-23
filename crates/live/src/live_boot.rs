@@ -2,7 +2,7 @@
 //! persist the roots manifest, check config, start/reuse the helper server,
 //! inject, scan for config drift, print the boot payload.
 
-use crate::config::{glob_to_regex, resolve_files, LiveConfig};
+use crate::config::{glob_to_regex, resolve_files, split_files, LiveConfig};
 use crate::instructions::boot_instructions;
 use crate::live_target::resolve_live_target;
 use crate::manifests::write_roots_manifest;
@@ -230,7 +230,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     let config = LiveConfig {
         raw: check_result.get("config").cloned().unwrap_or(Value::Null),
     };
-    let resolved_files = resolve_files(&active_cwd, &config);
+    let (resolved_files, _) = split_files(&active_cwd, resolve_files(&active_cwd, &config));
     let drift = scan_for_drift(&active_cwd, &resolved_files, &config);
 
     // 5. Surface brief.
@@ -442,7 +442,7 @@ fn scan_for_drift(root_dir: &str, resolved_files: &[String], config: &LiveConfig
     }
     for root in SCAN_ROOTS {
         let abs = jsp::join(&[root_dir, root]);
-        if exists(&abs) && is_dir(&abs) {
+        if exists(&abs) && is_dir(&abs) && crate::source_search::may_search(&abs, root_dir) {
             walk(&abs, root, resolved_files, &excludes, &mut orphans);
         }
     }
