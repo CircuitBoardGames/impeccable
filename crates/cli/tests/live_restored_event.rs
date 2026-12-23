@@ -344,6 +344,124 @@ fn a_source_found_through_a_link_out_of_the_project_is_refused() {
     assert!(text(&ev).starts_with("Edit nothing"), "insert: {ev}");
 }
 
+/// The `live-wrap` or `live-insert` the agent is told to run, filled in as the text asks.
+fn printed_command(ev: &Value) -> String {
+    let line = text(ev).lines().find(|l| l.contains(" live-wrap --id") || l.contains(" live-insert --id"));
+    let line = line.unwrap_or_else(|| panic!("no command: {ev}"));
+    let line = &line[line.find(env!("CARGO_BIN_EXE_impeccable")).unwrap()..];
+    if let Some(end) = line.find(" with the anchor flags") {
+        return format!("{} --element-id=\"hero\" --text=\"Hi\"", &line[..end]);
+    }
+    let end = line.find("\"<first ").unwrap_or_else(|| panic!("no --text: {ev}"));
+    format!("{}\"Hi\"", &line[..end])
+}
+
+/// The preflight can end in more ways than a refusal, and the agent then runs the search itself.
+#[test]
+fn the_command_for_a_restored_event_stays_in_the_project() {
+    const HERO: &str = "<h1 id=\"hero\" class=\"big\">Hi</h1>\n";
+    let element = |extra: Value| with(generate(), json!({ "element": with(generate()["element"].clone(), extra) }));
+    let anchor = |extra: Value| {
+        with(insert(), json!({ "insert": { "position": "after", "anchor": with(generate()["element"].clone(), extra) } }))
+    };
+    let cases = [
+        ("nul-url", HERO, with(generate(), json!({ "pageUrl": "/\u{0}" }))),
+        ("nul-text", HERO, element(json!({ "textContent": "Hi\u{0}" }))),
+        ("long-url", HERO, with(generate(), json!({ "pageUrl": format!("/{}", "a".repeat(200_000)) }))),
+        ("id-list", HERO, element(json!({ "id": ["hero"] }))),
+        ("class-list", HERO, element(json!({ "id": "", "classes": [["big"]] }))),
+        ("id-control", "<h1 id=\"he ro\">Hi</h1>\n", element(json!({ "id": "he\u{1}ro" }))),
+        ("insert-nul", HERO, anchor(json!({ "textContent": "Hi\u{0}" }))),
+        ("insert-id-list", HERO, anchor(json!({ "id": ["hero"] }))),
+        // The journal does not get to say that it is none.
+        ("says-live", HERO, with(element(json!({ "id": ["hero"] })), json!({ "restored": false }))),
+    ];
+    for (name, page, event) in &cases {
+        let mut p = Project::new(&format!("command-{name}"));
+        let outside = p.tmp.join("elsewhere/page.html");
+        put(&outside, page);
+        std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
+        let ev = p.restored(event);
+        let command = printed_command(&ev);
+        let run = |command: &str| Command::new("sh").args(["-c", command]).current_dir(p.app("")).output().unwrap();
+        let out = run(&command);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), *page, "{name}: {command}");
+        assert_eq!(out.status.code(), Some(3), "{name}: {command}: {err}");
+        assert!(err.contains("Stop: edit nothing, do not run this again without --inside-project"), "{name}: {err}");
+        assert!(!err.contains("page.html"), "{name}: {err}");
+
+        // The control: it is the flag that holds it.
+        let out = run(&command.replace(" --inside-project", ""));
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_ne!(std::fs::read_to_string(&outside).unwrap(), *page, "control {name}: {command}");
+    }
+
+    // The controls: the plain events are refused by the preflight, and are not given a command.
+    for (name, event) in [("plain", generate()), ("plain-insert", insert())] {
+        let mut p = Project::new(&format!("command-{name}"));
+        put(&p.tmp.join("elsewhere/page.html"), HERO);
+        std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
+        let ev = p.restored(&event);
+        assert!(text(&ev).starts_with("Edit nothing"), "{name}: {ev}");
+    }
+}
+
+/// The server remembers the source of a locator, and passes it as `--file` for the next event with the same one.
+#[test]
+fn a_remembered_source_that_became_a_link_out_is_refused() {
+    let mut p = Project::new("remembered");
+    put(&p.app("src/page.html"), "<h1 id=\"hero\">Hi</h1>\n");
+    put(&p.tmp.join("elsewhere/page.html"), "<h1 id=\"hero\">Hi</h1>\n");
+    p.journal(&generate());
+    let second = with(generate(), json!({ "id": "cafe0123" }));
+    put(&p.app(".impeccable/live/sessions/cafe0123.jsonl"), &format!("{}\n", json!({ "seq": 1, "event": second })));
+    p.start();
+    let ev = p.poll();
+    assert_eq!(ev["id"], json!(ID));
+    assert!(text(&ev).contains("In ONE edit to src/page.html:"), "control: {ev}");
+    assert!(p.run(&["live-poll", "--reply", ID, "error", "next"]).status.success());
+    std::fs::remove_dir_all(p.app("src")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
+    let ev = p.poll();
+    assert_eq!(ev["id"], json!("cafe0123"));
+    assert!(text(&ev).starts_with("Edit nothing"), "{ev}");
+
+    // For the agent's own `--file` too; one that is not there is only missing.
+    for verb in [&["live-wrap"][..], &["live-insert", "--position", "after"]] {
+        for (file, code, error) in [("src/page.html", 3, "Stop: edit nothing"), ("typo.html", 1, "ENOENT")] {
+            let file = format!("--file={file}");
+            let args = [verb, &["--id", ID, "--element-id=hero", "--inside-project", &file]].concat();
+            let out = p.run(&args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "{args:?}: {err}");
+            assert!(err.contains(error), "{args:?}: {err}");
+        }
+    }
+}
+
+/// A live event's command is as it was: the user's own click may lead out.
+#[test]
+fn the_command_for_a_live_event_has_no_flag() {
+    let mut p = Project::html("command-live");
+    p.start();
+    for (id, event) in [(ID, generate()), ("cafe0123", insert())] {
+        let mut event = with(event, json!({ "id": id }));
+        for target in ["/element", "/insert/anchor"] {
+            if let Some(e) = event.pointer_mut(target) {
+                e["id"] = json!("absent");
+            }
+        }
+        let answer = p.request("POST", "/events", &event);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let ev = p.poll();
+        assert_eq!(ev["id"], json!(id));
+        assert!(!printed_command(&ev).contains("--inside-project"), "{ev}");
+        assert!(ev.get("restored").is_none(), "{ev}");
+        assert!(p.run(&["live-poll", "--reply", id, "error", "next"]).status.success());
+    }
+}
+
 #[test]
 fn a_search_that_runs_out_of_time_is_not_handed_to_the_agent() {
     // The search asks `git`, here a slow one, about each file. Without a way out of the project, the agent may search again.

@@ -90,7 +90,7 @@ Speed matters; the user is watching the selected element. Reuse preflight metada
 ### Insert mode branch
 
 1. Read the screenshot if present (annotations only).
-2. If `event.scaffold` is present, use it and do **not** run the helper again. Otherwise:
+2. If `event.scaffold` is present, use it and do **not** run the helper again. Otherwise (with `--inside-project` for an event from a journal, see **Wrap the element**):
 
 ```bash
 {{scripts_path}}/impeccable live-insert --id EVENT_ID --count EVENT_COUNT --position after \
@@ -110,6 +110,8 @@ Annotation semantics: a comment's `{x, y}` is element-local and binds the text t
 ### 2. Wrap the element
 
 When `event.scaffold` is present, the helper already found the source and computed the wrapper; treat it as the successful output and skip the command. `event.scaffoldAttempted` with `scaffoldError` means preflight could not finish; use the command below.
+
+An event with `restored: true`, and any event you read from `live-resume`, comes from a journal, which a checkout can commit. Add `--inside-project` to every `live-wrap` and `live-insert` for it. Exit code 3 (`source_outside_project`) means stop: edit nothing, do not retry without the flag, no **Handle fallback**; reply `error` and ask the user to pick the element again. In **Handle fallback**, too, edit nothing outside the project for such an event.
 
 **On source-preview targets `event.scaffold` carries `sourceWritten: false`.** The helper did NOT write the wrapper; it hands you `scaffold.wrapperBlock` plus the picked element's source range (`replaceStartLine`, `replaceEndLine`, 1-indexed). Write the wrapper **and** all variants in ONE edit: splice your variants into `wrapperBlock` at the "Variants: insert below this line" marker, then replace lines `[replaceStartLine, replaceEndLine]` with the result. A separate scaffold write reloads the framework before your variant write lands and strands the browser at 0/N. (`replaceEndLine < replaceStartLine` means insert mode: insert, remove nothing.) The `svelte-component` path never sets `sourceWritten`.
 
@@ -132,7 +134,7 @@ For Svelte/SvelteKit targets, `impeccable live-wrap` returns `previewMode: "svel
 
 Author the component `<style>` against `var(--p-<id>, default)` for `range`/`toggle` and `[data-p-<id>="…"]` for `steps`, wrapped in `:global(...)` so runtime knob values on the mounted root reach your rules.
 
-**Fallback errors.** Wrap refuses to write into non-source files (generated, untracked): accepting into one is silent data loss. Three shapes, all with `fallback: "agent-driven"` (see **Handle fallback**): `file_is_generated` (your `--file` points at a generated file), `element_not_in_source` with `generatedMatch` (element only exists generated), `element_not_found` (likely runtime-injected). `file_outside_project` has no fallback: your `--file` leaves the project; leave it out, or name a file inside.
+**Fallback errors.** Wrap refuses to write into non-source files (generated, untracked): accepting into one is silent data loss. Three shapes, all with `fallback: "agent-driven"` (see **Handle fallback**): `file_is_generated` (your `--file` points at a generated file), `element_not_in_source` with `generatedMatch` (element only exists generated), `element_not_found` (likely runtime-injected). `file_outside_project` has no fallback: your `--file` leaves the project; leave it out, or name a file inside. Nor has `source_outside_project` (exit code 3): stop, as above.
 
 ### 3. Load the action's reference
 

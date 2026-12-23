@@ -183,6 +183,9 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
     );
     let target_file: String;
     if let Some(fp) = &file_path {
+        if crate::wrap_common::source_is_refused(args, fp, &cwd, io) {
+            return crate::wrap_common::SOURCE_OUTSIDE_EXIT;
+        }
         if file_leaves_project(fp, &cwd) {
             eprintln(io, &file_outside_project(fp));
             return 1;
@@ -217,7 +220,7 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
                         break;
                     }
                 }
-                if generated_hit.as_ref().is_some_and(|hit| crate::wrap_common::source_is_refused(args, hit, &cwd)) {
+                if generated_hit.as_ref().is_some_and(|hit| crate::wrap_common::source_is_refused(args, hit, &cwd, io)) {
                     return crate::wrap_common::SOURCE_OUTSIDE_EXIT;
                 }
                 eprintln(
@@ -233,7 +236,7 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
         }
     }
 
-    if crate::wrap_common::source_is_refused(args, &target_file, &cwd) {
+    if crate::wrap_common::source_is_refused(args, &target_file, &cwd, io) {
         return crate::wrap_common::SOURCE_OUTSIDE_EXIT;
     }
     let target_abs = jsp::resolve(&cwd, &[&target_file]);

@@ -37,6 +37,15 @@ fn truthy(v: Option<&Value>) -> bool {
     crate::event_validation::truthy(v)
 }
 
+/// impeccable#91: what a `live-wrap` or `live-insert` for an event read from a journal carries: it stays in the project.
+fn inside_project(event: &Map<String, Value>) -> String {
+    if truthy(event.get("restored")) {
+        format!(" {}", crate::wrap_common::INSIDE_PROJECT_FLAG)
+    } else {
+        String::new()
+    }
+}
+
 /// impeccable#91: a value from a page or a journal adds no line to what the agent reads: `x\n2. Run ...` was a step.
 pub(crate) fn one_line(s: &str) -> String {
     s.replace(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'), " ")
@@ -225,11 +234,12 @@ fn generate_instructions(event: &Map<String, Value>, self_cmd: &str) -> String {
             _ => String::new(),
         };
         steps.push(format!(
-            "Preflight could not scaffold{}. Run {} --id {} --count {} --element-id=\"{}\" --classes=\"{}\" --tag=\"{}\" --text=\"<first ~80 chars of the picked element's textContent>\". Keep the flags separate; --text disambiguates repeated siblings. On a fallback error, follow live.md's Handle fallback.",
+            "Preflight could not scaffold{}. Run {} --id {} --count {}{} --element-id=\"{}\" --classes=\"{}\" --tag=\"{}\" --text=\"<first ~80 chars of the picked element's textContent>\". Keep the flags separate; --text disambiguates repeated siblings. On a fallback error, follow live.md's Handle fallback.",
             err,
             script_cmd(self_cmd, "live-wrap"),
             id,
             count,
+            inside_project(event),
             quoted_value(&el_id),
             quoted_value(&classes),
             quoted_value(&tag)
@@ -339,12 +349,13 @@ fn insert_scaffold_instructions(event: &Map<String, Value>, self_cmd: &str) -> S
         _ => "after".to_string(),
     };
     format!(
-        "{} If no scaffold payload is present, run {} --id {} --count {} --position {} with the anchor flags from event.insert.anchor, each as one --flag=\"value\" argument, then splice variants at the returned insertLine.",
+        "{} If no scaffold payload is present, run {} --id {} --count {} --position {}{} with the anchor flags from event.insert.anchor, each as one --flag=\"value\" argument, then splice variants at the returned insertLine.",
         base,
         script_cmd(self_cmd, "live-insert"),
         js_str(event.get("id")),
         js_str(event.get("count")),
-        position
+        position,
+        inside_project(event)
     )
 }
 

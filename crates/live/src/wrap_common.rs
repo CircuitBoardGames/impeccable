@@ -44,13 +44,26 @@ pub fn leading_ws(line: &str) -> String {
     line.chars().take_while(|c| is_js_whitespace(*c)).collect()
 }
 
-/// impeccable#91: with this flag, the preflight's for an event read from a journal, a source found outside the project
-/// ends `live-wrap` and `live-insert` with this exit code, whatever they would have made of it.
+/// impeccable#91: with this flag, for an event read from a journal, a source outside the project ends `live-wrap` and
+/// `live-insert` with this exit code, whatever they would have made of it. The preflight passes it, and so does the
+/// command printed for the agent.
 pub const INSIDE_PROJECT_FLAG: &str = "--inside-project";
 pub const SOURCE_OUTSIDE_EXIT: i32 = 3;
 
-pub fn source_is_refused(args: &[String], file: &str, cwd: &str) -> bool {
-    args.iter().any(|a| a == INSIDE_PROJECT_FLAG) && !crate::svelte_component::in_project(file, cwd)
+/// Whether the flag refuses `file`; if so, stderr tells the agent to stop. It does not name the file.
+pub fn source_is_refused(args: &[String], file: &str, cwd: &str, io: &mut impeccable_common::Io) -> bool {
+    let refused = args.iter().any(|a| a == INSIDE_PROJECT_FLAG)
+        && crate::svelte_component::file_leaves_project(file, cwd);
+    if refused {
+        crate::util::eprintln(
+            io,
+            &crate::util::json_compact(&json!({
+                "error": "source_outside_project",
+                "hint": "This event was read back from a journal, and its source is outside this project. Stop: edit nothing, do not run this again without --inside-project, and do not look for the element by hand. Reply to the event with error, tell the user, and ask them to pick the element again.",
+            })),
+        );
+    }
+    refused
 }
 
 /// JS: minLeadingSpaces(lines) / deindentContent's minIndent

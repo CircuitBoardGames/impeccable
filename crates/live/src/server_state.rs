@@ -1468,6 +1468,10 @@ fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<S
         let cached = st.source_resolution_cache.get(&sig).cloned();
         (st.cwd.clone(), st.env.clone(), cached, restored)
     };
+    if restored {
+        // The commands printed for it carry `--inside-project`.
+        event.insert("restored".into(), json!(true));
+    }
     let mut result = run_generation_preflight(event, &cwd, &env, cached.as_deref(), restored);
     // impeccable#91: the search follows a committed `src -> ../elsewhere`, and a journal picks what it looks for.
     // The user's own click may lead there; a journal may not. A search that did not finish may have been there, and the
