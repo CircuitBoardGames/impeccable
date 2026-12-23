@@ -210,11 +210,16 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             None,
             "manual_edit_server_start_recovered_abandoned_transaction",
         );
-        if let Some(kept) = undone.as_ref().and_then(|u| u.get("keptIn")).and_then(Value::as_str) {
+        let kept = undone.as_ref().and_then(|u| u.get("keptIn")).and_then(Value::as_str);
+        let failures = undone.as_ref().and_then(|u| u["rollbackFailures"].as_array()).is_some_and(|f| !f.is_empty());
+        if failures {
             let named = |f: &Value| f["file"].as_str().map(String::from);
             let left: Vec<String> = undone.iter().flat_map(|u| u["rollbackFailures"].as_array()).flatten().filter_map(named).collect();
             let left = crate::instructions::one_line(&left.join(", "));
-            io.err(&format!("[impeccable] an apply of copy edits that was cut short is not undone in {left}; the text from before is in {kept}.\n"));
+            let place = kept.map(|kept| format!("; the text from before is in {kept}")).unwrap_or_default();
+            io.err(&format!("[impeccable] an apply of copy edits that was cut short is not undone in {left}{place}.\n"));
+        } else if let Some(kept) = kept {
+            io.err(&format!("[impeccable] an apply of copy edits was cut short, and its edits are not staged any more: nothing is rolled back, and the text from before is in {kept}.\n"));
         }
         // applyLegacyDeferredAcceptsOnStartup
         let deferred = apply_deferred_svelte_component_accepts(&cwd, &env);
@@ -2252,6 +2257,7 @@ fn handle_manual_edit_route(
             let failed = |r: &Value| r["rollbackFailures"].as_array().is_some_and(|f| !f.is_empty());
             let error = match &rollback {
                 None => Some("manual_edit_transaction_missing"),
+                Some(r) if r.get("skipped").is_some() => Some("manual_edit_transaction_missing"),
                 Some(r) if failed(r) => Some("manual_edit_rollback_incomplete"),
                 Some(_) => None,
             };
@@ -2261,6 +2267,11 @@ fn handle_manual_edit_route(
             }
             response.insert("action".into(), json!(action));
             response.insert("pageUrl".into(), page_url);
+            let kept = manual_apply::kept_manual_apply_transactions(&cwd, &env);
+            if rollback.is_none() && !kept.is_empty() {
+                // An apply of another page can have moved it.
+                response.insert("keptApplies".into(), json!(kept));
+            }
             response.insert("rollback".into(), rollback.unwrap_or(Value::Null));
             response.insert("remainingCount".into(), json!(remaining));
             response.insert("totalCount".into(), json!(total));
@@ -2638,6 +2649,15 @@ fn handle_manual_edit_commit(
     if let Some(t) = &transaction {
         let id = t.get("id").and_then(|v| v.as_str());
         let keep = result.get("needsManualDecision") == Some(&Value::Bool(true));
+        let some = |key: &str| result[key].as_array().is_some_and(|a| !a.is_empty());
+        if some("failed") && !some("applied") && !keep {
+            let mut left = result["rollbackFailures"].as_array().cloned().unwrap_or_default();
+            let known: Vec<Value> = left.iter().map(|f| f["file"].clone()).collect();
+            left.extend(manual_apply::changed_beside_the_project(t, cwd).into_iter().filter(|f| !known.contains(&f["file"])));
+            if left.len() > known.len() {
+                result["rollbackFailures"] = json!(left);
+            }
+        }
         let not_restored = |f: &Value| f["reason"] == "restore_failed";
         if result["rollbackFailures"].as_array().is_some_and(|f| f.iter().any(not_restored)) && !keep {
             // It has the text of a file that the rollback could not write.

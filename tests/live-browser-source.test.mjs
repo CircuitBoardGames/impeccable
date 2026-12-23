@@ -1216,4 +1216,48 @@ describe('live-browser source contracts', () => {
       'done should source-inject via the 750ms fallback for harnesses without HMR',
     );
   });
+
+  it('ends a repair decision with Apply and Discard enabled and the old buttons gone, whatever the server answered', async () => {
+    const cut = (from, to) => SOURCE.slice(SOURCE.indexOf(from), SOURCE.indexOf(to));
+    const code = cut('  function setPendingApplyLoading(', '  function maybeShowFirstSaveToast(')
+      + cut('  // Offers Apply and Discard again', '  function manualEditEventForCurrentPage(')
+      + cut('  function numberOrNull(', '  function remainingManualEditCount(');
+    const run = async (status, body) => {
+      const el = () => ({ style: {}, dataset: { count: '2' }, setAttribute() {}, disabled: true });
+      const names = ['pendingDockEl', 'pendingPillEl', 'pendingPillLabelEl', 'pendingPillCountEl', 'pendingTrashBtn', 'pendingPillSpinnerEl', 'pendingKeepFixingBtn', 'pendingRollbackBtn'];
+      const toasts = [];
+      const nothing = () => {};
+      const stubs = {
+        ...Object.fromEntries(names.map((name) => [name, el()])),
+        PORT: 1, TOKEN: 't', location: { pathname: '/' }, confirm: () => true, console: { warn: nothing, error: nothing },
+        fetch: async () => ({ ok: status === 200, status, json: async () => body }),
+        showToast: (text) => toasts.push(text),
+        shouldResumeManualApplyLoading: () => false,
+        pendingApplyLabel: () => 'Apply copy edits',
+        manualApplyLoadingText: () => '',
+      };
+      for (const name of ['retryDeclinedAgentTargets', 'storeManualApplyState', 'clearStoredManualApplyState', 'schedulePendingDockPosition', 'refreshLiveControlsForManualApply', 'playPendingIntroAnimation', 'hidePendingApplyDock']) stubs[name] = nothing;
+      await new Function(...Object.keys(stubs), 'let pendingApplyInFlight = false;' + code + 'return onPendingRollbackClick();')(...Object.values(stubs));
+      return {
+        toast: toasts.join('|'),
+        closed: !stubs.pendingPillEl.disabled && !stubs.pendingTrashBtn.disabled && [stubs.pendingKeepFixingBtn, stubs.pendingRollbackBtn].every((b) => b.style.display === 'none'),
+      };
+    };
+    const kept = '.impeccable/live/cache/x.json';
+    const failed = { rollbackFailures: [{ file: 'web/index.html' }], keptIn: kept };
+    for (const [status, body, says] of [
+      [200, { remainingCount: 2 }, /^Rolled back source/],
+      [409, { error: 'manual_edit_rollback_incomplete', rollback: failed, remainingCount: 2 }, /^Not rolled back: web\/index\.html\..*cache\/x\.json/],
+      [409, { error: 'manual_edit_transaction_missing', rollback: null, keptApplies: [kept], remainingCount: 2 }, /^Nothing was rolled back.*cache\/x\.json/],
+      [409, { error: 'manual_edit_transaction_not_read', file: 'the-file' }, /^Nothing was rolled back: the-file/],
+    ]) {
+      const { toast, closed } = await run(status, body);
+      assert.match(toast, says);
+      assert.ok(closed, toast);
+    }
+    // Any other error leaves the decision open.
+    const other = await run(500, {});
+    assert.match(other.toast, /^Rollback failed/);
+    assert.equal(other.closed, false);
+  });
 });

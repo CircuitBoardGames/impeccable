@@ -4198,6 +4198,12 @@
       } else {
         showToast('Discarded ' + count + ' copy edit' + (count === 1 ? '' : 's'), 2500);
       }
+      const left = notRolledBackText(result)
+        || (result.unreadApply ? 'An earlier Apply was cut short and is not undone: see ' + result.unreadApply.file : '');
+      if (left) {
+        console.warn('[impeccable] discard:', result);
+        showToast('Discarded ' + count + ' copy edit' + (count === 1 ? '' : 's') + '. ' + left, 12000);
+      }
     } catch (err) {
       console.error('[impeccable] discard failed:', err);
       showToast('Discard failed - see console', 4000);
@@ -4252,20 +4258,34 @@
     }
   }
 
-  // The server has nothing (more) to roll back or to repair: say so, and offer Apply and Discard again. False for any other error.
+  // Offers Apply and Discard again, in place of Keep fixing and Rollback.
+  function closeManualApplyDecision(count) {
+    if (pendingKeepFixingBtn) pendingKeepFixingBtn.style.display = 'none';
+    if (pendingRollbackBtn) pendingRollbackBtn.style.display = 'none';
+    setPendingApplyLoading(false);
+    updatePendingCounter(count);
+  }
+
+  // What a rollback could not write back, or '' if there is nothing.
+  function notRolledBackText(rollback) {
+    const files = (rollback?.rollbackFailures || []).map((failure) => failure.file).join(', ');
+    if (!files) return '';
+    return 'Not rolled back: ' + files + (rollback.keptIn ? '. The text from before is in ' + rollback.keptIn : '');
+  }
+
+  // The server has nothing (more) to roll back or to repair: says so and closes the decision. False for any other error.
   function endManualApplyDecision(answer, count) {
-    const files = (answer.rollback?.rollbackFailures || []).map((failure) => failure.file).join(', ');
-    const kept = answer.rollback?.keptIn;
+    const kept = answer.rollback?.keptIn ? [answer.rollback.keptIn] : answer.keptApplies || [];
+    const moved = 'there is no copy from before this Apply in place' + (kept.length ? '. See ' + kept.join(', ') : '') + '. Check the source files.';
     const text = {
-      manual_edit_rollback_incomplete: 'Not rolled back: ' + files + (kept ? '. The text from before is in ' + kept : ''),
-      manual_edit_transaction_missing: 'Nothing was rolled back: the copy from before this Apply is gone. Check the source files.',
+      manual_edit_rollback_incomplete: notRolledBackText(answer.rollback),
+      manual_edit_transaction_missing: 'Nothing was rolled back: ' + moved,
       manual_edit_transaction_not_read: 'Nothing was rolled back: ' + answer.file + ' was not written on this machine. Check the source files.',
-      manual_edit_repair_transaction_missing: 'Cannot go on fixing: the copy from before this Apply is gone. Check the source files.',
+      manual_edit_repair_transaction_missing: 'Cannot go on fixing: ' + moved,
     }[answer.error];
     if (!text) return false;
     console.warn('[impeccable] manual Apply decision:', answer);
-    setPendingApplyLoading(false);
-    updatePendingCounter(numberOrNull(answer.remainingCount) ?? count);
+    closeManualApplyDecision(numberOrNull(answer.remainingCount) ?? count);
     showToast(text, 12000);
     return true;
   }
@@ -4288,8 +4308,7 @@
         throw new Error('HTTP ' + res.status);
       }
       const result = await res.json().catch(() => ({}));
-      clearStoredManualApplyState();
-      updatePendingCounter(numberOrNull(result.remainingCount) || 0);
+      closeManualApplyDecision(numberOrNull(result.remainingCount) || 0);
       showToast('Rolled back source; copy edits are still staged.', 3500);
     } catch (err) {
       console.error('[impeccable] manual Apply rollback failed:', err);
@@ -4351,7 +4370,7 @@
     }
 
     if (msg.type === 'manual_edit_repair_rollback_done') {
-      clearStoredManualApplyState();
+      closeManualApplyDecision(parseInt(pendingPillEl?.dataset.count || '0', 10) || 0);
       fetchPendingCount();
       return;
     }
@@ -4372,7 +4391,11 @@
       if (wasApplying) {
         const failedCount = numberOrNull(msg.failedCount) || 0;
         const appliedCount = numberOrNull(msg.appliedCount) || numberOrNull(msg.cleared) || 0;
-        if (failedCount > 0) {
+        const left = notRolledBackText(msg);
+        if (failedCount > 0 || left) console.warn('[impeccable] copy edits failed:', msg);
+        if (left) {
+          showToast('Applied ' + appliedCount + ', ' + failedCount + ' failed. ' + left, 12000);
+        } else if (failedCount > 0) {
           showToast('Applied ' + appliedCount + ', ' + failedCount + ' failed - see console', 5000);
         } else if (appliedCount > 0) {
           showToast('Applied ' + appliedCount + ' edit' + (appliedCount === 1 ? '' : 's'), 2500);
@@ -4382,6 +4405,10 @@
     }
 
     if (msg.type === 'manual_edit_commit_failed') {
+      if (pendingApplyInFlight) {
+        console.error('[impeccable] apply failed:', msg);
+        showToast('Apply failed' + (msg.message ? ': ' + msg.message : ' - see console'), 12000);
+      }
       setPendingApplyLoading(false);
       fetchPendingCount();
       return;

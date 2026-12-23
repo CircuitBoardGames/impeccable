@@ -1213,11 +1213,12 @@ pub fn keep_manual_apply_transaction(cwd: &str, env: &Env, transaction_id: Optio
     Some(set_transaction_aside(cwd, env).unwrap_or_else(|_| TRANSACTION_FILE.to_string()))
 }
 
-/// Those that were set aside, for `live-status`. Nothing removes them.
+/// Those that were set aside, for `live-status`, and one that is still in its place because it cannot be moved.
 pub fn kept_manual_apply_transactions(cwd: &str, env: &Env) -> Vec<String> {
     let dir = jsp::join(&[&live_dir(cwd, env), "cache"]);
     if !live_folder_is_real("cache", cwd, env) {
-        return Vec::new();
+        let there = read_manual_apply_transaction(cwd, env).is_some();
+        return if there { vec![TRANSACTION_FILE.to_string()] } else { Vec::new() };
     }
     // Only names made here: a checkout can commit others, and a name is text that the agent reads.
     let is_ours = |name: &String| {
@@ -1247,6 +1248,14 @@ fn beside_the_project(batch: &Value, cwd: &str) -> Vec<Value> {
         }
     }
     files.iter().map(|file| json!({ "file": file, "digest": digest_of(file, cwd) })).collect()
+}
+
+/// Of those, the ones that are not as they were when the apply began.
+pub fn changed_beside_the_project(transaction: &Value, cwd: &str) -> Vec<Value> {
+    let named = |item: &Value| item.get("file").and_then(Value::as_str).unwrap_or_default().to_string();
+    let items = arr(transaction.get("beside")).iter();
+    let changed = items.filter(|item| item.get("digest") != Some(&digest_of(&named(item), cwd)));
+    changed.map(|item| json!({ "file": named(item), "reason": "outside_project" })).collect()
 }
 
 fn digest_of(file: &str, cwd: &str) -> Value {
@@ -1310,6 +1319,15 @@ pub fn write_manual_apply_transaction(
 
 /// JS: clearManualApplyTransaction(cwd, transactionId)
 pub fn clear_manual_apply_transaction(cwd: &str, env: &Env, transaction_id: Option<&str>) -> bool {
+    // An apply of another page may have moved it: this one is at its end, so the copy is not needed either.
+    if let Some(tid) = transaction_id.filter(|s| !s.is_empty()) {
+        for name in kept_manual_apply_transactions(cwd, env).iter().filter(|name| *name != TRANSACTION_FILE) {
+            let at = jsp::join(&[&live_dir(cwd, env), "cache", &jsp::basename(name)]);
+            if read_json(&at).is_some_and(|t| t.get("id").and_then(Value::as_str) == Some(tid)) {
+                let _ = std::fs::remove_file(&at);
+            }
+        }
+    }
     let Some(existing) = read_manual_apply_transaction(cwd, env) else {
         return false;
     };
@@ -1354,10 +1372,12 @@ pub fn rollback_manual_apply_transaction(
         .collect();
     let should_rollback = entry_ids.iter().any(|id| pending_ids.contains(id));
     if !should_rollback {
-        clear_manual_apply_transaction(cwd, env, tid_str.as_deref());
+        // The end of an apply clears its own. This one was cut short, or could not be undone, and its edits were dropped since:
+        // the files can still be half applied.
+        let kept = keep_manual_apply_transaction(cwd, env, None);
         return (
             Some(
-                json!({ "id": tid, "reason": reason, "rolledBackFiles": [], "rollbackFailures": [], "skipped": "entries_not_pending" }),
+                json!({ "id": tid, "reason": reason, "rolledBackFiles": [], "rollbackFailures": [], "skipped": "entries_not_pending", "keptIn": kept }),
             ),
             None,
         );
@@ -1395,12 +1415,7 @@ pub fn rollback_manual_apply_transaction(
     if failures.is_empty() {
         clear_manual_apply_transaction(cwd, env, tid_str.as_deref());
     }
-    for item in arr(transaction.get("beside")) {
-        let file = item.get("file").and_then(Value::as_str).unwrap_or_default();
-        if item.get("digest") != Some(&digest_of(file, cwd)) {
-            failures.push(json!({ "file": file, "reason": "outside_project" }));
-        }
-    }
+    failures.extend(changed_beside_the_project(&transaction, cwd));
     let mut activity = Map::new();
     opt_insert(&mut activity, "keptIn", kept.clone().map(Value::String));
     activity.insert("id".into(), tid.clone());
@@ -2072,6 +2087,13 @@ mod link_tests {
         let own = write_manual_apply_transaction(&cwd, &env, &json!("/two"), &batch).unwrap();
         let kept = std::fs::read_to_string(tmp.join("app").join(own["setAside"].as_str().unwrap())).unwrap();
         assert!(kept.contains("before"), "{kept}");
+        // The apply that it belongs to ends well after all: the copy goes too, and no other.
+        let theirs: Value = serde_json::from_str(&kept).unwrap();
+        assert!(!clear_manual_apply_transaction(&cwd, &env, Some("other")));
+        assert_eq!(kept_manual_apply_transactions(&cwd, &env).len(), 1);
+        clear_manual_apply_transaction(&cwd, &env, theirs["id"].as_str());
+        assert!(kept_manual_apply_transactions(&cwd, &env).is_empty());
+        assert_eq!(read_manual_apply_transaction(&cwd, &env).unwrap()["id"], own["id"]);
         // By its id only.
         assert_eq!(keep_manual_apply_transaction(&cwd, &env, Some("other")), None);
         assert!(keep_manual_apply_transaction(&cwd, &env, own["id"].as_str()).unwrap().contains("/cache/"));
@@ -2091,7 +2113,20 @@ mod link_tests {
         assert!(next.contains(TRANSACTION_FILE) && next.contains("is a link"), "{next}");
         assert!(read_manual_apply_transaction(&cwd, &env).unwrap().to_string().contains("before"));
         std::fs::write(tmp.join("other/manual-edit-apply-transaction.0badcafe.json"), "").unwrap();
-        assert!(kept_manual_apply_transactions(&cwd, &env).is_empty());
+        // In the linked folder nothing is looked at; what could not be moved is named where it is.
+        assert_eq!(kept_manual_apply_transactions(&cwd, &env), [TRANSACTION_FILE]);
+        // Its edits are discarded, and it is still all that is left of the text.
+        crate::manual_edits::buffer::write_buffer(&cwd, &env, &crate::manual_edits::buffer::Buffer { entries: vec![] }).unwrap();
+        for moved in [false, true] {
+            if moved {
+                std::fs::remove_file(tmp.join("app/.impeccable/live/cache")).unwrap();
+            }
+            let result = rollback_manual_apply_transaction(&cwd, &env, None, "test").0.unwrap();
+            assert_eq!(result["skipped"], json!("entries_not_pending"));
+            let kept = result["keptIn"].as_str().unwrap();
+            assert_eq!(kept.contains("/cache/"), moved, "{kept}");
+            assert!(std::fs::read_to_string(tmp.join("app").join(kept)).unwrap().contains("before"), "{kept}");
+        }
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

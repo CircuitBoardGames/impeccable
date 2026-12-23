@@ -1082,6 +1082,25 @@ fn a_rollback_that_is_not_complete_is_an_error_and_keeps_the_text() {
     assert!(kept(&p).len() == 3 && !at.exists());
 }
 
+/// A copy edit to "Do not edit" makes its file read like a generated one, which no rollback writes.
+#[test]
+fn a_rollback_restores_a_file_that_reads_as_generated_now() {
+    for (name, files) in [("named", r#"["index.html"]"#), ("unnamed", "[]")] {
+        let mut p = Project::html(&format!("generated-{name}"));
+        let edit = json!({ "id": "e1", "pageUrl": "/", "ops": [{ "ref": "h1", "tag": "h1", "originalText": "Hi", "newText": "Do not edit", "sourceHint": { "file": "index.html" } }] });
+        put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [edit] }).to_string());
+        let before = std::fs::read_to_string(p.app("index.html")).unwrap();
+        p.start_with(&[
+            ("IMPECCABLE_LIVE_COPY_AGENT", "mock"),
+            ("IMPECCABLE_LIVE_COPY_AGENT_MOCK_WRITES", r#"{"index.html":"<h1>Do not edit</h1> and a mistake"}"#),
+            ("IMPECCABLE_LIVE_COPY_AGENT_MOCK_RESULT", &format!(r#"{{"status":"error","message":"no","files":{files}}}"#)),
+        ]);
+        let answer = p.request("POST", "/manual-edit-commit", &json!({}));
+        assert!(answer.contains("\"rolledBackFiles\":[\"index.html\"]"), "{name}: {answer}");
+        assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), before, "{name}");
+    }
+}
+
 /// Where no folder can hold a key, the server says that nothing will be restored: at its start, and to `live` and
 /// `live-status`, since the log of one in the background is read by nobody.
 #[test]

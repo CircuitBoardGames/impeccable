@@ -271,25 +271,27 @@ pub fn may_name(file: &str, cwd: &str) -> bool {
     let at = std::path::Path::new(cwd).join(file);
     let text = jsp::resolve(cwd, &[file]);
     // By its text first: on Windows, to ask the disk about `\\host\share` is to sign in there, and `/net/host` can be alike.
-    let named = std::path::Path::new(&text);
+    // The folders in another case are the same ones on macOS and Windows.
+    let same = |p: &std::path::Path| {
+        if cfg!(any(windows, target_os = "macos")) { p.to_string_lossy().to_lowercase().into() } else { p.to_path_buf() }
+    };
+    let named = same(std::path::Path::new(&text));
     let root = std::path::PathBuf::from(cwd);
     let near = [std::fs::canonicalize(&root).ok(), Some(root)].into_iter().flatten().any(|root| {
-        named.starts_with(&root) || repo_of(&root).is_some_and(|repo| named.starts_with(repo))
+        named.starts_with(same(&root)) || repo_of(&root).is_some_and(|repo| named.starts_with(same(&repo)))
     });
-    let is_share = file.len() > 1 && file.bytes().take(2).all(|b| matches!(b, b'/' | b'\\'));
-    if !near || is_share || jsp::relative("/", cwd, &text).split(['/', '\\']).any(is_never_source) {
+    // A project that is on a share itself names its files so.
+    let on_share = |f: &str| f.len() > 1 && f.bytes().take(2).all(|b| matches!(b, b'/' | b'\\'));
+    if !near || (on_share(file) && !on_share(cwd)) || jsp::relative("/", cwd, &text).split(['/', '\\']).any(is_never_source) {
         return false;
     }
     let never = |c: std::path::Component| c.as_os_str().to_str().is_some_and(is_never_source);
     // A missing file is judged by the nearest folder that is there. A link to nowhere leads nobody can say where. What is
-    // not there yet may not become a `.git`: a rollback that writes `web/.git` makes `web` a repository with its own hooks.
+    // not there yet may not become a `.git` either, which its text said above: a rollback that writes `web/.git` makes `web` a
+    // repository with its own hooks.
     let judge = |p: &std::path::Path| {
-        let there = p.ancestors().find(|a| std::fs::symlink_metadata(a).is_ok());
-        there.is_some_and(|a| {
-            let missing = p.strip_prefix(a).unwrap_or(p);
-            a.to_str().and_then(|a| place_in_repo(a, cwd)).is_some_and(|rel| !rel.components().any(never))
-                && !missing.components().any(never)
-        })
+        let there = p.ancestors().find(|a| std::fs::symlink_metadata(a).is_ok()).and_then(|a| a.to_str());
+        there.and_then(|a| place_in_repo(a, cwd)).is_some_and(|rel| !rel.components().any(never))
     };
     judge(&at) && judge(std::path::Path::new(&text))
 }
@@ -475,6 +477,8 @@ mod link_tests {
             ("src/../index.html", false),
             // The other way round.
             ("in/../../../other/index.html", false),
+            // Beside the link's target there is no such file; the text is a link out of the project.
+            ("in/../page.html", false),
             ("page.html", false),
             ("gone.html", false),
             ("../../other/index.html", false),

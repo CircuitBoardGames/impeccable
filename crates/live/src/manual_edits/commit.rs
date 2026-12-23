@@ -460,6 +460,23 @@ fn normalize_project_source_path(
     Some(relative)
 }
 
+/// The same for a file to roll back. One that `snapshot` holds was not generated when the apply began: a copy edit to
+/// "Do not edit" makes it read like one.
+fn path_to_roll_back(cwd: &str, snapshot: &Map<String, Value>, file: &Value) -> Option<String> {
+    normalize_rollback_path(cwd, file).or_else(|| {
+        let name = file.as_str().filter(|f| !f.is_empty())?;
+        let relative = jsp::relative("/", cwd, &jsp::resolve(cwd, &[name]));
+        (snapshot.contains_key(&relative) && crate::source_search::may_name(name, cwd)).then_some(relative)
+    })
+}
+
+/// `scope`, and what was in it before the agent wrote.
+fn with_base_scope(mut scope: Vec<String>, base: &[String]) -> Vec<String> {
+    let gone: Vec<String> = base.iter().filter(|f| !scope.contains(f)).cloned().collect();
+    scope.extend(gone);
+    scope
+}
+
 fn normalize_relative_file(cwd: &str, file: Option<&Value>) -> Option<String> {
     normalize_project_source_path(cwd, file, true)
 }
@@ -1312,7 +1329,7 @@ fn changed_files_since_snapshot(
     let scoped_files: Option<Vec<String>> = match scope_files {
         Some(f) if !f.is_empty() => Some(
             f.iter()
-                .filter_map(|file| normalize_rollback_path(cwd, &json!(file)))
+                .filter_map(|file| path_to_roll_back(cwd, snapshot, &json!(file)))
                 .collect(),
         ),
         _ => None,
@@ -1385,7 +1402,7 @@ fn rollback_changed_files(
         .map(|s| json!(s))
         .chain(extra_files.iter().cloned())
     {
-        if let Some(rel) = normalize_rollback_path(cwd, &file) {
+        if let Some(rel) = path_to_roll_back(cwd, snapshot, &file) {
             if scope_set.insert(rel.clone()) {
                 scope.push(rel);
             }
@@ -1401,14 +1418,14 @@ fn rollback_changed_files(
     for file in extra_files {
         // The agent says it changed a file that is not the project's (impeccable#103), or of a package beside it: it is not
         // touched, and that is said.
-        if file.as_str().is_some_and(|f| !f.is_empty()) && normalize_rollback_path(cwd, file).is_none() {
+        if file.as_str().is_some_and(|f| !f.is_empty()) && path_to_roll_back(cwd, snapshot, file).is_none() {
             let named = file.as_str().unwrap_or_default();
             let generated = crate::source_search::may_name(named, cwd) && is_generated_file(&jsp::resolve(cwd, &[named]), cwd);
             let beside = jsp::relative("/", cwd, &jsp::resolve(cwd, &[named])).starts_with("..");
             let reason = if generated && !beside { "generated" } else { "outside_project" };
             rollback_failures.push(json!({ "file": file, "reason": reason }));
         }
-        if let Some(relative) = normalize_rollback_path(cwd, file) {
+        if let Some(relative) = path_to_roll_back(cwd, snapshot, file) {
             if !by_file.contains_key(&relative) {
                 let kind = if snapshot.contains_key(&relative) {
                     "reported"
@@ -1509,12 +1526,12 @@ fn unreported_changed_files(
 ) -> Vec<String> {
     let reported: HashSet<String> = reported_files
         .iter()
-        .filter_map(|f| normalize_rollback_path(cwd, f))
+        .filter_map(|f| path_to_roll_back(cwd, snapshot, f))
         .collect();
     let mut scope: Vec<String> = Vec::new();
     let mut scope_set: HashSet<String> = HashSet::new();
     for file in scope_files {
-        if let Some(rel) = normalize_rollback_path(cwd, &json!(file)) {
+        if let Some(rel) = path_to_roll_back(cwd, snapshot, &json!(file)) {
             if scope_set.insert(rel.clone()) {
                 scope.push(rel);
             }
@@ -1906,7 +1923,7 @@ fn run_commit(
     let status = str_of(result.get("status")).unwrap_or_default();
 
     if status == "error" {
-        let rollback_scope = collect_apply_owned_files(&batch, cwd, &result_files);
+        let rollback_scope = with_base_scope(collect_apply_owned_files(&batch, cwd, &result_files), &base_rollback_scope);
         let (rolled_back_files, rollback_failures) =
             rollback_changed_files(cwd, &rollback_snapshot, &result_files, &rollback_scope);
         let message = if truthy(result.get("message")) {
@@ -1939,7 +1956,7 @@ fn run_commit(
         .filter_map(|file| normalize_relative_file(cwd, Some(&json!(file))))
         .collect();
     let ai_failed = normalize_failed_entries(&batch, &result, "AI copy edit failed");
-    let rollback_scope = collect_apply_owned_files(&batch, cwd, &result_files);
+    let rollback_scope = with_base_scope(collect_apply_owned_files(&batch, cwd, &result_files), &base_rollback_scope);
     let failed_ids: HashSet<String> = ai_failed
         .iter()
         .filter_map(|item| str_of(item.get("id")))
