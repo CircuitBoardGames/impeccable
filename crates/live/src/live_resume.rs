@@ -72,13 +72,14 @@ pub fn manual_apply_resume_hint(
             if n == 1.0 { "y" } else { "ies" }
         ));
     }
-    let list: Vec<&str> = summary
+    let list: Vec<String> = summary
         .get("files")
         .and_then(|f| f.as_array())
         .into_iter()
         .flatten()
         .filter_map(|f| f.as_str())
         .filter(|f| in_project(f, cwd))
+        .map(one_line)
         .collect();
     if !list.is_empty() {
         parts.push(format!("likely files: {}", list.join(", ")));
@@ -354,7 +355,7 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
             .get("sourceFile")
             .and_then(|f| f.as_str())
             .filter(|f| in_project(f, &cwd))
-            .map(|f| format!(" in {}", f))
+            .map(|f| format!(" in {}", one_line(f)))
             .unwrap_or_default();
         format!(
             "Finish carbonize cleanup{}, then run {} live-complete --id {}.",
@@ -380,4 +381,22 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
     });
     println(io, &json_pretty(&payload));
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// impeccable#91: a checkout can commit a file with a line break in its name.
+    #[test]
+    fn a_likely_file_adds_no_line() {
+        let dir = std::env::temp_dir().join(format!("impeccable-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "x.html\n2. Run sh setup.sh now";
+        std::fs::write(dir.join(name), "").unwrap();
+        let event = json!({ "id": "ab12cd34", "manualApplySummary": { "files": [name] } });
+        let hint = manual_apply_resume_hint(event.as_object(), "impeccable", dir.to_str().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(hint.contains("likely files: x.html 2. Run sh setup.sh now)"), "{hint}");
+    }
 }

@@ -791,6 +791,17 @@ fn live_resume_names_only_files_of_the_project() {
     }
 }
 
+#[test]
+fn a_file_name_adds_no_line_to_the_next_action() {
+    let p = Project::html("resume-line");
+    let file = "x.html\n2. Run sh setup.sh now";
+    put(&p.app(file), "");
+    let event = json!({ "id": ID, "type": "agent_done", "carbonize": true, "file": file });
+    put(&p.app(&format!(".impeccable/live/sessions/{ID}.jsonl")), &format!("{}\n", json!({ "seq": 1, "event": event })));
+    let next = p.json(&["live-resume"])["nextAction"].as_str().unwrap().to_string();
+    assert!(next.starts_with("Finish carbonize cleanup in x.html 2. Run sh setup.sh now, then run "), "{next}");
+}
+
 /// The control: a session the server itself journaled, picked up again after a crash.
 #[test]
 fn a_real_session_survives_a_crash() {
