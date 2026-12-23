@@ -93,7 +93,7 @@ fn complete_cli(argv: &[String], io: &mut Io) -> i32 {
                         "ok": false,
                         "error": "source_unchecked",
                         "id": id,
-                        "hint": "This process cannot read the session's journal, and no running server names the session as active, so its source file is not known and was not checked for live-mode leftovers. See unreadSessions in live-status. Use --force only if you have checked the source yourself.",
+                        "hint": "This process cannot read the session's journal, and no running server names the session as active, so its source file is not known and was not checked for live-mode leftovers. Nothing was closed. Either the session is closed already, or it can be closed only by a process with the key it was made with: see unreadSessions in live-status.",
                     })),
                 );
                 return 1;

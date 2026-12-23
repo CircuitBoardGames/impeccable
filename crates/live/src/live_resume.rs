@@ -317,14 +317,16 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
         },
         None => store.list_active_sessions().into_iter().next(),
     };
-    let Some(snapshot) = snapshot else {
+    // impeccable#95: of a session that only this process cannot read, what the running server says of it.
+    let refused = if snapshot.is_none() { store.refused_sessions() } else { Vec::new() };
+    let active = if refused.is_empty() { None } else { crate::live_status::server_sessions(&cwd, &env) }.unwrap_or_default();
+    let wanted = |s: &&Value| {
+        s["id"].as_str().is_some_and(|s| refused.iter().any(|r| r == s) && id.as_deref().is_none_or(|id| id == s))
+    };
+    let served = active.iter().find(wanted).and_then(Value::as_object).cloned();
+    let of_the_server = served.is_some();
+    let Some(snapshot) = snapshot.or(served) else {
         let mut answer = json!({ "active": false, "nextAction": "No active durable live session found." });
-        let refused = store.refused_sessions();
-        let active = if refused.is_empty() { None } else { crate::live_status::server_sessions(&cwd, &env) }.unwrap_or_default();
-        let served = active.iter().filter_map(|s| s["id"].as_str());
-        if let Some(served) = served.into_iter().find(|s| refused.iter().any(|r| r == s) && id.as_deref().is_none_or(|id| id == *s)) {
-            answer = json!({ "active": true, "id": served, "nextAction": format!("The running server has this session; this process cannot read its journal. Go on with `{self_cmd} live-poll`.") });
-        }
         let unread = crate::live_status::unread_sessions(&store, &active);
         if !unread.is_empty() {
             answer["unreadSessions"] = json!({ "ids": unread, "reason": crate::live_status::UNREAD_REASON });
@@ -373,6 +375,8 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
             "Run {} live-complete --id {} after verifying the accepted variant is written.",
             self_cmd, sid
         )
+    } else if of_the_server {
+        format!("Run {self_cmd} live-poll: the running server has session {sid}, and this process cannot read its journal.")
     } else {
         format!(
             "Inspect {}; no pending agent event is currently queued.",

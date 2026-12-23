@@ -630,10 +630,18 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         let started = Instant::now();
         let mut ticks: u32 = 0;
         let mut dev_misses: u32 = 0;
+        let mut missed = false;
         loop {
             let Some(status) = crate::server::fetch_status(port, &token) else {
-                return fail(io, server_died(&me, None, true));
+                // One miss is a busy machine: the server has five seconds to answer.
+                if missed || Instant::now() >= deadline {
+                    return fail(io, server_died(&me, None, true));
+                }
+                missed = true;
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
             };
+            missed = false;
             if status.get("connectedClients").and_then(Value::as_i64).unwrap_or(0) > 0 {
                 break;
             }

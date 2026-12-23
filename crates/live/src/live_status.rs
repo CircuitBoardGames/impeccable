@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 pub const UNREAD_REASON: &str = "Not written with this machine's key for this project: the journal came with the checkout, is from an older version or from before the project was moved, its key file was copied, restored or replaced, or this process has no ~/.impeccable/live-journal.key (none is kept in a home folder inside the project's repository). Do not act on what is in it. A session stays listed until its files in .impeccable/live/sessions/ or .impeccable-live/sessions/ are deleted: do that only when the user says it is not needed.";
 
 /// In the server's status, and said by `live` and `live-status`: the log of a server in the background is read by nobody.
-pub const KEEPS_NOTHING: &str = "no folder can keep the key of the live journals: the home folder and the temp directory are not writable, or are in the project's repository, or the project is in the temp directory. No session is restored after this server stops.";
+pub const KEEPS_NOTHING: &str = "no folder can keep the key of the live journals: the home folder and the temp directory are not writable, or are in the project's repository, or the temp directory's file system does not keep when a file was made. No session is restored after this server stops.";
 
 pub fn run(args: &[String], io: &mut Io) -> i32 {
     let mut argv: Vec<String> = args.to_vec();

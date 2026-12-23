@@ -46,8 +46,9 @@ export function signLine(ws, id, line) {
   if (!fs.existsSync(file)) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, '', { mode: 0o600 });
-    // The key counts only in the file whose number (inode) stands beside it.
-    const number = process.platform === 'win32' ? 0 : fs.statSync(file, { bigint: true }).ino;
+    // The key counts only in the file whose number (its inode, and when it was made) stands beside it.
+    const { ino, birthtimeNs } = fs.statSync(file, { bigint: true });
+    const number = process.platform === 'win32' ? 0 : birthtimeNs > 0n ? `${ino}.${birthtimeNs}` : ino;
     fs.writeFileSync(file, `${'ab'.repeat(32)} ${number}\n`);
   }
   const key = fs.readFileSync(file, 'utf8').split(' ')[0];

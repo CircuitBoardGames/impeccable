@@ -42,9 +42,8 @@ fn is_mac(s: &str) -> bool {
 
 /// Where the key may be: the user's own `~/.impeccable`, or, for an agent in a sandbox that cannot write there, a folder
 /// of this user's in the temp directory. Neither if it is in the checkout, which would then bring the key to its own lines:
-/// `HOME` can be empty, the project itself or a folder beside it, and `TMPDIR` a folder of the repository. Nor the temp one
-/// for a project in the same temp directory: an archive unpacked there brings both, and on a new tmpfs its author knows the
-/// number the key file gets.
+/// `HOME` can be empty, the project itself or a folder beside it, and `TMPDIR` a folder of the repository. An archive
+/// unpacked in the temp directory can bring that folder too, so there the key must have the time it was made, see `number`.
 fn places(env: &Env, project: &Path) -> Vec<PathBuf> {
     let user_home = PathBuf::from(impeccable_context::util::homedir(env));
     let home = user_home.join(".impeccable");
@@ -53,7 +52,6 @@ fn places(env: &Env, project: &Path) -> Vec<PathBuf> {
     #[cfg(not(unix))]
     let user = "user".to_string();
     let temp = env.get("TMPDIR").filter(|t| cfg!(unix) && !t.is_empty()).map_or_else(std::env::temp_dir, PathBuf::from);
-    let beside = std::fs::canonicalize(&temp).is_ok_and(|t| project.starts_with(t));
     let temp = temp.join(format!("impeccable-{user}"));
     // The outer one is of the project too: a submodule is a folder of the checkout around it.
     let repos: Vec<&Path> = project.ancestors().filter(|d| d.join(".git").exists()).collect();
@@ -66,7 +64,8 @@ fn places(env: &Env, project: &Path) -> Vec<PathBuf> {
         places.push(home.join(FILE));
     }
     // The temp directory is shared: another user can have put a link there, to a folder of this user's.
-    if !beside && outside(&temp, outer) && !std::fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_symlink()) {
+    let timed = temp.ancestors().find(|d| d.exists()).is_some_and(|d| born(d).is_some());
+    if timed && outside(&temp, outer) && !std::fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_symlink()) {
         places.push(temp.join(FILE));
     }
     places
@@ -103,37 +102,59 @@ fn our_file(path: &Path) -> bool {
     })
 }
 
-/// The file's own number. A link and a rename keep it, and a copy has another one.
-#[cfg(unix)]
-fn number(m: &std::fs::Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::ino(m)
+/// When the file at `path` was made, in nanoseconds. Nothing can set it. None where the file system does not keep it.
+#[cfg(target_os = "linux")]
+fn born(path: &Path) -> Option<i128> {
+    // Not `Metadata::created`: with musl, which the Linux binaries are built for, that is always an error.
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).ok()?;
+    const STATX_BTIME: libc::c_uint = 0x800;
+    let mut statx = [0u8; 256];
+    let done = unsafe {
+        libc::syscall(libc::SYS_statx, libc::AT_FDCWD, path.as_ptr(), libc::AT_SYMLINK_NOFOLLOW, STATX_BTIME, statx.as_mut_ptr())
+    };
+    // `stx_mask` is first, and `stx_btime` at byte 80: seconds, then nanoseconds.
+    let word = |at: usize| u32::from_ne_bytes([statx[at], statx[at + 1], statx[at + 2], statx[at + 3]]);
+    let seconds = i64::from_ne_bytes(statx[80..88].try_into().ok()?);
+    let time = i128::from(seconds) * 1_000_000_000 + i128::from(word(88));
+    (done == 0 && word(0) & STATX_BTIME != 0 && time > 0).then_some(time)
 }
-#[cfg(not(unix))]
-fn number(_: &std::fs::Metadata) -> u64 {
-    0
+#[cfg(not(target_os = "linux"))]
+fn born(path: &Path) -> Option<i128> {
+    let made = std::fs::symlink_metadata(path).ok()?.created().ok()?;
+    i128::try_from(made.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()).ok()
 }
 
-/// The key in `text`, the content of the file that `m` is of: `<key> <the file's number>`. A checkout or an unpacked archive
-/// can bring a key file, with its mode too, but not know the number it gets. (Not the time it was made as well: the standard
-/// library has none with musl, which the Linux binaries are built for.)
-fn key_in(text: &str, m: &std::fs::Metadata) -> Option<String> {
+/// What only this file has: `<inode>.<when it was made>`, or `<inode>` alone. A link and a rename keep it, and a copy has
+/// another one. The inode alone can be known before: on a new tmpfs they count from 1.
+#[cfg(unix)]
+fn number(path: &Path) -> Option<String> {
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::symlink_metadata(path).ok()?);
+    Some(born(path).map_or_else(|| inode.to_string(), |time| format!("{inode}.{time}")))
+}
+#[cfg(not(unix))]
+fn number(_: &Path) -> Option<String> {
+    Some("0".to_string())
+}
+
+/// The key in `text`, the content of the file at `path`: `<key> <the file's number>`. A checkout or an unpacked archive can
+/// bring a key file, with its mode too, but not know the number it gets.
+fn key_in(text: &str, path: &Path) -> Option<String> {
     let (key, of) = text.trim_end().split_once(' ')?;
-    (is_mac(key) && of == number(m).to_string()).then(|| key.to_string())
+    (is_mac(key) && number(path).is_some_and(|n| n == of)).then(|| key.to_string())
 }
 
 fn read_key(path: &Path) -> Option<String> {
     if !our_folder(path.parent()?) || !our_file(path) {
         return None;
     }
-    key_in(&std::fs::read_to_string(path).ok()?, &std::fs::symlink_metadata(path).ok()?)
+    key_in(&std::fs::read_to_string(path).ok()?, path)
 }
 
 /// Whether something is at `path` that can never be a key: an empty file after a power cut, a link, a file others can
 /// read, a copy. One that only cannot be read now may be good, and is left alone.
 fn spoiled(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| {
-        !our_file(path) || std::fs::read(path).is_ok_and(|b| key_in(&String::from_utf8_lossy(&b), &m).is_none())
-    })
+    std::fs::symlink_metadata(path).is_ok()
+        && (!our_file(path) || std::fs::read(path).is_ok_and(|b| key_in(&String::from_utf8_lossy(&b), path).is_none()))
 }
 
 /// `dir`, locked, or None if another process holds it for a second: a stopped one would hold this one for ever.
@@ -172,7 +193,7 @@ fn create_key(path: &Path) -> Option<String> {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
         let mut file = open.open(&tmp)?;
-        file.write_all(format!("{key} {}\n", number(&file.metadata()?)).as_bytes())?;
+        file.write_all(format!("{key} {}\n", number(&tmp).unwrap_or_default()).as_bytes())?;
         file.sync_all()?;
         // One process at a time, or the rename below puts this key over a good one that another has just made. Where a folder
         // cannot be locked, or not within a second, that can still happen.
@@ -481,7 +502,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(FILE), "").unwrap();
-            let own = number(&std::fs::metadata(dir.join(FILE)).unwrap());
+            let own = number(&dir.join(FILE)).unwrap();
             std::fs::write(dir.join(FILE), format!("{key} {own}\n")).unwrap();
             std::fs::set_permissions(dir.join(FILE), std::fs::Permissions::from_mode(mode)).unwrap();
         };
@@ -540,8 +561,16 @@ mod tests {
         put_key(&shared.join(&user), 0o600);
         let env = Env::from([("HOME".to_string(), good["HOME"].clone()), ("TMPDIR".to_string(), text(&shared))]);
         let beside = text(&beside);
-        assert_eq!(Signer::new(&beside, &env, false).checked_line("web", &signed(&beside)), None, "beside the project");
-        assert!(Signer::new(&project, &env, false).checked_line("web", &theirs).is_some(), "control: another project");
+        let counts = || Signer::new(&beside, &env, false).checked_line("web", &signed(&beside)).is_some();
+        let at = shared.join(&user).join(FILE);
+        let own = number(&at).unwrap();
+        let (inode, _) = own.split_once('.').expect("this file system keeps when a file was made");
+        assert!(counts(), "control");
+        // Its author can know the inode, and not when it is unpacked.
+        for guess in [inode.to_string(), format!("{inode}."), format!("{inode}.1")] {
+            std::fs::write(&at, format!("{key} {guess}\n")).unwrap();
+            assert!(!counts(), "{guess}");
+        }
         // The control: the same key, where the user keeps it.
         put_key(home.key().parent().unwrap(), 0o600);
         assert!(Signer::new(&project, &good, false).checked_line("web", &theirs).is_some());

@@ -1050,7 +1050,8 @@ fn a_session_the_server_has_is_not_unread() {
     for args in [&["live-resume"][..], &["live-resume", "--id", ID]] {
         let resume = from_sandbox(&p, args);
         assert!(resume["unreadSessions"].is_null(), "{resume}");
-        assert_eq!((&resume["active"], &resume["id"]), (&json!(true), &json!(ID)), "{resume}");
+        assert_eq!((&resume["active"], &resume["snapshot"]["id"]), (&json!(true), &json!(ID)), "{resume}");
+        assert!(resume["nextAction"].as_str().unwrap().contains("live-poll"), "{resume}");
     }
     // The source is checked for leftovers whatever the key: the server would close the session.
     let checkpoint = json!({ "id": ID, "type": "checkpoint", "revision": 1, "phase": "generating", "sourceFile": "index.html" });
@@ -1063,6 +1064,13 @@ fn a_session_the_server_has_is_not_unread() {
     put(&p.app("index.html"), &clean);
     let complete = from_sandbox(&p, &["live-complete", "--id", ID]);
     assert_eq!((&complete["ok"], &complete["phase"], &complete["snapshot"]), (&json!(true), &json!("complete"), &json!(null)), "{complete}");
+    // A cleanup that is due comes before the next poll, whatever the key.
+    let other = "cafe0123";
+    let accept = json!({ "seq": 1, "id": other, "type": "agent_done", "ts": "2026-08-01T10:00:00.000Z", "event": { "id": other, "type": "agent_done", "sourceEventType": "accept", "carbonize": true, "sourceFile": "index.html" } });
+    p.lines(other, &[accept]);
+    let resume = from_sandbox(&p, &["live-resume", "--id", other]);
+    assert_eq!(resume["snapshot"]["phase"], json!("carbonize_required"), "{resume}");
+    assert!(resume["nextAction"].as_str().unwrap().contains("carbonize cleanup in index.html"), "{resume}");
     // Where the server does not name the session, nobody has checked the source.
     let complete = from_sandbox(&p, &["live-complete", "--id", ID]);
     assert_eq!((&complete["ok"], &complete["error"]), (&json!(false), &json!("source_unchecked")), "{complete}");
