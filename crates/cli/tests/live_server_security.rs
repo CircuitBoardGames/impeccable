@@ -95,6 +95,7 @@ fn live_server_source_ignores_and_poller_fields() {
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
         .args(["live-server", &format!("--port={}", port)])
         .current_dir(&dir)
+        .env("HOME", dir.join("home"))
         .env("IMPECCABLE_LIVE_COPY_AGENT", "off")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

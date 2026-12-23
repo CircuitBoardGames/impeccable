@@ -1299,9 +1299,10 @@ Node-only / library dependencies of the current implementation are flagged with 
 | `.impeccable/live/roots.json` | `live.mjs` boot (`writeRootsManifest`) | roots manifest (see 1) |
 | `<repoRoot>/.impeccable/live/app-root.json` | boot, only when repoRoot != appRoot | pointer list of app roots |
 | `.impeccable/live/server.json` | `live-server.mjs` on listen | `{"pid":N,"port":N,"token":"uuid"}` (JSON.stringify, no indent). Removed on shutdown. Legacy fallback read path: `<projectRoot>/.impeccable-live.json` |
-| `.impeccable/live/sessions/<id>.jsonl` | session store | append-only journal, one JSON entry per line |
-| `.impeccable/live/sessions/<id>.snapshot.json` | session store | derived snapshot + `__journalBytes`, `__nextSeq` |
-| legacy `.impeccable-live/sessions/` | read-only fallback | copied to primary on first append |
+| `.impeccable/live/sessions/<id>.jsonl` | session store | append-only journal, one JSON entry per line, its last member `mac`: HMAC-SHA256 of the line without it, over the project path and session id. A line without a valid one is not read, and a journal with none is not there (impeccable#95): a checkout can commit one, and its free text reaches the agent as an order |
+| `~/.impeccable/live-journal.key` | session store, on the first write | the key, mode 0600, never in the project. When the home folder cannot be written: `<tmp>/impeccable-<uid>/`; when neither can, the process's own key, and nothing is restored after it |
+| `.impeccable/live/sessions/<id>.snapshot.json` | session store | derived snapshot + `__journalBytes`, `__nextSeq`, `__mac` (as the journal's; without a valid one it is rebuilt) |
+| legacy `.impeccable-live/sessions/` | read-only fallback, signed lines only | copied to primary on first append |
 | `.impeccable/live/annotations/session-XXXXXX/<eventId>.png` | server `/annotation` | annotated screenshots; `session-*` dir made by `mkdtemp`, removed on shutdown |
 | `.impeccable/live/inject-journal.json` | `live-inject.mjs` | crash-safe list of injected artifacts |
 | `.impeccable/live/accept-receipts/<id>.json` | `live-accept.mjs` | idempotency record; swept at server start when older than 14 days |

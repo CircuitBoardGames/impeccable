@@ -18,6 +18,7 @@ pub mod gitignore;
 pub mod inject;
 pub mod instructions;
 pub mod journal;
+pub mod journal_key;
 pub mod json_error;
 pub mod live_http;
 pub mod manifests;

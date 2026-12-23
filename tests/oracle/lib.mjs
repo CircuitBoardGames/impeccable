@@ -134,6 +134,8 @@ export function normalize(text, { ws, home = os.homedir() }) {
   out = out.replace(/"[^"]*\\impeccable(?:\.exe)?" hooks/g, '<HOOK_ADMIN_CMD>');
   // Audit entries record the rendered message length, which includes that command's path.
   out = out.replace(/"chars":\s*\d+/g, '"chars": <N>');
+  // The MAC of a journal line or a snapshot covers the workspace's path and the key: another one in every run.
+  out = out.replace(/,\s*"(?:mac|__mac)":\s*"[0-9a-f]{64}"/g, '');
   // The binary's own path: it may sit under $HOME or the repo.
   if (process.env.IMPECCABLE_BIN) {
     const bin = process.env.IMPECCABLE_BIN;

@@ -69,7 +69,7 @@ If output is `{ ok: false, error: "config_missing" | "config_invalid", path }`, 
 
 ## Recovery commands
 
-The append-only journal under `.impeccable/live/sessions/` is canonical durable state (not project source). When the chat was interrupted, polling was missed, the helper restarted, or the browser reloaded:
+The append-only journal under `.impeccable/live/sessions/` is canonical durable state (not project source). Only what this machine wrote for this project is read back: a journal that came with a checkout, from before the project was moved, or from an older version is ignored. When the chat was interrupted, polling was missed, the helper restarted, or the browser reloaded:
 
 ```bash
 {{scripts_path}}/impeccable live-status      # helper state, active sessions, queued events; works with the helper down

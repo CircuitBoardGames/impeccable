@@ -37,11 +37,27 @@ export function linkSvelte(ws) {
   fs.symlinkSync(path.join(REPO_ROOT, 'node_modules', 'svelte'), path.join(ws, 'node_modules', 'svelte'), 'dir');
 }
 
+/**
+ * One journal line as the engine writes it: signed with the key in the case's own home (impeccable#95, journal_key.rs).
+ * An unsigned one is not read.
+ */
+export function signLine(ws, id, line) {
+  const file = path.join(ws, '.oracle-home', '.impeccable', 'live-journal.key');
+  if (!fs.existsSync(file)) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'ab'.repeat(32) + '\n', { mode: 0o600 });
+  }
+  const key = fs.readFileSync(file, 'utf8').trim();
+  const text = ['impeccable-live-1', 'journal', fs.realpathSync(ws), id, line].join('\n');
+  const mac = crypto.createHmac('sha256', key).update(text).digest('hex');
+  return `${line.slice(0, -1)},"mac":"${mac}"}`;
+}
+
 /** Append fixed-timestamp journal entries for a session (session-store format). */
 export function writeJournal(ws, id, events) {
-  const lines = events.map((event, i) => JSON.stringify({
+  const lines = events.map((event, i) => signLine(ws, id, JSON.stringify({
     seq: i + 1, id, type: event.type, ts: `2026-08-01T10:0${i % 10}:00.000Z`, event: { id, ...event },
-  }));
+  })));
   write(ws, `.impeccable/live/sessions/${id}.jsonl`, lines.join('\n') + '\n');
 }
 

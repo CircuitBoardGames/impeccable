@@ -31,7 +31,7 @@ fn put(path: &Path, text: &str) {
 
 fn cmd(app: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_impeccable"));
-    c.args(args).current_dir(app).env("IMPECCABLE_LIVE_COPY_AGENT", "off");
+    c.args(args).current_dir(app).env("HOME", app.join("../home")).env("IMPECCABLE_LIVE_COPY_AGENT", "off");
     c
 }
 

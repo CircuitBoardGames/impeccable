@@ -56,11 +56,9 @@ struct BakeRequest {
 
 /// The `element` of the session's journaled generate event, if any.
 fn journaled_element(cwd: &str, env: &Env, id: &str) -> Option<Map<String, Value>> {
-    let state = crate::session::create_live_session_store(cwd, env, Some(id)).read_state(id, true).ok()?;
-    let journal = safe_read(&state.journal_path)?;
-    journal
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    crate::session::create_live_session_store(cwd, env, Some(id))
+        .journal_entries(id)
+        .iter()
         .find_map(|entry| {
             let event = entry.get("event")?;
             if event.get("type").and_then(Value::as_str) != Some("generate") {
@@ -1340,6 +1338,12 @@ mod bake_tests {
         )
     }
 
+    /// The journals are signed with a key in the home folder: not the one of who runs the tests.
+    fn test_env() -> Env {
+        let home = std::env::temp_dir().join(format!("impeccable-accept-home-{}", std::process::id()));
+        std::env::vars().chain([("HOME".to_string(), home.to_string_lossy().into_owned())]).collect()
+    }
+
     /// A project whose session journal says the overlay saw the anchor
     /// `div.pricing-grid` match exactly one element.
     fn project(tag: &str) -> PathBuf {
@@ -1355,7 +1359,7 @@ mod bake_tests {
         std::fs::write(dir.join("src/styles.css"), ".pricing-grid { display: grid; gap: 20px; }\n.pricing-card { padding: 20px; }\n").unwrap();
         std::fs::write(dir.join("index.html"), "<html><body><div id=\"root\"></div></body></html>").unwrap();
         std::fs::write(dir.join("package.json"), "{\"name\":\"t\"}").unwrap();
-        let env: Env = std::env::vars().collect();
+        let env = test_env();
         let mut generate = json!({ "type": "generate", "id": SESSION, "count": 3, "pageUrl": "/", "action": "bolder" });
         if let Some(element) = element {
             generate["element"] = element;
@@ -1367,7 +1371,7 @@ mod bake_tests {
     }
 
     fn accept(dir: &Path, args: &[&str]) -> Value {
-        let env: Env = std::env::vars().collect();
+        let env = test_env();
         let (mut io, captured) = Io::captured("", dir.to_path_buf(), env);
         let argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let code = run(&argv, &mut io);
@@ -1413,7 +1417,7 @@ mod bake_tests {
     /// impeccable#45: the poll passes the page's url as one argument.
     #[test]
     fn a_page_url_in_one_argument_names_the_page_to_scrub() {
-        let env: Env = std::env::vars().collect();
+        let env = test_env();
         let dir = project("page-url");
         let cwd = dir.to_string_lossy().into_owned();
         let entries = ["/", "/other"]
@@ -1431,7 +1435,7 @@ mod bake_tests {
 
     #[test]
     fn no_session_bakes_without_the_flag_the_generate_lane_included() {
-        let env: Env = std::env::vars().collect();
+        let env = test_env();
         // Plain live: no origin, no flag -> the carbonize block, as before.
         let dir = project("origin");
         let plain = accept(&dir, &["--id", SESSION, "--variant", "2"]);

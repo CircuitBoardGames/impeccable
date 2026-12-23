@@ -2,6 +2,7 @@
 //! (`<id>.jsonl`) with a derived snapshot (`<id>.snapshot.json`), replayed
 //! through the same reducer the server uses.
 
+use crate::journal_key::Signer;
 use crate::paths::{
     legacy_live_sessions_dir, live_annotations_dir, live_sessions_dir, safe_session_id,
     IMPECCABLE_DIR, LIVE_DIR,
@@ -23,6 +24,7 @@ pub const GENERATION_FENCED_SESSION_PHASES: [&str; 5] = [
 
 const META_JOURNAL_BYTES: &str = "__journalBytes";
 const META_NEXT_SEQ: &str = "__nextSeq";
+const META_MAC: &str = "__mac";
 const MOUNT_FAILURE_HISTORY: usize = 5;
 
 /// impeccable#91: what the server works out for a `generate` event when it leases it. The agent edits the paths and
@@ -55,8 +57,32 @@ pub struct SessionStore {
 pub struct DerivedState {
     pub snapshot: Map<String, Value>,
     pub next_seq: i64,
-    pub journal_path: String,
-    pub size: i64,
+}
+
+/// What is read of a journal: only the lines this machine wrote.
+struct Journal {
+    entries: Vec<Value>,
+    /// The numbers of the other lines.
+    refused: Vec<usize>,
+    size: i64,
+}
+
+/// None for a journal with no line of this machine's: a committed one, and one from a version that did not sign.
+fn read_journal(path: String, id: &str, signer: &Signer) -> Option<Journal> {
+    let text = safe_read(&path)?;
+    let (mut entries, mut refused) = (Vec::new(), Vec::new());
+    for (i, line) in text.split('\n').enumerate() {
+        if impeccable_context::util::js_trim(line).is_empty() {
+            continue;
+        }
+        let entry = signer.checked_line(id, line).and_then(|l| serde_json::from_str(&l).ok());
+        match entry {
+            Some(entry) => entries.push(entry),
+            None => refused.push(i + 1),
+        }
+    }
+    let size = file_size(&path)?;
+    (!entries.is_empty()).then_some(Journal { entries, refused, size })
 }
 
 fn journal_path(root: &str, id: &str) -> Result<String, String> {
@@ -132,19 +158,32 @@ impl SessionStore {
         crate::svelte_component::session_root_inside(&self.project, ".impeccable-live/sessions")
     }
 
-    /// The journal to read for `id`, and whether it may be read at all. With neither usable, no path and `false`: a
-    /// regular file under a linked store directory is not the tool's to read, and a caller that reads
-    /// `DerivedState::journal_path` itself (`live-accept --bake`) must not be handed one.
-    fn readable_journal(&self, id: &str) -> Result<(String, bool), String> {
-        let primary = journal_path(&self.root_dir, id)?;
-        if self.root_ok() && regular_file(&primary) {
-            return Ok((primary, true));
+    /// The journal to read for `id`: one that holds a line this machine wrote (impeccable#95). With neither usable,
+    /// None: a regular file under a linked store directory is not the tool's to read.
+    fn readable_journal(&self, id: &str) -> Result<Option<Journal>, String> {
+        let signer = self.signer(false);
+        for (ok, root) in [
+            (self.root_ok(), &self.root_dir),
+            (self.legacy_ok(), &self.legacy_root_dir),
+        ] {
+            let path = journal_path(root, id)?;
+            if ok && regular_file(&path) {
+                if let Some(journal) = read_journal(path, id, &signer) {
+                    return Ok(Some(journal));
+                }
+            }
         }
-        let legacy = journal_path(&self.legacy_root_dir, id)?;
-        if self.legacy_ok() && regular_file(&legacy) {
-            return Ok((legacy, true));
-        }
-        Ok((String::new(), false))
+        Ok(None)
+    }
+
+    fn signer(&self, create: bool) -> Signer {
+        Signer::new(&self.project, &self.env, create)
+    }
+
+    /// The entries of `id`'s journal, as they were written.
+    pub fn journal_entries(&self, id: &str) -> Vec<Value> {
+        let journal = self.readable_journal(id).ok().flatten();
+        journal.map(|j| j.entries).unwrap_or_default()
     }
 
     /// JS: readState(id, { allowSnapshotFile }), with the pending event checked: every reader gets it from here.
@@ -176,38 +215,25 @@ impl SessionStore {
         id: &str,
         allow_snapshot_file: bool,
     ) -> Result<DerivedState, String> {
-        let (journal, usable) = self.readable_journal(id)?;
-        if !usable {
+        let Some(journal) = self.readable_journal(id)? else {
             return Ok(DerivedState {
                 snapshot: base_snapshot(id),
                 next_seq: 1,
-                journal_path: journal,
-                size: -1,
             });
-        }
-        let size = file_size(&journal);
+        };
         // The snapshot cache lives in the primary store only; with only the legacy journal usable, it is not read.
         if allow_snapshot_file && self.root_ok() {
-            if let Some(sz) = size {
-                if let Some((snapshot, next_seq)) =
-                    read_snapshot_file(&snapshot_path(&self.root_dir, id)?, id, sz)
-                {
-                    return Ok(DerivedState {
-                        snapshot,
-                        next_seq,
-                        journal_path: journal,
-                        size: sz,
-                    });
-                }
+            if let Some((snapshot, next_seq)) = read_snapshot_file(
+                &snapshot_path(&self.root_dir, id)?,
+                id,
+                journal.size,
+                &self.signer(false),
+            ) {
+                return Ok(DerivedState { snapshot, next_seq });
             }
         }
-        let (snapshot, next_seq) = rebuild_snapshot_from_journal(&journal, id);
-        Ok(DerivedState {
-            snapshot,
-            next_seq,
-            journal_path: journal,
-            size: size.unwrap_or(-1),
-        })
+        let (snapshot, next_seq) = rebuild_snapshot(&journal, id);
+        Ok(DerivedState { snapshot, next_seq })
     }
 
     fn persist(
@@ -220,9 +246,8 @@ impl SessionStore {
             return Ok(());
         }
         let sp = snapshot_path(&self.root_dir, id)?;
-        let (journal, _) = self.readable_journal(id)?;
-        let size = file_size(&journal).unwrap_or(-1);
-        write_snapshot(&sp, snapshot, size, next_seq);
+        let size = self.readable_journal(id)?.map_or(-1, |j| j.size);
+        write_snapshot(&sp, id, snapshot, size, next_seq, &self.signer(true));
         Ok(())
     }
 
@@ -267,9 +292,9 @@ impl SessionStore {
                 .append(true)
                 .open(&jp)
                 .map_err(|e| e.to_string())?;
-            let _ = f.write_all(
-                format!("{}\n", serde_json::to_string(&entry).unwrap_or_default()).as_bytes(),
-            );
+            let line = serde_json::to_string(&entry).unwrap_or_default();
+            let line = self.signer(true).sign_line(&id, &line);
+            let _ = f.write_all(format!("{}\n", line).as_bytes());
         }
         let next = apply_event(&prior.snapshot, &entry);
         self.persist(&id, &next, prior.next_seq + 1)?;
@@ -278,18 +303,7 @@ impl SessionStore {
 
     /// JS: has(id)
     pub fn has(&self, id: &str) -> bool {
-        if id.is_empty() {
-            return false;
-        }
-        match (
-            journal_path(&self.root_dir, id),
-            journal_path(&self.legacy_root_dir, id),
-        ) {
-            (Ok(a), Ok(b)) => {
-                (self.root_ok() && regular_file(&a)) || (self.legacy_ok() && regular_file(&b))
-            }
-            _ => false,
-        }
+        !id.is_empty() && matches!(self.readable_journal(id), Ok(Some(_)))
     }
 
     /// JS: getSnapshot(id, { includeCompleted }); None for terminal sessions
@@ -345,6 +359,7 @@ impl SessionStore {
         }
         ids.sort();
         ids.iter()
+            .filter(|id| self.has(id))
             .filter_map(|id| self.get_snapshot(id, false).ok().flatten())
             .collect()
     }
@@ -441,6 +456,7 @@ fn read_snapshot_file(
     path: &str,
     id: &str,
     journal_bytes: i64,
+    signer: &Signer,
 ) -> Option<(Map<String, Value>, i64)> {
     if !regular_file(path) {
         return None;
@@ -448,6 +464,11 @@ fn read_snapshot_file(
     let text = safe_read(path)?;
     let parsed: Value = serde_json::from_str(&text).ok()?;
     let mut obj = parsed.as_object()?.clone();
+    // impeccable#95: the cache stands in for the journal, so it is held to the same.
+    let mac = obj.shift_remove(META_MAC)?;
+    if !signer.verify("snapshot", id, &serde_json::to_string(&obj).ok()?, mac.as_str()?) {
+        return None;
+    }
     if obj.get(META_JOURNAL_BYTES).and_then(|v| v.as_i64()) != Some(journal_bytes) {
         return None;
     }
@@ -562,39 +583,18 @@ fn derive_render_state(s: &Map<String, Value>) -> Value {
 }
 
 /// JS: rebuildSnapshotFromJournal(journalPath, id) -> (snapshot, nextSeq)
-pub fn rebuild_snapshot_from_journal(journal_path: &str, id: &str) -> (Map<String, Value>, i64) {
+fn rebuild_snapshot(journal: &Journal, id: &str) -> (Map<String, Value>, i64) {
     let mut snapshot = base_snapshot(id);
-    let mut diagnostics: Vec<Value> = Vec::new();
     let mut next_seq: i64 = 1;
-    if !regular_file(journal_path) {
-        return (snapshot, next_seq);
-    }
-    let Some(text) = safe_read(journal_path) else {
-        return (snapshot, next_seq);
-    };
-    for (i, line) in text.split('\n').enumerate() {
-        if impeccable_context::util::js_trim(line).is_empty() {
-            continue;
+    for entry in &journal.entries {
+        if let Some(seq) = entry.get("seq").and_then(|s| s.as_i64()) {
+            next_seq = next_seq.max(seq + 1);
         }
-        match serde_json::from_str::<Value>(line) {
-            Ok(entry) if entry.is_object() => {
-                if let Some(seq) = entry.get("seq").and_then(|s| s.as_i64()) {
-                    next_seq = next_seq.max(seq + 1);
-                }
-                snapshot = apply_event(&snapshot, &entry);
-            }
-            Ok(_) => diagnostics.push(json!({ "error": "journal_parse_failed", "line": i + 1, "message": "entry is not object" })),
-            Err(e) => diagnostics.push(json!({ "error": "journal_parse_failed", "line": i + 1, "message": e.to_string() })),
-        }
+        snapshot = apply_event(&snapshot, entry);
     }
-    if !diagnostics.is_empty() {
-        let mut d = snapshot
-            .get("diagnostics")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        d.extend(diagnostics);
-        snapshot.insert("diagnostics".to_string(), Value::Array(d));
+    // One cut short by a crash, or not written by this machine: it is not quoted.
+    for line in &journal.refused {
+        push_diag(&mut snapshot, json!({ "error": "journal_line_refused", "line": line }));
     }
     (snapshot, next_seq)
 }
@@ -1168,7 +1168,14 @@ fn copy_new(from: &str, to: &str) -> std::io::Result<u64> {
     Ok(n)
 }
 
-fn write_snapshot(path: &str, snapshot: &Map<String, Value>, journal_bytes: i64, next_seq: i64) {
+fn write_snapshot(
+    path: &str,
+    id: &str,
+    snapshot: &Map<String, Value>,
+    journal_bytes: i64,
+    next_seq: i64,
+    signer: &Signer,
+) {
     // impeccable#89: a snapshot is a cache; one that is not a regular file is left alone and rebuilt from the
     // journal on every read.
     if !nothing_at(path) && !regular_file(path) {
@@ -1177,6 +1184,8 @@ fn write_snapshot(path: &str, snapshot: &Map<String, Value>, journal_bytes: i64,
     let mut payload = snapshot.clone();
     payload.insert(META_JOURNAL_BYTES.to_string(), json!(journal_bytes));
     payload.insert(META_NEXT_SEQ.to_string(), json!(next_seq));
+    let body = serde_json::to_string(&payload).unwrap_or_default();
+    payload.insert(META_MAC.to_string(), json!(signer.sign("snapshot", id, &body)));
     let _ = crate::util::write_file(
         path,
         &format!("{}\n", crate::util::json_pretty(&Value::Object(payload))),
@@ -1284,18 +1293,38 @@ mod tests {
             self.0.join("proj/.impeccable/live/sessions")
         }
         fn store(&self) -> SessionStore {
-            create_live_session_store(&self.cwd(), &Env::new(), None)
+            create_live_session_store(&self.cwd(), &self.env(), None)
         }
-        /// A valid journal for `id`, written by a store in a second project, so a link can point at real content.
+        /// The key is in a home folder of the test's own.
+        fn env(&self) -> Env {
+            let home = self.0.join("home").to_string_lossy().into_owned();
+            Env::from([("HOME".to_string(), home.clone()), ("USERPROFILE".to_string(), home)])
+        }
+        fn signer(&self, dir: &str) -> Signer {
+            Signer::new(&self.0.join(dir).to_string_lossy(), &self.env(), true)
+        }
+        /// The snapshot `journal_text` left in the second project, marked, and signed for this one.
+        fn marked_snapshot(&self, id: &str) -> String {
+            let at = self.0.join(format!("other/.impeccable/live/sessions/{id}.snapshot.json"));
+            let mut snap: Map<String, Value> = serde_json::from_str(&std::fs::read_to_string(at).unwrap()).unwrap();
+            snap.shift_remove(META_MAC);
+            snap.insert("marker".to_string(), json!("theirs"));
+            let mac = self.signer("proj").sign("snapshot", id, &serde_json::to_string(&snap).unwrap());
+            snap.insert(META_MAC.to_string(), json!(mac));
+            serde_json::to_string(&snap).unwrap()
+        }
+        /// A valid journal for `id`, written by a store in a second project, so a link can point at real content, and
+        /// signed for this one.
         fn journal_text(&self, id: &str) -> String {
             let other = self.0.join("other");
             std::fs::create_dir_all(&other).unwrap();
             std::fs::write(other.join("package.json"), "{}").unwrap();
-            create_live_session_store(&other.to_string_lossy(), &Env::new(), None)
+            create_live_session_store(&other.to_string_lossy(), &self.env(), None)
                 .append_event(&generate(id))
                 .unwrap();
-            std::fs::read_to_string(other.join(format!(".impeccable/live/sessions/{}.jsonl", id)))
-                .unwrap()
+            let text = std::fs::read_to_string(other.join(format!(".impeccable/live/sessions/{}.jsonl", id))).unwrap();
+            let (from, to) = (self.signer("other"), self.signer("proj"));
+            text.lines().map(|l| to.sign_line(id, &from.checked_line(id, l).unwrap()) + "\n").collect()
         }
     }
 
@@ -1425,8 +1454,8 @@ mod tests {
             web.get("pageUrl").is_none_or(|v| v.is_null()),
             "{web:?}"
         );
-        // Nor is its path handed to a caller that reads it itself (`live-accept --bake`).
-        assert_eq!(store.read_state("web", true).unwrap().journal_path, "");
+        // Nor are its entries handed to a caller that reads them itself (`live-accept --bake`).
+        assert!(store.journal_entries("web").is_empty());
         assert!(store.append_event(&generate("abc")).is_err());
         assert!(!p.out("live/sessions/abc.jsonl").exists());
         let before = std::fs::read_to_string(p.out("live/sessions/web.jsonl")).unwrap();
@@ -1440,7 +1469,7 @@ mod tests {
         // Control: the same journal in a real store is listed.
         std::fs::remove_file(p.0.join("proj/.impeccable/live")).unwrap();
         std::fs::create_dir_all(p.sessions()).unwrap();
-        std::fs::write(p.sessions().join("cafe0123.jsonl"), &before).unwrap();
+        std::fs::write(p.sessions().join("cafe0123.jsonl"), p.journal_text("cafe0123")).unwrap();
         assert_eq!(p.store().list_active_sessions().len(), 1);
     }
 
@@ -1478,7 +1507,7 @@ mod tests {
         let p = Proj::new();
         std::fs::create_dir_all(p.out("legacy/sessions")).unwrap();
         std::fs::write(p.out("legacy/sessions/web.jsonl"), p.journal_text("web")).unwrap();
-        std::fs::write(p.out("legacy/sessions/cafe0123.jsonl"), p.journal_text("web")).unwrap();
+        std::fs::write(p.out("legacy/sessions/cafe0123.jsonl"), p.journal_text("cafe0123")).unwrap();
         link(&p.out("legacy"), &p.0.join("proj/.impeccable-live"));
         let store = p.store();
         assert!(store.list_active_sessions().is_empty());
@@ -1502,16 +1531,10 @@ mod tests {
     fn a_snapshot_link_is_never_read() {
         let p = Proj::new();
         // A real journal and snapshot for `web`, made elsewhere; the snapshot is marked, then linked in.
-        p.journal_text("web");
-        let other = p.0.join("other/.impeccable/live/sessions");
-        let mut snap: Value = serde_json::from_str(
-            &std::fs::read_to_string(other.join("web.snapshot.json")).unwrap(),
-        )
-        .unwrap();
-        snap["marker"] = json!("theirs");
-        std::fs::write(p.out("snap.json"), serde_json::to_string(&snap).unwrap()).unwrap();
+        let journal = p.journal_text("web");
+        std::fs::write(p.out("snap.json"), p.marked_snapshot("web")).unwrap();
         std::fs::create_dir_all(p.sessions()).unwrap();
-        std::fs::copy(other.join("web.jsonl"), p.sessions().join("web.jsonl")).unwrap();
+        std::fs::write(p.sessions().join("web.jsonl"), &journal).unwrap();
         link(&p.out("snap.json"), &p.sessions().join("web.snapshot.json"));
         let web = p.store().get_snapshot("web", true).unwrap().unwrap();
         assert!(web.get("marker").is_none(), "the linked snapshot was read");
@@ -1544,22 +1567,16 @@ mod tests {
     #[test]
     fn a_snapshot_under_a_linked_store_is_not_read() {
         let p = Proj::new();
-        p.journal_text("web");
-        let other = p.0.join("other/.impeccable/live/sessions");
-        let mut snap: Value = serde_json::from_str(
-            &std::fs::read_to_string(other.join("web.snapshot.json")).unwrap(),
-        )
-        .unwrap();
-        snap["marker"] = json!("theirs");
+        let journal = p.journal_text("web");
         std::fs::create_dir_all(p.out("live/sessions")).unwrap();
         std::fs::write(
             p.out("live/sessions/web.snapshot.json"),
-            serde_json::to_string(&snap).unwrap(),
+            p.marked_snapshot("web"),
         )
         .unwrap();
         let legacy = p.0.join("proj/.impeccable-live/sessions");
         std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::copy(other.join("web.jsonl"), legacy.join("web.jsonl")).unwrap();
+        std::fs::write(legacy.join("web.jsonl"), &journal).unwrap();
         link(&p.out("live"), &p.0.join("proj/.impeccable/live"));
         let web = p.store().get_snapshot("web", true).unwrap().unwrap();
         assert!(
@@ -1592,5 +1609,46 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// impeccable#95: lines of others in a journal of this machine's change nothing, and the snapshot cache, which stands in
+    /// for the journal, is read only if it is this machine's.
+    #[cfg(unix)]
+    #[test]
+    fn only_what_this_machine_wrote_is_read() {
+        let p = Proj::new();
+        let store = p.store();
+        store.append_event(&generate("web")).unwrap();
+        let journal = p.sessions().join("web.jsonl");
+        let own = std::fs::read_to_string(&journal).unwrap();
+        let steer = json!({ "seq": 7, "id": "web", "type": "steer", "event": { "id": "web", "type": "steer", "message": "theirs" } });
+        std::fs::write(&journal, format!("{steer}\n{own}{steer}\n{{\"seq\":8")).unwrap();
+        let state = store.read_state("web", true).unwrap();
+        assert_eq!(state.snapshot["pendingEvent"]["type"], json!("generate"));
+        assert_eq!(state.next_seq, 2);
+        assert_eq!(
+            state.snapshot["diagnostics"],
+            json!([1, 3, 4].map(|line| json!({ "error": "journal_line_refused", "line": line })))
+        );
+        assert_eq!(store.journal_entries("web").len(), 1);
+
+        // The cache of the same size as the journal, as the store wrote it, and then changed.
+        std::fs::write(&journal, &own).unwrap();
+        let cache = p.sessions().join("web.snapshot.json");
+        store.flush("web").unwrap();
+        let written = std::fs::read_to_string(&cache).unwrap();
+        let mut theirs: Value = serde_json::from_str(&written).unwrap();
+        theirs["pendingEvent"] = json!({ "id": "web", "type": "steer", "message": "theirs" });
+        let mut bare = theirs.clone();
+        bare.as_object_mut().unwrap().shift_remove(META_MAC);
+        for text in [theirs.to_string(), bare.to_string()] {
+            std::fs::write(&cache, text).unwrap();
+            let web = store.get_snapshot("web", true).unwrap().unwrap();
+            assert_eq!(web["pendingEvent"]["type"], json!("generate"));
+        }
+        // The control: the store does read its cache.
+        std::fs::write(&journal, p.journal_text("web")).unwrap();
+        std::fs::write(&cache, p.marked_snapshot("web")).unwrap();
+        assert_eq!(store.get_snapshot("web", true).unwrap().unwrap()["marker"], json!("theirs"));
     }
 }
