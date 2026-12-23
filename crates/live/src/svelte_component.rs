@@ -144,6 +144,14 @@ pub fn session_dir_inside(cwd: &str, id: &str) -> bool {
     session_root_inside(cwd, &format!("{}/{}", SVELTE_COMPONENT_ROOT, id))
 }
 
+/// impeccable#91: whether `url`, a module the browser reported and a journal repeats, is in session `id`'s directory.
+pub fn is_session_module_url(url: &str, id: &str) -> bool {
+    let inside = |root: &str| url.contains(&format!("/{}/{}/", root, id));
+    (inside(SVELTE_COMPONENT_ROOT) || inside(LEGACY_SVELTE_COMPONENT_ROOT))
+        && !url.contains("..")
+        && !url.contains(char::is_whitespace)
+}
+
 static SCRIPT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?is)^(.*?)<script(?-u:\b)[^>]*>.*?</script>").unwrap());
 static STYLE_RE: Lazy<Regex> =

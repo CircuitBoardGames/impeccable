@@ -221,6 +221,17 @@ pub fn find_source_file(
     None
 }
 
+/// impeccable#91: whether the search above can leave the project. It follows a link only at one of the directories it
+/// starts from.
+pub fn source_search_leaves(cwd: &str) -> bool {
+    let Ok(root) = std::fs::canonicalize(cwd) else {
+        return true;
+    };
+    SOURCE_SEARCH_DIRS.iter().any(|dir| {
+        std::fs::canonicalize(jsp::join(&[cwd, dir])).is_ok_and(|real| !real.starts_with(&root))
+    })
+}
+
 fn walk(
     dir: &str,
     query: &str,

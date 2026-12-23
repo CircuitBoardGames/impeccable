@@ -57,6 +57,22 @@ fn js_str(v: Option<&Value>) -> String {
     }
 }
 
+/// A locator as the double-quoted value of a flag in a command the agent runs (impeccable#91): it cannot end the
+/// quotes, and one that is itself a flag is left out, as the preflight does.
+fn quoted_value(s: &str) -> String {
+    if s.starts_with("--") {
+        return String::new();
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// `String(x).slice(0, n)` (UTF-16 units)
 fn slice16(s: &str, n: usize) -> String {
     let u: Vec<u16> = s.encode_utf16().take(n).collect();
@@ -142,6 +158,13 @@ pub fn instructions_for_event(event: &Map<String, Value>, self_cmd: &str) -> Opt
 fn generate_instructions(event: &Map<String, Value>, self_cmd: &str) -> String {
     let id = js_str(event.get("id"));
     let count = js_str(event.get("count"));
+    if truthy(event.get("scaffoldRefused")) {
+        return format!(
+            "Edit nothing and do not run live-wrap or live-insert: {}. Reply {} so the bar resets, tell the user, then poll again.",
+            js_str(event.get("scaffoldError")),
+            reply_cmd(self_cmd, &id, "error \"This session's source is outside the project; pick the element again\"")
+        );
+    }
     let scaffold = event.get("scaffold").filter(|s| truthy(Some(s)));
     let mut steps: Vec<String> = Vec::new();
     if truthy(event.get("screenshotPath")) {
@@ -199,9 +222,9 @@ fn generate_instructions(event: &Map<String, Value>, self_cmd: &str) -> String {
             script_cmd(self_cmd, "live-wrap"),
             id,
             count,
-            el_id,
-            classes,
-            tag
+            quoted_value(&el_id),
+            quoted_value(&classes),
+            quoted_value(&tag)
         ));
     }
     // A Go the generate verb fired (`origin: "agent"`) plans exactly like a

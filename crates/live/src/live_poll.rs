@@ -418,12 +418,15 @@ fn build_accept_script_args(event: &Map<String, Value>) -> Vec<String> {
                 .unwrap_or_else(|| "undefined".to_string()),
         ]
     };
+    // impeccable#91: a `--target=` here would move the accept to another project.
     if let Some(p) = event
         .get("pageUrl")
         .filter(|v| crate::event_validation::truthy(Some(v)))
+        .map(js_display)
+        .filter(|p| !p.starts_with("--"))
     {
         args.push("--page-url".into());
-        args.push(js_display(p));
+        args.push(p);
     }
     if event.get("type").and_then(|t| t.as_str()) == Some("accept") {
         if let Some(Value::Object(pv)) = event.get("paramValues") {
@@ -866,6 +869,17 @@ mod tests {
         drop(io);
         let out = String::from_utf8_lossy(&captured.stdout.borrow()).into_owned();
         serde_json::from_str(out.trim()).unwrap()
+    }
+
+    /// impeccable#91: `live-accept` takes `--target=` from anywhere in its arguments.
+    #[test]
+    fn a_page_url_is_not_a_flag_of_the_accept() {
+        let args = |url: &str| {
+            let event = json!({ "type": "accept", "id": "ab12cd34", "variantId": "1", "pageUrl": url });
+            build_accept_script_args(event.as_object().unwrap())
+        };
+        assert_eq!(args("/")[4..], ["--page-url", "/"]);
+        assert_eq!(args("--target=../other").len(), 4);
     }
 
     // JS: tests/live-poll.test.mjs (upstream bda7411a, #488).

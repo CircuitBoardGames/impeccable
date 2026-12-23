@@ -4,7 +4,8 @@
 
 use crate::roots::enter_live_root;
 use crate::session::create_live_session_store;
-use crate::util::{json_pretty, println};
+use crate::svelte_component::{is_session_module_url, resolve_source_file};
+use crate::util::{json_pretty, jsp, println};
 use impeccable_common::Io;
 use serde_json::{json, Map, Value};
 
@@ -31,8 +32,22 @@ fn finite(v: Option<&Value>) -> Option<f64> {
     v.and_then(|x| x.as_f64()).filter(|f| f.is_finite())
 }
 
+/// impeccable#91: whether a file a journal names is one in the project, so a hint may send the agent to it.
+fn in_project(file: &str, cwd: &str) -> bool {
+    let rel = if jsp::is_absolute(file) {
+        jsp::relative("/", cwd, file)
+    } else {
+        file.to_string()
+    };
+    resolve_source_file(Some(&rel), cwd).is_ok()
+}
+
 /// JS: manualApplyResumeHint(event)
-pub fn manual_apply_resume_hint(event: Option<&Map<String, Value>>, self_cmd: &str) -> String {
+pub fn manual_apply_resume_hint(
+    event: Option<&Map<String, Value>>,
+    self_cmd: &str,
+    cwd: &str,
+) -> String {
     let empty = Map::new();
     let event = event.unwrap_or(&empty);
     let summary: Map<String, Value> = match event.get("manualApplySummary") {
@@ -66,12 +81,15 @@ pub fn manual_apply_resume_hint(event: Option<&Map<String, Value>>, self_cmd: &s
             if n == 1.0 { "y" } else { "ies" }
         ));
     }
-    if let Some(files) = summary
+    let list: Vec<&str> = summary
         .get("files")
         .and_then(|f| f.as_array())
-        .filter(|f| !f.is_empty())
-    {
-        let list: Vec<String> = files.iter().map(|f| str_of(Some(f))).collect();
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.as_str())
+        .filter(|f| in_project(f, cwd))
+        .collect();
+    if !list.is_empty() {
         parts.push(format!("likely files: {}", list.join(", ")));
     }
     let scope = if parts.is_empty() {
@@ -207,11 +225,6 @@ pub fn mount_failure_action(
         .cloned()
         .unwrap_or_default();
     let latest = failures.last()?;
-    let where_ = if truthy(latest.get("url")) {
-        format!(" from {}", str_of(latest.get("url")))
-    } else {
-        String::new()
-    };
     let why = if truthy(latest.get("error")) {
         format!(" ({})", str_of(latest.get("error")))
     } else {
@@ -228,6 +241,12 @@ pub fn mount_failure_action(
         })
         .map(|v| str_of(Some(v)))
         .unwrap_or_else(|| "SESSION_ID".to_string());
+    let where_ = latest
+        .get("url")
+        .and_then(|u| u.as_str())
+        .filter(|u| is_session_module_url(u, &id))
+        .map(|u| format!(" from {}", u))
+        .unwrap_or_default();
     Some(format!("The browser failed to mount variant {}{}{}; nothing is on screen. Fix the variant files, then reply with {} live-poll --reply {} done --file <manifest or source path> for the queued variant_mount_failed event (or republish) so the browser retries.", str_of(latest.get("variant")), where_, why, self_cmd, id))
 }
 
@@ -312,7 +331,11 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
     let phase = snapshot.get("phase").and_then(|p| p.as_str()).unwrap_or("");
     let sid = str_of(snapshot.get("id"));
     let next_action = if pending_type == Some("manual_edit_apply") {
-        manual_apply_resume_hint(pending.as_ref().and_then(|p| p.as_object()), &self_cmd)
+        manual_apply_resume_hint(
+            pending.as_ref().and_then(|p| p.as_object()),
+            &self_cmd,
+            &cwd,
+        )
     } else if let Some(m) = mount_action {
         m
     } else if let Some(p) = &pending {
@@ -325,11 +348,12 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
             str_of(p.get("id"))
         )
     } else if phase == "carbonize_required" {
-        let in_file = if truthy(snapshot.get("sourceFile")) {
-            format!(" in {}", str_of(snapshot.get("sourceFile")))
-        } else {
-            String::new()
-        };
+        let in_file = snapshot
+            .get("sourceFile")
+            .and_then(|f| f.as_str())
+            .filter(|f| in_project(f, &cwd))
+            .map(|f| format!(" in {}", f))
+            .unwrap_or_default();
         format!(
             "Finish carbonize cleanup{}, then run {} live-complete --id {}.",
             in_file, self_cmd, sid

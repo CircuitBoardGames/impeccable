@@ -165,32 +165,38 @@ pub fn build_generation_preflight(
                 .unwrap_or_else(|| "after".to_string()),
         );
     }
+    // impeccable#91: the verbs find `--file=` and `--target=` anywhere in their arguments, so a value that looks like
+    // a flag would choose the file or the project.
+    let mut push = |flag: &str, value: String| {
+        if !value.starts_with("--") {
+            args.push(flag.to_string());
+            args.push(value);
+        }
+    };
     if let Some(v) = &target.element_id {
-        args.push("--element-id".to_string());
-        args.push(v.clone());
+        push("--element-id", v.clone());
     }
     if let Some(v) = &target.classes {
-        args.push("--classes".to_string());
-        args.push(v.clone());
+        push("--classes", v.clone());
     }
     if let Some(v) = &target.tag {
-        args.push("--tag".to_string());
-        args.push(v.clone());
+        push("--tag", v.clone());
     }
     if let Some(v) = &target.text {
-        args.push("--text".to_string());
-        args.push(v.clone());
+        push("--text", v.clone());
     }
     if !is_insert {
         if let Some(u) = event
             .get("pageUrl")
             .filter(|v| crate::inject::detect_utils::truthy(v))
         {
-            args.push("--page-url".to_string());
-            args.push(match u {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            });
+            push(
+                "--page-url",
+                match u {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                },
+            );
         }
     }
     if let Some(f) = cached_file {

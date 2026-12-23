@@ -93,6 +93,7 @@ fn status_cli(io: &mut Io) -> i32 {
         manual_apply.as_ref(),
         render_failure.as_ref(),
         &self_cmd(io),
+        &cwd,
     );
     let payload = json!({
         "liveServer": live_server.unwrap_or(Value::Null),
@@ -109,9 +110,10 @@ fn recovery_hint(
     manual_apply: Option<&Value>,
     render_failure: Option<&Value>,
     self_cmd: &str,
+    cwd: &str,
 ) -> Value {
     if let Some(m) = manual_apply {
-        return Value::String(manual_apply_resume_hint(m.as_object(), self_cmd));
+        return Value::String(manual_apply_resume_hint(m.as_object(), self_cmd, cwd));
     }
     if let Some(r) = render_failure {
         return mount_failure_action(r.as_object(), self_cmd)

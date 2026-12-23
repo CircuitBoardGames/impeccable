@@ -23,6 +23,17 @@ const META_JOURNAL_BYTES: &str = "__journalBytes";
 const META_NEXT_SEQ: &str = "__nextSeq";
 const MOUNT_FAILURE_HISTORY: usize = 5;
 
+/// impeccable#91: what the server works out for a `generate` event when it leases it. The agent edits the paths and
+/// line ranges in it, and a checkout can commit a journal that holds any, so it is never read back: the lease works
+/// it out again.
+const SERVER_DERIVED_EVENT_FIELDS: [&str; 5] = [
+    "scaffold",
+    "scaffoldAttempted",
+    "scaffoldDurationMs",
+    "scaffoldError",
+    "scaffoldRefused",
+];
+
 pub struct SessionStore {
     pub root_dir: String,
     pub legacy_root_dir: String,
@@ -126,8 +137,22 @@ impl SessionStore {
         Ok((String::new(), false))
     }
 
-    /// JS: readState(id, { allowSnapshotFile })
+    /// JS: readState(id, { allowSnapshotFile }), without what the server derived for the pending event.
     pub fn read_state(&self, id: &str, allow_snapshot_file: bool) -> Result<DerivedState, String> {
+        let mut state = self.read_stored_state(id, allow_snapshot_file)?;
+        if let Some(Value::Object(event)) = state.snapshot.get_mut("pendingEvent") {
+            for key in SERVER_DERIVED_EVENT_FIELDS {
+                event.shift_remove(key);
+            }
+        }
+        Ok(state)
+    }
+
+    fn read_stored_state(
+        &self,
+        id: &str,
+        allow_snapshot_file: bool,
+    ) -> Result<DerivedState, String> {
         let (journal, usable) = self.readable_journal(id)?;
         if !usable {
             return Ok(DerivedState {
