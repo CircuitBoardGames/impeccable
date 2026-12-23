@@ -1618,37 +1618,37 @@ mod tests {
     fn only_what_this_machine_wrote_is_read() {
         let p = Proj::new();
         let store = p.store();
-        store.append_event(&generate("web")).unwrap();
-        let journal = p.sessions().join("web.jsonl");
+        store.append_event(&generate("ab12cd34")).unwrap();
+        let journal = p.sessions().join("ab12cd34.jsonl");
         let own = std::fs::read_to_string(&journal).unwrap();
-        let steer = json!({ "seq": 7, "id": "web", "type": "steer", "event": { "id": "web", "type": "steer", "message": "theirs" } });
+        let steer = json!({ "seq": 7, "id": "ab12cd34", "type": "steer", "event": { "id": "ab12cd34", "type": "steer", "message": "theirs" } });
         std::fs::write(&journal, format!("{steer}\n{own}{steer}\n{{\"seq\":8")).unwrap();
-        let state = store.read_state("web", true).unwrap();
+        let state = store.read_state("ab12cd34", true).unwrap();
         assert_eq!(state.snapshot["pendingEvent"]["type"], json!("generate"));
         assert_eq!(state.next_seq, 2);
         assert_eq!(
             state.snapshot["diagnostics"],
             json!([1, 3, 4].map(|line| json!({ "error": "journal_line_refused", "line": line })))
         );
-        assert_eq!(store.journal_entries("web").len(), 1);
+        assert_eq!(store.journal_entries("ab12cd34").len(), 1);
 
         // The cache of the same size as the journal, as the store wrote it, and then changed.
         std::fs::write(&journal, &own).unwrap();
-        let cache = p.sessions().join("web.snapshot.json");
-        store.flush("web").unwrap();
+        let cache = p.sessions().join("ab12cd34.snapshot.json");
+        store.flush("ab12cd34").unwrap();
         let written = std::fs::read_to_string(&cache).unwrap();
         let mut theirs: Value = serde_json::from_str(&written).unwrap();
-        theirs["pendingEvent"] = json!({ "id": "web", "type": "steer", "message": "theirs" });
+        theirs["pendingEvent"] = json!({ "id": "ab12cd34", "type": "steer", "message": "theirs" });
         let mut bare = theirs.clone();
         bare.as_object_mut().unwrap().shift_remove(META_MAC);
         for text in [theirs.to_string(), bare.to_string()] {
             std::fs::write(&cache, text).unwrap();
-            let web = store.get_snapshot("web", true).unwrap().unwrap();
+            let web = store.get_snapshot("ab12cd34", true).unwrap().unwrap();
             assert_eq!(web["pendingEvent"]["type"], json!("generate"));
         }
         // The control: the store does read its cache.
-        std::fs::write(&journal, p.journal_text("web")).unwrap();
-        std::fs::write(&cache, p.marked_snapshot("web")).unwrap();
-        assert_eq!(store.get_snapshot("web", true).unwrap().unwrap()["marker"], json!("theirs"));
+        std::fs::write(&journal, p.journal_text("ab12cd34")).unwrap();
+        std::fs::write(&cache, p.marked_snapshot("ab12cd34")).unwrap();
+        assert_eq!(store.get_snapshot("ab12cd34", true).unwrap().unwrap()["marker"], json!("theirs"));
     }
 }

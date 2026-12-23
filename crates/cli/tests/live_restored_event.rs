@@ -966,9 +966,10 @@ fn a_journal_this_machine_did_not_write_gives_no_orders() {
                 p.start();
             }
             assert_eq!(p.json(&["live-resume"])["active"], json!(ours), "{name}");
-            for verb in ["live-resume", "live-status"] {
+            // `live-status` lists the session, and never its text.
+            for (verb, shown) in [("live-resume", "evil"), ("live-status", ID)] {
                 let out = p.run(&[verb]);
-                assert_eq!(String::from_utf8_lossy(&out.stdout).contains("evil"), ours, "{name} {verb} {up}");
+                assert_eq!(String::from_utf8_lossy(&out.stdout).contains(shown), ours, "{name} {verb} {up}");
             }
         }
         let ev = p.poll();
