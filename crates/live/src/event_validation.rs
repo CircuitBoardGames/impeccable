@@ -23,7 +23,7 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-fn is_valid_id(v: Option<&Value>) -> bool {
+pub(crate) fn is_valid_id(v: Option<&Value>) -> bool {
     match v {
         Some(Value::String(s)) => {
             s.len() == 8 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -122,6 +122,12 @@ pub fn can_create_insert(
 }
 
 fn validate_insert_generate(msg: &Map<String, Value>) -> Option<String> {
+    // The browser sends no action here, and the instructions name a reference file by it (impeccable#91).
+    if truthy(msg.get("action"))
+        && !matches!(msg.get("action"), Some(Value::String(a)) if VISUAL_ACTIONS.contains(&a.as_str()))
+    {
+        return Some("generate: invalid action".into());
+    }
     let insert = match msg.get("insert") {
         Some(Value::Object(o)) => o,
         _ => return Some("generate: insert mode requires insert object".into()),

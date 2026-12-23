@@ -141,6 +141,9 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
                     }
                 }
                 if let Some(hit) = generated_hit {
+                    if crate::wrap_common::source_is_refused(args, &hit, &cwd) {
+                        return crate::wrap_common::SOURCE_OUTSIDE_EXIT;
+                    }
                     eprintln(
                         io,
                         &json_compact(&json!({
@@ -165,6 +168,9 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
         }
     }
 
+    if crate::wrap_common::source_is_refused(args, &target_file, &cwd) {
+        return crate::wrap_common::SOURCE_OUTSIDE_EXIT;
+    }
     let content = match safe_read(&jsp::resolve(&cwd, &[&target_file])) {
         Some(c) => c,
         None => {

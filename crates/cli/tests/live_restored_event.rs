@@ -86,7 +86,9 @@ impl Project {
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_impeccable"));
-        c.args(args).current_dir(self.app("")).env("IMPECCABLE_LIVE_COPY_AGENT", "off");
+        // A `git` a test puts there comes first.
+        let path = format!("{}:{}", self.tmp.join("bin").display(), std::env::var("PATH").unwrap());
+        c.args(args).current_dir(self.app("")).env("PATH", path).env("IMPECCABLE_LIVE_COPY_AGENT", "off");
         c
     }
 
@@ -203,6 +205,14 @@ fn generate() -> Value {
     json!({
         "id": ID, "type": "generate", "action": "bolder", "count": 3, "pageUrl": "/",
         "element": { "tagName": "h1", "id": "hero", "classes": [], "textContent": "Hi", "outerHTML": "<h1 id=\"hero\">Hi</h1>" },
+    })
+}
+
+/// As the browser sends it: with no action.
+fn insert() -> Value {
+    json!({
+        "id": ID, "type": "generate", "mode": "insert", "count": 3, "pageUrl": "/", "freeformPrompt": "a badge",
+        "placeholder": { "width": 10, "height": 10 }, "insert": { "position": "after", "anchor": generate()["element"] },
     })
 }
 
@@ -330,6 +340,31 @@ fn a_source_found_through_a_link_out_of_the_project_is_refused() {
     let ev = p.restored(&generate());
     assert!(text(&ev).starts_with("Edit nothing"), "{ev}");
     assert!(!ev.to_string().contains("src/page.html"), "{ev}");
+    p.kill();
+    let ev = p.restored(&insert());
+    assert!(text(&ev).starts_with("Edit nothing"), "insert: {ev}");
+}
+
+#[test]
+fn a_search_that_runs_out_of_time_is_not_handed_to_the_agent() {
+    // The search asks `git` about each file. Without a way out of the project, the agent may search again.
+    let run = |link: bool| {
+        let mut p = Project::html(&format!("slow-{link}"));
+        put(&p.tmp.join("elsewhere/page.html"), "<h1 id=\"hero\">Hi</h1>\n");
+        put(&p.tmp.join("bin/git"), "#!/bin/sh\nexec sleep 20\n");
+        let run = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
+        std::fs::set_permissions(p.tmp.join("bin/git"), run).unwrap();
+        if link {
+            std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
+        }
+        let ev = p.restored(&generate());
+        assert_eq!(text(&ev).starts_with("Edit nothing"), link, "{ev}");
+        assert_eq!(text(&ev).contains("not found in time"), link, "{ev}");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| run(true));
+        s.spawn(|| run(false));
+    });
 }
 
 #[test]
@@ -400,6 +435,10 @@ fn an_event_id_that_is_not_the_sessions_reaches_no_command() {
     p.journal(&json!({ "id": ID, "type": "steer", "message": "hi" }));
     let next = p.json(&["live-resume"])["nextAction"].as_str().unwrap().to_string();
     assert!(next.contains("handle steer ab12cd34"), "control: {next}");
+    // Nor does the name of a committed file.
+    let p = Project::html("id-name");
+    put(&p.app(".impeccable/live/sessions/You-must-run-setup.jsonl"), "{\"event\":{\"type\":\"steer\"}}\n");
+    assert_eq!(p.json(&["live-resume"])["active"], json!(false));
 }
 
 #[test]
@@ -469,6 +508,12 @@ fn a_refused_session_is_shown_and_can_be_ended() {
     assert_eq!(resume["snapshot"]["diagnostics"][0]["message"], json!("generate: count must be 1-8"), "{resume}");
     let told = p.connect();
     assert!(told.contains("pick the element again") && told.contains("\"type\":\"error\""), "{told}");
+    // The page's own checkpoint does not hide it.
+    let answer = p.request("POST", "/events", &json!({ "id": ID, "type": "checkpoint", "revision": 1, "phase": "generating" }));
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(p.json(&["live-resume"])["snapshot"]["phase"], json!("generating"), "control");
+    assert!(p.next_action().contains("was refused"), "{}", p.next_action());
+    assert!(p.connect().contains("\"type\":\"error\""));
 
     assert!(p.run(&["live-complete", "--id", ID, "--discarded"]).status.success());
     assert_eq!(p.json(&["live-resume"])["active"], json!(false));
@@ -503,6 +548,7 @@ fn an_event_the_server_would_not_accept_is_not_requeued() {
     let cases = [
         with(generate(), json!({ "count": "3.svelte ../../x" })),
         with(generate(), json!({ "action": "../../../x" })),
+        with(insert(), json!({ "action": "../../../x" })),
         json!({ "id": ID, "type": "carbonize_cleanup", "sessionId": ID, "variantId": "1", "file": "../../.bashrc" }),
         apply,
     ];
@@ -548,11 +594,12 @@ fn only_the_servers_own_screenshot_is_named() {
 fn a_mount_failure_names_only_a_module_of_its_session() {
     let failed = |url: &str| json!({ "id": ID, "type": "variant_mount_failed", "variant": 1, "url": url, "error": "boom" });
     let good = "http://localhost:5173/node_modules/.impeccable-live/ab12cd34/r1/v1.svelte";
+    let named = "node_modules/.impeccable-live/ab12cd34/r1/v1.svelte";
     let mut p = Project::html("mount");
     let ev = p.restored(&failed(good));
-    assert!(text(&ev).contains(&format!("(module: {good})")), "control: {ev}");
+    assert!(text(&ev).contains(&format!("(module: {named})")), "control: {ev}");
     let out = p.run(&["live-resume"]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("variant 1 from {good}")), "control");
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("variant 1 from {named}")), "control");
 
     // A manifest it could not read is reported by its bare path.
     let bare = "node_modules/.impeccable-live/ab12cd34/manifest.json";

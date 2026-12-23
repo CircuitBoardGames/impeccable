@@ -212,6 +212,9 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
                         break;
                     }
                 }
+                if generated_hit.as_ref().is_some_and(|hit| crate::wrap_common::source_is_refused(args, hit, &cwd)) {
+                    return crate::wrap_common::SOURCE_OUTSIDE_EXIT;
+                }
                 eprintln(
                     io,
                     &json_compact(&json!({
@@ -225,6 +228,9 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
         }
     }
 
+    if crate::wrap_common::source_is_refused(args, &target_file, &cwd) {
+        return crate::wrap_common::SOURCE_OUTSIDE_EXIT;
+    }
     let target_abs = jsp::resolve(&cwd, &[&target_file]);
     let content = match safe_read(&target_abs) {
         Some(c) => c,

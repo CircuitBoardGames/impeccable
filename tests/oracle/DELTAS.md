@@ -172,4 +172,5 @@ sent, and `live-status` and `live-resume` say so. The running server never journ
 journal is not handed to the agent. The staged id of `live-status-legacy-sessions-dir` is now one a session can have
 (`1e9ac401`, was `legacy01`); nothing else in that golden moved.
 
-- `live-resume-manual-apply`, `live-status-manual-apply`: phase `agent_error`, no pending event, a `pending_event_refused` diagnostic, and the refusal as the next step.
+- Moved: `live-resume-manual-apply`, `live-status-manual-apply`: phase `agent_error`, no pending event, a `pending_event_refused` diagnostic, and the refusal as the next step.
+- Moved: `live-resume-mount-failed`, `live-status-mount-failed`: a module is named from `node_modules/` on.

@@ -7,10 +7,10 @@ use crate::manifests::RootsManifest;
 use crate::paths::live_dir;
 use crate::preflight::{build_generation_preflight, compact_error};
 use crate::session::{pending_event_refused, SessionStore, GENERATION_FENCED_SESSION_PHASES};
-use crate::source_search::error_names_source_outside;
-use crate::svelte_component::resolve_source_file;
+use crate::source_search::source_search_leaves;
 use crate::util::{iso_now, jsp, now_ms, Env};
 use crate::vocabulary::VARIANT_PROGRESS_CHECKPOINT_REASONS;
+use crate::wrap_common::{INSIDE_PROJECT_FLAG, SOURCE_OUTSIDE_EXIT};
 use impeccable_context::target_args::TargetOptions;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -1468,19 +1468,20 @@ fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<S
         let cached = st.source_resolution_cache.get(&sig).cloned();
         (st.cwd.clone(), st.env.clone(), cached, restored)
     };
-    let mut result = run_generation_preflight(event, &cwd, &env, cached.as_deref());
+    let mut result = run_generation_preflight(event, &cwd, &env, cached.as_deref(), restored);
     // impeccable#91: the search follows a committed `src -> ../elsewhere`, and a journal picks what it looks for.
-    // The user's own click may lead there; a journal may not. A search that failed on a source it found there is
-    // refused too: the fallback repeats it, or has the agent edit that source by hand.
-    let refused = restored
-        && match &result {
-            PreflightOutcome::Ok {
-                resolved_source, ..
-            } => resolve_source_file(resolved_source.as_deref(), &cwd).is_err(),
-            PreflightOutcome::Err { error, .. } => error_names_source_outside(error, &cwd),
-            PreflightOutcome::Skipped => false,
-        };
-    if refused {
+    // The user's own click may lead there; a journal may not. A search that did not finish may have been there, and the
+    // fallback would have the agent search again, without a limit.
+    let refused = match &result {
+        PreflightOutcome::Err { failure, .. } if restored => match failure {
+            PreflightFailure::SourceOutside => Some("is outside the app root, or in .git"),
+            PreflightFailure::Unfinished => source_search_leaves(&cwd)
+                .then_some("was not found in time, and the search follows a link out of the app root"),
+            PreflightFailure::Other => None,
+        },
+        _ => None,
+    };
+    if let Some(error) = refused {
         event.insert("scaffoldRefused".into(), json!(true));
         result = PreflightOutcome::Err {
             signature: crate::preflight::target_signature(event),
@@ -1489,8 +1490,8 @@ fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<S
                 PreflightOutcome::Ok { duration_ms, .. }
                 | PreflightOutcome::Err { duration_ms, .. } => *duration_ms,
             },
-            error: "the source of this session, restored after a restart, is outside the app root, or in .git"
-                .to_string(),
+            error: format!("the source of this session, restored after a restart, {}", error),
+            failure: PreflightFailure::Other,
         };
     }
     let mut st = lock(shared);
@@ -1570,7 +1571,16 @@ pub enum PreflightOutcome {
         signature: String,
         duration_ms: f64,
         error: String,
+        failure: PreflightFailure,
     },
+}
+
+/// What a restored event is refused for (impeccable#91), said where it happens and not read from the error's text.
+pub enum PreflightFailure {
+    SourceOutside,
+    /// Killed, at the time limit or by something else.
+    Unfinished,
+    Other,
 }
 
 /// JS: runGenerationPreflight(event, { cwd, scriptsDir }): spawns this binary's
@@ -1580,6 +1590,7 @@ pub fn run_generation_preflight(
     cwd: &str,
     env: &Env,
     cached_file: Option<&str>,
+    inside_project: bool,
 ) -> PreflightOutcome {
     let Some(cmd) = build_generation_preflight(event, cached_file) else {
         return PreflightOutcome::Skipped;
@@ -1591,6 +1602,7 @@ pub fn run_generation_preflight(
     let mut child = match std::process::Command::new(&exe)
         .arg(cmd.verb)
         .args(&cmd.args)
+        .args(inside_project.then_some(INSIDE_PROJECT_FLAG))
         .current_dir(cwd)
         .env_clear()
         .envs(env)
@@ -1605,6 +1617,7 @@ pub fn run_generation_preflight(
                 signature: cmd.signature,
                 duration_ms: elapsed_ms(started),
                 error: compact_error("", Some(&e.to_string())),
+                failure: PreflightFailure::Other,
             };
         }
     };
@@ -1656,6 +1669,11 @@ pub fn run_generation_preflight(
         // JS: execFile rejects with `Command failed: <cmd> <args>` (plus the
         // stderr, which compactError prefers when non-empty).
         let _ = timed_out;
+        let failure = match status.and_then(|s| s.code()) {
+            None => PreflightFailure::Unfinished,
+            Some(SOURCE_OUTSIDE_EXIT) => PreflightFailure::SourceOutside,
+            _ => PreflightFailure::Other,
+        };
         let message = format!(
             "Command failed: {} {} {}",
             exe,
@@ -1666,6 +1684,7 @@ pub fn run_generation_preflight(
             signature: cmd.signature,
             duration_ms,
             error: compact_error(&stderr, Some(&message)),
+            failure,
         };
     }
     let line = stdout
@@ -1678,6 +1697,7 @@ pub fn run_generation_preflight(
             signature: cmd.signature,
             duration_ms,
             error: compact_error("", Some("preflight returned no scaffold metadata")),
+            failure: PreflightFailure::Other,
         };
     };
     let scaffold: Value = match serde_json::from_str(&line) {
@@ -1689,6 +1709,7 @@ pub fn run_generation_preflight(
                 signature: cmd.signature,
                 duration_ms,
                 error: compact_error("", Some(&msg)),
+                failure: PreflightFailure::Other,
             };
         }
     };

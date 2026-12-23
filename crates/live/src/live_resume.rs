@@ -3,9 +3,9 @@
 //! `live-status` shares.
 
 use crate::roots::enter_live_root;
-use crate::instructions::slice16;
+use crate::instructions::{one_line, slice16};
 use crate::session::{create_live_session_store, pending_event_refused};
-use crate::svelte_component::{in_project, is_session_module_url};
+use crate::svelte_component::{in_project, session_module_path};
 use crate::util::{json_pretty, println};
 use impeccable_common::Io;
 use serde_json::{json, Map, Value};
@@ -97,7 +97,7 @@ fn str_of(v: Option<&Value>) -> String {
     match v {
         None => "undefined".to_string(),
         Some(Value::Null) => "null".to_string(),
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => one_line(s),
         Some(Value::Number(n)) => n
             .as_f64()
             .map(impeccable_core::js::number_to_string)
@@ -235,7 +235,7 @@ pub fn mount_failure_action(
     let where_ = latest
         .get("url")
         .and_then(|u| u.as_str())
-        .filter(|u| is_session_module_url(u, &id))
+        .and_then(|u| session_module_path(u, &id))
         .map(|u| format!(" from {}", u))
         .unwrap_or_default();
     // impeccable#91: the snapshot cache can hold anything here; the reducer writes a whole number.

@@ -35,6 +35,15 @@ pub fn leading_ws(line: &str) -> String {
     line.chars().take_while(|c| is_js_whitespace(*c)).collect()
 }
 
+/// impeccable#91: with this flag, the preflight's for an event read from a journal, a source found outside the project
+/// ends `live-wrap` and `live-insert` with this exit code, whatever they would have made of it.
+pub const INSIDE_PROJECT_FLAG: &str = "--inside-project";
+pub const SOURCE_OUTSIDE_EXIT: i32 = 3;
+
+pub fn source_is_refused(args: &[String], file: &str, cwd: &str) -> bool {
+    args.iter().any(|a| a == INSIDE_PROJECT_FLAG) && !crate::svelte_component::in_project(file, cwd)
+}
+
 /// JS: minLeadingSpaces(lines) / deindentContent's minIndent
 pub fn min_leading_spaces(lines: &[String]) -> usize {
     let mut min: Option<usize> = None;

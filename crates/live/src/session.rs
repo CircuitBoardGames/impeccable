@@ -6,7 +6,7 @@ use crate::paths::{
     legacy_live_sessions_dir, live_annotations_dir, live_sessions_dir, safe_session_id,
     IMPECCABLE_DIR, LIVE_DIR,
 };
-use crate::svelte_component::{in_project, is_session_module_url};
+use crate::svelte_component::{in_project, session_module_path};
 use crate::util::{
     date_parse_ms, exists, iso_now, js_number, jsp, now_ms, read_dir_names_raw, safe_read, Env,
 };
@@ -330,7 +330,10 @@ impl SessionStore {
             }
             for name in read_dir_names_raw(dir).unwrap_or_default() {
                 if let Some(id) = name.strip_suffix(".jsonl") {
-                    if !regular_file(&jsp::join(&[dir, &name])) {
+                    // impeccable#91: the name of a committed file; the browser makes no other id.
+                    if !crate::event_validation::is_valid_id(Some(&json!(id)))
+                        || !regular_file(&jsp::join(&[dir, &name]))
+                    {
                         continue;
                     }
                     if !ids.iter().any(|x| x == id) {
@@ -388,9 +391,11 @@ fn check_pending_event(event: &mut Value, id: &str, cwd: &str, env: &Env) -> Opt
     if !get_str(event, "screenshotPath").is_some_and(|p| is_session_screenshot(p, id, cwd, env)) {
         event.shift_remove("screenshotPath");
     }
-    if !get_str(event, "url").is_some_and(|u| is_session_module_url(u, id)) {
-        event.shift_remove("url");
-    }
+    let own_url = get_str(event, "url").and_then(|u| session_module_path(u, id).map(|u| json!(u)));
+    match own_url {
+        Some(url) => event.insert("url".to_string(), url),
+        None => event.shift_remove("url"),
+    };
     let mut sent = event.clone();
     if ty == "variant_mount_failed" {
         // Required of the browser, but dropped above when it is not the session's.
@@ -421,16 +426,14 @@ fn is_session_screenshot(path: &str, id: &str, cwd: &str, env: &Env) -> bool {
     named && real.is_file() && real == real_root.join(jsp::relative("/", &root, path))
 }
 
-/// Whether the store refused this session's pending event, and nothing has happened in it since.
+/// Whether the store refused this session's pending event, and it has had no other since. The phase does not say: a
+/// checkpoint of the page moves it on.
 pub fn pending_event_refused(snapshot: &Map<String, Value>) -> bool {
-    get_str(snapshot, "phase") == Some("agent_error")
+    is_nullish(snapshot.get("pendingEvent"))
         && snapshot
             .get("diagnostics")
             .and_then(|v| v.as_array())
-            .and_then(|d| d.last())
-            .and_then(|d| d.get("error"))
-            .and_then(|e| e.as_str())
-            == Some(PENDING_EVENT_REFUSED)
+            .is_some_and(|d| d.iter().any(|d| d["error"] == PENDING_EVENT_REFUSED))
 }
 
 fn read_snapshot_file(
@@ -698,6 +701,13 @@ pub fn apply_event(snapshot: &Map<String, Value>, entry: &Value) -> Map<String, 
         .and_then(|p| p.as_str())
         .unwrap_or("")
         .to_string();
+    // Bookkeeping leaves a refusal in place; the next event for the agent, or an answer, ends it.
+    if !matches!(
+        evt_type.as_str(),
+        "checkpoint" | "agent_phase" | "variant_mounted" | "variant_plan" | "detector_waivers"
+    ) {
+        drop_diag(&mut next, PENDING_EVENT_REFUSED);
+    }
     let canceled = truthy(next.get("generationCanceled").unwrap_or(&Value::Null));
     let fenced = GENERATION_FENCED_SESSION_PHASES.contains(&phase_now.as_str());
     let seq = entry.get("seq").cloned();
@@ -1397,6 +1407,7 @@ mod tests {
         let p = Proj::new();
         std::fs::create_dir_all(p.out("live/sessions")).unwrap();
         std::fs::write(p.out("live/sessions/web.jsonl"), p.journal_text("web")).unwrap();
+        std::fs::write(p.out("live/sessions/cafe0123.jsonl"), p.journal_text("cafe0123")).unwrap();
         link(&p.out("live"), &p.0.join("proj/.impeccable/live"));
         let store = p.store();
         assert!(store.list_active_sessions().is_empty());
@@ -1422,7 +1433,7 @@ mod tests {
         // Control: the same journal in a real store is listed.
         std::fs::remove_file(p.0.join("proj/.impeccable/live")).unwrap();
         std::fs::create_dir_all(p.sessions()).unwrap();
-        std::fs::write(p.sessions().join("web.jsonl"), &before).unwrap();
+        std::fs::write(p.sessions().join("cafe0123.jsonl"), &before).unwrap();
         assert_eq!(p.store().list_active_sessions().len(), 1);
     }
 
@@ -1432,6 +1443,8 @@ mod tests {
         let p = Proj::new();
         std::fs::write(p.out("j.jsonl"), p.journal_text("abc")).unwrap();
         link(&p.out("j.jsonl"), &p.sessions().join("abc.jsonl"));
+        link(&p.out("j.jsonl"), &p.sessions().join("cafe0123.jsonl"));
+        std::fs::write(p.sessions().join("ab12cd34.jsonl"), p.journal_text("ab12cd34")).unwrap();
         std::fs::write(p.sessions().join("ctl.jsonl"), p.journal_text("ctl")).unwrap();
         let store = p.store();
         let ids: Vec<String> = store
@@ -1439,7 +1452,7 @@ mod tests {
             .iter()
             .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(String::from))
             .collect();
-        assert_eq!(ids, vec!["ctl".to_string()]);
+        assert_eq!(ids, vec!["ab12cd34".to_string()]);
         assert!(!store.has("abc"));
         assert!(store.has("ctl"));
         // Nor is its content read: the session is empty.
@@ -1458,6 +1471,7 @@ mod tests {
         let p = Proj::new();
         std::fs::create_dir_all(p.out("legacy/sessions")).unwrap();
         std::fs::write(p.out("legacy/sessions/web.jsonl"), p.journal_text("web")).unwrap();
+        std::fs::write(p.out("legacy/sessions/cafe0123.jsonl"), p.journal_text("web")).unwrap();
         link(&p.out("legacy"), &p.0.join("proj/.impeccable-live"));
         let store = p.store();
         assert!(store.list_active_sessions().is_empty());
