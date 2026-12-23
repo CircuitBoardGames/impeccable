@@ -136,3 +136,66 @@ fn an_id_or_class_or_url_that_looks_like_a_flag_is_a_value() {
         }
     }
 }
+
+/// `--file` is read into the answer and written to, so it stays in the project: as text, as an absolute path, through a
+/// link, and not under `.git/`.
+#[test]
+fn a_file_outside_the_project_is_refused_by_both_verbs() {
+    let tmp = std::env::temp_dir().join(format!("impeccable-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (app, outside) = (tmp.join("app"), tmp.join("other/index.html"));
+    const PAGE: &str = "<body>\n<h1 id=\"hero\">SECRET</h1>\n</body>\n";
+    let reset = || {
+        for f in ["app/index.html", "app/.git/page.html", "other/index.html"] {
+            put(&tmp.join(f), PAGE);
+        }
+    };
+    reset();
+    put(&app.join(".git/config"), "[core]\n");
+    put(&app.join("package.json"), "{\"name\":\"x\"}\n");
+    std::os::unix::fs::symlink("../other/index.html", app.join("out.html")).unwrap();
+    std::os::unix::fs::symlink("index.html", app.join("in.html")).unwrap();
+    let absolute = |p: &Path| p.to_str().unwrap().to_string();
+    let run = |verb: &str, file: &str| {
+        let mut args = vec![verb, "--id", "ab12cd34", "--element-id", "hero", "--file", file];
+        if verb == "live-insert" {
+            args.extend(["--position", "after"]);
+        }
+        let out = cmd(&app, &args).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    for verb in ["live-wrap", "live-insert"] {
+        for file in ["../other/index.html", &absolute(&outside), "out.html", ".git/page.html", "../nothing.html"] {
+            let (code, out, err) = run(verb, file);
+            assert_eq!(code, Some(1), "{verb} {file}: {out}");
+            assert!(err.contains("\"error\":\"file_outside_project\""), "{verb} {file}: {err}");
+            assert!(!out.contains("SECRET"), "{verb} {file}: {out}");
+        }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), PAGE, "{verb} wrote outside the project");
+        assert_eq!(std::fs::read_to_string(app.join(".git/page.html")).unwrap(), PAGE, "{verb} wrote under .git");
+        for file in ["index.html", &absolute(&app.join("index.html")), "in.html"] {
+            let (code, _, err) = run(verb, file);
+            assert_eq!(code, Some(0), "{verb} {file}: {err}");
+            reset();
+        }
+    }
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+/// A source the search reaches through a linked folder (a monorepo's shared package) is not remembered as a `--file`,
+/// which would refuse it: the second event for one element finds it as the first did.
+#[test]
+fn a_source_in_a_linked_folder_is_found_every_time() {
+    let live = Live::start("linked", "<body></body>\n", "");
+    put(&live.tmp.join("ui/card.html"), "<div>\n<h1 id=\"hero\">Hi</h1>\n</div>\n");
+    std::os::unix::fs::symlink("../ui", live.tmp.join("app/components")).unwrap();
+    let element = json!({ "tagName": "h1", "id": "hero", "outerHTML": "<h1>" });
+    for id in ["ab12cd34", "ab12cd35"] {
+        let [mut ev, _] = events(&element, "/");
+        ev["id"] = json!(id);
+        let ev = live.deliver(ev);
+        assert_eq!(ev["scaffold"]["file"], json!("components/card.html"), "{id}: {ev}");
+        let done = cmd(&live.tmp.join("app"), &["live-poll", "--reply", id, "done", "--file", "components/card.html"]).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    }
+}

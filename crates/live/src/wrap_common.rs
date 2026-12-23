@@ -12,6 +12,15 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
 
+/// The answer to a `--file` that is not in the project (`file_leaves_project`).
+pub fn file_outside_project(file: &str) -> String {
+    crate::util::json_compact(&serde_json::json!({
+        "error": "file_outside_project",
+        "file": file,
+        "hint": "--file must name a source file inside this project, its links followed. For a file of another project, run the command with --target on that project.",
+    }))
+}
+
 /// JS: argVal(args, flag) as live-wrap.mjs spells it: `--flag=value` first,
 /// then `--flag value`. A value from the page is passed the first way: on its own it can look like a flag.
 pub fn arg_val_eq(args: &[String], flag: &str) -> Option<String> {
