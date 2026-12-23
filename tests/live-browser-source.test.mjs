@@ -446,6 +446,31 @@ describe('live-browser source contracts', () => {
     );
   });
 
+  it('keeps the bar when an error names neither the current nor the stored session', () => {
+    const branch = SOURCE.match(/case 'error':\s*if \(pendingAcceptedSession[\s\S]*?setLiveState\('PICKING'\);\s*break;/)?.[0];
+    assert.ok(branch);
+    const run = (id, current, stored) => {
+      const calls = [];
+      const log = (name) => (...args) => { calls.push([name, ...args].join(' ')); };
+      const context = {
+        currentSessionId: current, pendingAcceptedSession: null, awaitingAcceptResult: null,
+        console: { error() {} },
+        maybeCompleteSteer: () => false,
+        loadSession: () => (stored ? { id: stored } : null),
+        showToast: log('toast'), markSessionHandled: log('handled'), cleanup: log('cleanup'),
+        clearSession: log('clear'), hideBar: log('hideBar'), renderEditBadge: log('badge'), setLiveState: log('state'),
+      };
+      runInNewContext(`((msg) => { switch (msg.type) { ${branch} } })`, context)({ type: 'error', id, message: 'refused' });
+      return calls;
+    };
+    const reset = ['hideBar', 'badge hidden', 'state PICKING'];
+    assert.deepEqual(run('ab12cd34', 'cafe0123', 'cafe0123'), ['toast Error: refused 5000']);
+    assert.deepEqual(run('ab12cd34', null, null), ['toast Error: refused 5000']);
+    assert.deepEqual(run('cafe0123', 'cafe0123', 'cafe0123'), ['toast Error: refused 5000', 'handled', 'cleanup']);
+    assert.deepEqual(run('cafe0123', null, 'cafe0123'), ['toast Error: refused 5000', 'clear', ...reset]);
+    assert.deepEqual(run(undefined, 'cafe0123', 'cafe0123'), ['toast Error: refused 5000', ...reset]);
+  });
+
   it('never runs accept or discard structural fallbacks inside framework-owned HMR DOM', () => {
     assert.match(
       SOURCE,

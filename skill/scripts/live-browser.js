@@ -7729,8 +7729,13 @@
             break;
           }
           // A stored-but-not-current checkpoint naming the errored session
-          // (the error raced a reload) must not resurrect either.
-          if (msg.id && loadSession()?.id === msg.id) clearSession();
+          // (the error raced a reload) must not resurrect either. An error for
+          // any other session is not about this page's bar: on every connect
+          // the server names each session it could not restore.
+          if (msg.id) {
+            if (loadSession()?.id !== msg.id) break;
+            clearSession();
+          }
           hideBar();
           renderEditBadge('hidden');
           setLiveState('PICKING');
