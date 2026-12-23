@@ -1618,7 +1618,10 @@ mod tests {
     fn only_what_this_machine_wrote_is_read() {
         let p = Proj::new();
         let store = p.store();
-        store.append_event(&generate("ab12cd34")).unwrap();
+        // Whole, as the browser sends it: a pending event that is not is dropped when it is read (impeccable#91).
+        let mut event = generate("ab12cd34");
+        event["element"] = json!({ "tagName": "h1", "outerHTML": "<h1>Hi</h1>" });
+        store.append_event(&event).unwrap();
         let journal = p.sessions().join("ab12cd34.jsonl");
         let own = std::fs::read_to_string(&journal).unwrap();
         let steer = json!({ "seq": 7, "id": "ab12cd34", "type": "steer", "event": { "id": "ab12cd34", "type": "steer", "message": "theirs" } });
