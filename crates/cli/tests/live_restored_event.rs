@@ -1325,10 +1325,11 @@ fn a_committed_config_names_no_page_outside_the_project() {
     }
     put(&p.app("notes/x.txt"), "");
     std::os::unix::fs::symlink("../../other", p.app("notes/linked")).unwrap();
-    let (up, behind) = ("*/../../other/*.html", "n*/linked/*.html");
-    let outside = ["../other/index.html", "linked/index.html", "public/**/*.html", "../other/none.html", up, behind];
+    // The first two of the globs find nothing: they are refused for where they lead.
+    let (begins, up, behind) = ("../other/*.htm", "*/../../other/*.htm", "n*/linked/*.html");
+    let outside = ["../other/index.html", "linked/index.html", "public/**/*.html", "../other/none.html", begins, up, behind];
     let config = |files: &[&str]| json!({ "files": files, "insertBefore": "</body>", "commentSyntax": "html" }).to_string();
-    let files = ["../other/index.html", "index.html", "linked/index.html", "public/**/*.html", "../other/none.html", up, behind];
+    let files = ["../other/index.html", "index.html", "linked/index.html", "public/**/*.html", "../other/none.html", begins, up, behind];
     put(&p.app(".impeccable/live/config.json"), &config(&files));
     let other = |p: &Project| std::fs::read_to_string(p.tmp.join("other/index.html")).unwrap();
     let mut refused: Vec<Value> = outside.iter().map(|file| json!({ "file": file, "error": "file_outside_project" })).collect();
