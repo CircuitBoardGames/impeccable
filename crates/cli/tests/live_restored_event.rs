@@ -1076,6 +1076,24 @@ fn a_session_the_server_has_is_not_unread() {
     assert_eq!((&complete["ok"], &complete["error"]), (&json!(false), &json!("source_unchecked")), "{complete}");
 }
 
+/// An accept that is still queued is handled first, whatever the key: `live-complete` would close the session without it.
+#[test]
+fn a_queued_accept_is_not_completed_from_another_key() {
+    let mut p = Project::html("accepted");
+    p.journal(&json!({ "id": ID, "type": "accept", "variantId": "2", "pageUrl": "/" }));
+    p.start();
+    let own = p.json(&["live-resume", "--id", ID]);
+    let mut c = p.cmd(&["live-resume", "--id", ID]);
+    let out = c.env("HOME", p.tmp.join("home2")).env("TMPDIR", p.tmp.join("t2")).output().unwrap();
+    let other: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&own["snapshot"]["phase"], &other["snapshot"]["phase"]), (&json!("accept_requested"), &json!("accept_requested")), "{other}");
+    assert!(own["nextAction"].as_str().unwrap().contains(&format!("live-poll, handle accept {ID}")), "control: {own}");
+    assert_eq!(other["nextAction"], own["nextAction"], "{other}");
+    assert_eq!(other["pendingEvent"]["type"], json!("accept"), "{other}");
+    let variant = |v: &Value| v["pendingEvent"]["variantId"].clone();
+    assert_eq!((variant(&own), variant(&other)), (json!("2"), json!(null)), "control: the other key has only the server's answer");
+}
+
 /// A key file that goes away while the server runs takes no session from it, and a command with the new key does not close one.
 #[test]
 fn a_running_server_keeps_the_key_it_read() {

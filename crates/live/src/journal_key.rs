@@ -63,8 +63,9 @@ fn places(env: &Env, project: &Path) -> Vec<PathBuf> {
     if outside(&home, project) && (is_repo || outside(&home, repo)) {
         places.push(home.join(FILE));
     }
-    // The temp directory is shared: another user can have put a link there, to a folder of this user's.
-    let timed = temp.ancestors().find(|d| d.exists()).is_some_and(|d| born(d).is_some());
+    // The temp directory is shared: another user can have put a link there, to a folder of this user's. Only where files have
+    // a number: on Windows an archive unpacked there would bring a key that counts.
+    let timed = cfg!(unix) && temp.ancestors().find(|d| d.exists()).is_some_and(|d| born(d).is_some());
     if timed && outside(&temp, outer) && !std::fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_symlink()) {
         places.push(temp.join(FILE));
     }
@@ -102,7 +103,8 @@ fn our_file(path: &Path) -> bool {
     })
 }
 
-/// When the file at `path` was made, in nanoseconds. Nothing can set it. None where the file system does not keep it.
+/// When the file at `path` was made, in nanoseconds. None where the file system does not keep it. Nothing can set it on
+/// Linux. On macOS an older modification time, which `tar` sets, moves it back: there the inode is what is not known before.
 #[cfg(target_os = "linux")]
 fn born(path: &Path) -> Option<i128> {
     // Not `Metadata::created`: with musl, which the Linux binaries are built for, that is always an error.
@@ -136,11 +138,17 @@ fn number(_: &Path) -> Option<String> {
     Some("0".to_string())
 }
 
+/// Whether a key file that names the number `of` is the one that has the number `is`. A process that is not told the time (an
+/// old seccomp profile) goes by the inode: it would replace the good key of the others, and they would replace its own.
+fn same_file(of: &str, is: &str) -> bool {
+    of == is || (!is.contains('.') && of.split_once('.').is_some_and(|(inode, _)| inode == is))
+}
+
 /// The key in `text`, the content of the file at `path`: `<key> <the file's number>`. A checkout or an unpacked archive can
 /// bring a key file, with its mode too, but not know the number it gets.
 fn key_in(text: &str, path: &Path) -> Option<String> {
     let (key, of) = text.trim_end().split_once(' ')?;
-    (is_mac(key) && number(path).is_some_and(|n| n == of)).then(|| key.to_string())
+    (is_mac(key) && number(path).is_some_and(|is| same_file(of, &is))).then(|| key.to_string())
 }
 
 fn read_key(path: &Path) -> Option<String> {
@@ -440,6 +448,24 @@ mod tests {
             assert!(sign(false).checked_line("web", &line).is_some(), "{what}");
         }
         assert!(kept.is_file(), "the link was replaced, not what it led to");
+    }
+
+    /// A process that is not told when a file was made keeps the key of one that is. The other way round the time is missing.
+    #[test]
+    fn without_the_time_the_inode_decides() {
+        for (of, is, same) in [
+            ("7.5", "7.5", true),
+            ("7", "7", true),
+            ("7.5", "7", true),
+            ("7.5", "7.6", false),
+            ("7", "7.5", false),
+            ("7.", "7.5", false),
+            ("8.5", "7", false),
+            ("77.5", "7", false),
+            ("", "7", false),
+        ] {
+            assert_eq!(same_file(of, is), same, "{of} for {is}");
+        }
     }
 
     /// A stopped process that holds the folder does not hold every other one.

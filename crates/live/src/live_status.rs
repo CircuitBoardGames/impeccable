@@ -120,11 +120,19 @@ fn status_cli(io: &mut Io) -> i32 {
     0
 }
 
-/// The active sessions of the running server, if it answers.
+/// The active sessions of the running server, if it answers, each with its event that is still queued, as a snapshot has it:
+/// an accept that nobody has handled is not one to complete.
 pub fn server_sessions(cwd: &str, env: &crate::util::Env) -> Option<Vec<Value>> {
     let (info, _) = read_live_server_info(cwd, env)?;
     let status = fetch_status(info.port?, info.token.as_deref().unwrap_or("undefined"))?;
-    status.get("activeSessions")?.as_array().cloned()
+    let mut sessions = status.get("activeSessions")?.as_array().cloned()?;
+    for session in &mut sessions {
+        let queued = status["pendingEvents"].as_array().into_iter().flatten().find(|e| e["id"] == session["id"]);
+        if let (Some(event), Some(session)) = (queued, session.as_object_mut()) {
+            session.insert("pendingEvent".into(), event.clone());
+        }
+    }
+    Some(sessions)
 }
 
 /// The refused ones, less those the server has: only this process, with another key, cannot read them.
