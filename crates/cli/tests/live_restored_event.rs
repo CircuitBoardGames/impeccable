@@ -1007,12 +1007,18 @@ fn a_restart_restores_what_the_page_sent() {
     assert_eq!(p.poll()["type"], json!("timeout"));
 }
 
-/// Where no folder can hold a key, the server says at its start that nothing will be restored.
+/// Where no folder can hold a key, the server says that nothing will be restored: at its start, and to `live` and
+/// `live-status`, since the log of one in the background is read by nobody.
 #[test]
 fn a_server_that_can_keep_no_key_says_so() {
     let mut p = Project::monorepo("keyless");
+    put(&p.app("index.html"), "<html>\n<body>\n</body>\n</html>\n");
     let mut said = |home_can: bool| {
         p.start();
+        for args in [&["live-status"][..], &["live", "--allow-missing-context"]] {
+            let answer = p.json(args);
+            assert_eq!(answer["sessionWarning"].is_null(), home_can, "{args:?}: {answer}");
+        }
         p.kill();
         let log = std::fs::read_to_string(p.tmp.join("server.log")).unwrap();
         assert_eq!(log.contains("no folder can keep the key"), !home_can, "{log}");
@@ -1036,11 +1042,16 @@ fn a_session_the_server_has_is_not_unread() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
     assert_eq!(from_sandbox(&p, &["live-status"])["unreadSessions"]["ids"], json!([ID]), "control: it cannot read it");
+    assert_eq!(from_sandbox(&p, &["live-resume", "--id", ID])["active"], json!(false), "control: no server has it");
     p.start();
     let status = from_sandbox(&p, &["live-status"]);
     assert_eq!(status["activeSessions"][0]["id"], json!(ID));
     assert!(status["unreadSessions"].is_null(), "{status}");
-    assert!(from_sandbox(&p, &["live-resume"])["unreadSessions"].is_null());
+    for args in [&["live-resume"][..], &["live-resume", "--id", ID]] {
+        let resume = from_sandbox(&p, args);
+        assert!(resume["unreadSessions"].is_null(), "{resume}");
+        assert_eq!((&resume["active"], &resume["id"]), (&json!(true), &json!(ID)), "{resume}");
+    }
     // The source is checked for leftovers whatever the key: the server would close the session.
     let checkpoint = json!({ "id": ID, "type": "checkpoint", "revision": 1, "phase": "generating", "sourceFile": "index.html" });
     let answer = p.request("POST", "/events", &checkpoint);
@@ -1052,6 +1063,52 @@ fn a_session_the_server_has_is_not_unread() {
     put(&p.app("index.html"), &clean);
     let complete = from_sandbox(&p, &["live-complete", "--id", ID]);
     assert_eq!((&complete["ok"], &complete["phase"], &complete["snapshot"]), (&json!(true), &json!("complete"), &json!(null)), "{complete}");
+    // Where the server does not name the session, nobody has checked the source.
+    let complete = from_sandbox(&p, &["live-complete", "--id", ID]);
+    assert_eq!((&complete["ok"], &complete["error"]), (&json!(false), &json!("source_unchecked")), "{complete}");
+}
+
+/// A key file that goes away while the server runs takes no session from it, and a command with the new key does not close one.
+#[test]
+fn a_running_server_keeps_the_key_it_read() {
+    let mut p = Project::html("rekeyed");
+    p.start();
+    let steer = json!({ "id": ID, "type": "steer", "message": "calmer", "pageUrl": "/" });
+    assert!(p.request("POST", "/events", &steer).starts_with("HTTP/1.1 200"));
+    let key = p.home().join(".impeccable/live-journal.key");
+    let first = std::fs::read(&key).unwrap();
+    std::fs::remove_file(&key).unwrap();
+    let checkpoint = json!({ "id": ID, "type": "checkpoint", "revision": 1, "phase": "generating", "sourceFile": "index.html" });
+    let answer = p.request("POST", "/events", &checkpoint);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_ne!(std::fs::read(&key).unwrap(), first, "there is a new key");
+    assert_eq!(p.json(&["live-status"])["activeSessions"][0]["id"], json!(ID));
+    let clean = std::fs::read_to_string(p.app("index.html")).unwrap();
+    put(&p.app("index.html"), &format!("<!-- impeccable-carbonize-start {ID} -->\n{clean}"));
+    assert_eq!(p.json(&["live-complete", "--id", ID])["error"], json!("source_dirty"));
+    put(&p.app("index.html"), &clean);
+    assert_eq!(p.json(&["live-complete", "--id", ID])["ok"], json!(true));
+    let journal = std::fs::read_to_string(p.app(&format!(".impeccable/live/sessions/{ID}.jsonl"))).unwrap();
+    assert!(journal.lines().last().unwrap().contains("\"type\":\"complete\""), "{journal}");
+}
+
+/// A stopped server does not hold the command that asks it.
+#[cfg(unix)]
+#[test]
+fn a_stopped_server_is_not_waited_for() {
+    let mut p = Project::html("stopped");
+    p.journal(&json!({ "id": ID, "type": "steer", "message": "calmer", "pageUrl": "/" }));
+    p.start();
+    let pid = p.server.as_ref().unwrap().id().to_string();
+    assert!(Command::new("kill").args(["-STOP", &pid]).status().unwrap().success());
+    let mut c = p.cmd(&["live-complete", "--id", ID]);
+    let mut c = c.env("HOME", p.tmp.join("home2")).env("TMPDIR", p.tmp.join("t2")).stdout(Stdio::null()).spawn().unwrap();
+    let done = (0..300).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        c.try_wait().unwrap()
+    });
+    let _ = c.kill();
+    assert_eq!(done.map(|s| s.code()), Some(Some(1)));
 }
 
 /// A `discard` that cannot be written is not said to be done: the session is open again after a restart.
@@ -1069,6 +1126,8 @@ fn a_discard_that_is_not_journaled_is_an_error() {
     std::fs::rename(&journal, &legacy).unwrap();
     std::os::unix::fs::symlink("nowhere", &journal).unwrap();
     let answer = p.request("POST", "/events", &discard);
+    assert!(answer.starts_with("HTTP/1.1 500") && answer.contains("session_store_append_failed"), "{answer}");
+    let answer = p.request("POST", "/poll", &json!({ "id": ID, "type": "discarded" }));
     assert!(answer.starts_with("HTTP/1.1 500") && answer.contains("session_store_append_failed"), "{answer}");
     std::fs::remove_file(&journal).unwrap();
     let answer = p.request("POST", "/events", &discard);

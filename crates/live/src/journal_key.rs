@@ -42,7 +42,9 @@ fn is_mac(s: &str) -> bool {
 
 /// Where the key may be: the user's own `~/.impeccable`, or, for an agent in a sandbox that cannot write there, a folder
 /// of this user's in the temp directory. Neither if it is in the checkout, which would then bring the key to its own lines:
-/// `HOME` can be empty, the project itself or a folder beside it, and `TMPDIR` a folder of the repository.
+/// `HOME` can be empty, the project itself or a folder beside it, and `TMPDIR` a folder of the repository. Nor the temp one
+/// for a project in the same temp directory: an archive unpacked there brings both, and on a new tmpfs its author knows the
+/// number the key file gets.
 fn places(env: &Env, project: &Path) -> Vec<PathBuf> {
     let user_home = PathBuf::from(impeccable_context::util::homedir(env));
     let home = user_home.join(".impeccable");
@@ -51,6 +53,7 @@ fn places(env: &Env, project: &Path) -> Vec<PathBuf> {
     #[cfg(not(unix))]
     let user = "user".to_string();
     let temp = env.get("TMPDIR").filter(|t| cfg!(unix) && !t.is_empty()).map_or_else(std::env::temp_dir, PathBuf::from);
+    let beside = std::fs::canonicalize(&temp).is_ok_and(|t| project.starts_with(t));
     let temp = temp.join(format!("impeccable-{user}"));
     // The outer one is of the project too: a submodule is a folder of the checkout around it.
     let repos: Vec<&Path> = project.ancestors().filter(|d| d.join(".git").exists()).collect();
@@ -63,7 +66,7 @@ fn places(env: &Env, project: &Path) -> Vec<PathBuf> {
         places.push(home.join(FILE));
     }
     // The temp directory is shared: another user can have put a link there, to a folder of this user's.
-    if outside(&temp, outer) && !std::fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_symlink()) {
+    if !beside && outside(&temp, outer) && !std::fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_symlink()) {
         places.push(temp.join(FILE));
     }
     places
@@ -111,7 +114,8 @@ fn number(_: &std::fs::Metadata) -> u64 {
 }
 
 /// The key in `text`, the content of the file that `m` is of: `<key> <the file's number>`. A checkout or an unpacked archive
-/// can bring a key file, with its mode too, but not know the number it gets.
+/// can bring a key file, with its mode too, but not know the number it gets. (Not the time it was made as well: the standard
+/// library has none with musl, which the Linux binaries are built for.)
 fn key_in(text: &str, m: &std::fs::Metadata) -> Option<String> {
     let (key, of) = text.trim_end().split_once(' ')?;
     (is_mac(key) && of == number(m).to_string()).then(|| key.to_string())
@@ -171,7 +175,7 @@ fn create_key(path: &Path) -> Option<String> {
         file.write_all(format!("{key} {}\n", number(&file.metadata()?)).as_bytes())?;
         file.sync_all()?;
         // One process at a time, or the rename below puts this key over a good one that another has just made. Where a folder
-        // cannot be locked, that can still happen.
+        // cannot be locked, or not within a second, that can still happen.
         let _held = lock_folder(dir);
         // A link, not a rename: it fails when the name is taken, and the file is never there half written. Not every
         // filesystem has links.
@@ -217,6 +221,14 @@ impl Signer {
         keys.push(OWN.clone());
         keys.retain(|k| !k.is_empty());
         Signer { project: project.to_string_lossy().into_owned(), keys }
+    }
+
+    /// Reads with `seen` too, the keys this process has read before, and adds its own to them: a key file that is replaced
+    /// while the server runs takes no session from it.
+    pub fn remembering(mut self, seen: &mut Vec<String>) -> Signer {
+        seen.extend(self.keys.iter().filter(|k| !seen.contains(k)).cloned().collect::<Vec<_>>());
+        self.keys.extend(seen.iter().filter(|k| !self.keys.contains(k)).cloned().collect::<Vec<_>>());
+        self
     }
 
     fn mac(&self, key: &str, kind: &str, id: &str, body: &str) -> String {
@@ -521,6 +533,15 @@ mod tests {
         for create in [false, true] {
             assert_eq!(Signer::new(&project, &env, create).checked_line("web", &theirs), None, "a copy");
         }
+        // The temp directory that the project is in too: an archive unpacked there brings both.
+        let shared = std::fs::canonicalize(&home.0).unwrap().join("shared");
+        let beside = shared.join("app");
+        std::fs::create_dir_all(beside.join(".git")).unwrap();
+        put_key(&shared.join(&user), 0o600);
+        let env = Env::from([("HOME".to_string(), good["HOME"].clone()), ("TMPDIR".to_string(), text(&shared))]);
+        let beside = text(&beside);
+        assert_eq!(Signer::new(&beside, &env, false).checked_line("web", &signed(&beside)), None, "beside the project");
+        assert!(Signer::new(&project, &env, false).checked_line("web", &theirs).is_some(), "control: another project");
         // The control: the same key, where the user keeps it.
         put_key(home.key().parent().unwrap(), 0o600);
         assert!(Signer::new(&project, &good, false).checked_line("web", &theirs).is_some());

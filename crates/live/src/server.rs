@@ -28,10 +28,11 @@ pub fn probe_status(port: u16, token: &str, timeout_ms: u64) -> bool {
 }
 
 /// JS: `fetch('http://localhost:PORT/status?token=TOKEN')` then `res.json()`;
-/// None on any failure or non-2xx.
+/// None on any failure or non-2xx, and from a server that does not answer in five seconds: a stopped one would hold the
+/// command for ever.
 pub fn fetch_status(port: i64, token: &str) -> Option<Value> {
     let url = format!("http://localhost:{}/status?token={}", port, token);
-    let res = ureq::get(&url).call().ok()?;
+    let res = ureq::get(&url).timeout(std::time::Duration::from_secs(5)).call().ok()?;
     if !(200..300).contains(&res.status()) {
         return None;
     }

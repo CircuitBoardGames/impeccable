@@ -323,7 +323,11 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         "surfaceBriefPath": surface_brief_path,
         "_instructions": boot_instructions(&self_cmd),
     });
+    let status = server_info.get("port").and_then(Value::as_i64).and_then(|p| server::fetch_status(p, &token_for_probe));
     if let Some(obj) = payload.as_object_mut() {
+        if let Some(warning) = status.as_ref().and_then(|s| s.get("sessionWarning")) {
+            obj.insert("sessionWarning".into(), warning.clone());
+        }
         if no_live_bar {
             obj.insert("liveBarHidden".into(), json!(live_bar_hidden));
         }

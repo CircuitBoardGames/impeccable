@@ -52,6 +52,8 @@ pub struct SessionStore {
     project: String,
     cwd: String,
     env: Env,
+    /// The keys this store has read, see `Signer::remembering`.
+    seen_keys: std::sync::Mutex<Vec<String>>,
 }
 
 pub struct DerivedState {
@@ -142,6 +144,7 @@ pub fn create_live_session_store(cwd: &str, env: &Env, session_id: Option<&str>)
         project,
         cwd: cwd.to_string(),
         env: env.clone(),
+        seen_keys: Default::default(),
     };
     if store.root_ok() {
         let _ = std::fs::create_dir_all(&store.root_dir);
@@ -202,11 +205,12 @@ impl SessionStore {
 
     /// Whether no folder can hold a key, so that no session is read after this process.
     pub fn keeps_nothing(&self) -> bool {
-        self.signer(true).keeps_nothing()
+        Signer::new(&self.project, &self.env, true).keeps_nothing()
     }
 
     fn signer(&self, create: bool) -> Signer {
-        Signer::new(&self.project, &self.env, create)
+        let mut seen = self.seen_keys.lock().unwrap_or_else(|e| e.into_inner());
+        Signer::new(&self.project, &self.env, create).remembering(&mut seen)
     }
 
     /// The signer of what is added to session `id`: with the key it began with. The cache has the same one.

@@ -319,7 +319,12 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
     };
     let Some(snapshot) = snapshot else {
         let mut answer = json!({ "active": false, "nextAction": "No active durable live session found." });
-        let active = crate::live_status::server_sessions(&cwd, &env).unwrap_or_default();
+        let refused = store.refused_sessions();
+        let active = if refused.is_empty() { None } else { crate::live_status::server_sessions(&cwd, &env) }.unwrap_or_default();
+        let served = active.iter().filter_map(|s| s["id"].as_str());
+        if let Some(served) = served.into_iter().find(|s| refused.iter().any(|r| r == s) && id.as_deref().is_none_or(|id| id == *s)) {
+            answer = json!({ "active": true, "id": served, "nextAction": format!("The running server has this session; this process cannot read its journal. Go on with `{self_cmd} live-poll`.") });
+        }
         let unread = crate::live_status::unread_sessions(&store, &active);
         if !unread.is_empty() {
             answer["unreadSessions"] = json!({ "ids": unread, "reason": crate::live_status::UNREAD_REASON });

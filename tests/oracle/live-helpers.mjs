@@ -45,9 +45,12 @@ export function signLine(ws, id, line) {
   const file = path.join(homeOf(ws), '.impeccable', 'live-journal.key');
   if (!fs.existsSync(file)) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, 'ab'.repeat(32) + '\n', { mode: 0o600 });
+    fs.writeFileSync(file, '', { mode: 0o600 });
+    // The key counts only in the file whose number (inode) stands beside it.
+    const number = process.platform === 'win32' ? 0 : fs.statSync(file, { bigint: true }).ino;
+    fs.writeFileSync(file, `${'ab'.repeat(32)} ${number}\n`);
   }
-  const key = fs.readFileSync(file, 'utf8').trim();
+  const key = fs.readFileSync(file, 'utf8').split(' ')[0];
   const text = ['impeccable-live-1', 'journal', fs.realpathSync(ws), id, line].join('\n');
   const mac = crypto.createHmac('sha256', key).update(text).digest('hex');
   return `${line.slice(0, -1)},"mac":"${mac}"}`;

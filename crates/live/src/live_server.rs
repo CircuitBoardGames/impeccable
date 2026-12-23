@@ -200,7 +200,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     {
         let mut st = lock(&shared);
         if st.store.keeps_nothing() {
-            io.err("[impeccable] no folder can keep the key of the live journals: the home folder and the temp directory are not writable or are in the project's repository. No session is restored after this server stops.\n");
+            io.err(&format!("[impeccable] {}\n", crate::live_status::KEEPS_NOTHING));
         }
         manual_apply::rollback_transaction(
             &mut st,
@@ -791,7 +791,7 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
                 .iter()
                 .map(|e| st.summarize_pending_event_for_status(e))
                 .collect();
-            let body = json!({
+            let mut body = json!({
                 "status": "ok",
                 "port": st.port,
                 "connectedClients": st.sse_clients.len(),
@@ -801,6 +801,9 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
                 "activeSessions": sessions,
                 "manualEdits": st.manual_edit_status(),
             });
+            if st.store.keeps_nothing() {
+                body["sessionWarning"] = json!(crate::live_status::KEEPS_NOTHING);
+            }
             drop(st);
             respond(&mut stream, &cors, json_res(200, body));
         }
@@ -1937,7 +1940,14 @@ fn handle_poll_post(
             "carbonize".into(),
             json!(msg.get("data").and_then(|d| d.get("carbonize")) == Some(&Value::Bool(true))),
         );
-        let _ = st.store.append_event(&Value::Object(ev));
+        let written = st.store.append_event(&Value::Object(ev));
+        if let (Err(e), "complete" | "discarded") = (written, event_type) {
+            // Not closed: the session is open again after a restart.
+            st.flush_pending_polls();
+            drop(st);
+            respond(stream, cors, json_res(500, json!({ "error": "session_store_append_failed", "message": e })));
+            return;
+        }
     }
     st.flush_pending_polls();
     // 10. Broadcast
