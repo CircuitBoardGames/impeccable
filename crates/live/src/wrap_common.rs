@@ -13,7 +13,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 /// JS: argVal(args, flag) as live-wrap.mjs spells it: `--flag=value` first,
-/// then `--flag value`.
+/// then `--flag value`. A value from the page is passed the first way: on its own it can look like a flag.
 pub fn arg_val_eq(args: &[String], flag: &str) -> Option<String> {
     let prefix = format!("{}=", flag);
     for a in args {
@@ -24,7 +24,7 @@ pub fn arg_val_eq(args: &[String], flag: &str) -> Option<String> {
     arg_val(args, flag)
 }
 
-/// JS: argVal(args, flag) as live-insert.mjs / live-accept.mjs spell it.
+/// JS: argVal(args, flag) as live-accept.mjs spells it.
 pub fn arg_val(args: &[String], flag: &str) -> Option<String> {
     let idx = args.iter().position(|a| a == flag)?;
     args.get(idx + 1).cloned()
