@@ -1329,6 +1329,12 @@ mod tests {
         assert_eq!(snapshot["pendingEvent"]["error"], json!("boom"));
         assert!(snapshot["pendingEvent"].get("url").is_none());
         assert_eq!(snapshot["phase"], json!("new"));
+        // A refusal outlasts a checkpoint, not the agent's answer.
+        for (ty, refused) in [("generate", true), ("checkpoint", true), ("agent_error", false)] {
+            store.append_event(&json!({ "type": ty, "id": "cafe0123", "phase": "cycling" })).unwrap();
+            let snapshot = store.get_snapshot("cafe0123", false).unwrap().unwrap();
+            assert_eq!(pending_event_refused(&snapshot), refused, "{ty}");
+        }
     }
 
     #[cfg(unix)]
