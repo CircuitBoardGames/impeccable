@@ -120,14 +120,17 @@ fn status_cli(io: &mut Io) -> i32 {
     0
 }
 
-/// The active sessions of the running server, if it answers, each with its event that is still queued, as a snapshot has it:
-/// an accept that nobody has handled is not one to complete.
+/// The active sessions of the running server, if it answers, each with its most urgent event that is still queued: an accept
+/// that nobody has handled is not one to complete. None while a cleanup is due, as in a snapshot: a mount failure of another
+/// variant can still be queued then.
 pub fn server_sessions(cwd: &str, env: &crate::util::Env) -> Option<Vec<Value>> {
     let (info, _) = read_live_server_info(cwd, env)?;
     let status = fetch_status(info.port?, info.token.as_deref().unwrap_or("undefined"))?;
     let mut sessions = status.get("activeSessions")?.as_array().cloned()?;
     for session in &mut sessions {
-        let queued = status["pendingEvents"].as_array().into_iter().flatten().find(|e| e["id"] == session["id"]);
+        let of_it = |e: &&Value| e["id"] == session["id"] && session["phase"] != "carbonize_required";
+        let events = status["pendingEvents"].as_array().into_iter().flatten().filter(of_it);
+        let queued = events.min_by_key(|e| e.as_object().map(crate::server_state::event_priority));
         if let (Some(event), Some(session)) = (queued, session.as_object_mut()) {
             session.insert("pendingEvent".into(), event.clone());
         }

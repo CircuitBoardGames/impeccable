@@ -1094,6 +1094,40 @@ fn a_queued_accept_is_not_completed_from_another_key() {
     assert_eq!((variant(&own), variant(&other)), (json!("2"), json!(null)), "control: the other key has only the server's answer");
 }
 
+/// A failed mount of one variant stays queued when the user accepts another: the accept comes first, and a due cleanup too.
+#[test]
+fn a_queued_mount_failure_hides_nothing_from_another_key() {
+    let mut p = Project::html("mounts");
+    let done = |id: &str, extra: Value| {
+        let event = with(json!({ "id": id, "type": "agent_done", "sourceEventType": "generate" }), extra);
+        json!({ "seq": 1, "id": id, "type": "agent_done", "ts": "2026-08-01T10:00:00.000Z", "event": event })
+    };
+    let cleanup = "cafe0123";
+    p.lines(ID, &[done(ID, json!({}))]);
+    p.lines(cleanup, &[done(cleanup, json!({}))]);
+    p.start();
+    let failure = |id: &str| json!({ "id": id, "type": "variant_mount_failed", "variant": 3, "url": "/v3.js", "error": "boom" });
+    let mounted = |id: &str| json!({ "id": id, "type": "variant_mounted", "variant": 1, "url": "/v1.js" });
+    let accept = |id: &str| json!({ "id": id, "type": "accept", "variantId": "2", "pageUrl": "/" });
+    for event in [mounted(ID), mounted(cleanup), failure(ID), failure(cleanup), accept(ID), accept(cleanup)] {
+        let answer = p.request("POST", "/events", &event);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+    let answer = json!({ "id": cleanup, "type": "agent_done", "sourceEventType": "accept", "file": "index.html", "data": { "carbonize": true } });
+    let answer = p.request("POST", "/poll", &answer);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let queued = p.request("GET", "/status", &json!({}));
+    assert_eq!(queued.matches("\"variant_mount_failed\"").count(), 2, "control: {queued}");
+    for (id, next) in [(ID, "handle accept"), (cleanup, "carbonize cleanup in index.html")] {
+        let mut c = p.cmd(&["live-resume", "--id", id]);
+        let out = c.env("HOME", p.tmp.join("home2")).env("TMPDIR", p.tmp.join("t2")).output().unwrap();
+        let other: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let own = p.json(&["live-resume", "--id", id]);
+        assert!(own["nextAction"].as_str().unwrap().contains(next), "control: {own}");
+        assert_eq!(other["nextAction"], own["nextAction"], "{other}");
+    }
+}
+
 /// A key file that goes away while the server runs takes no session from it, and a command with the new key does not close one.
 #[test]
 fn a_running_server_keeps_the_key_it_read() {
