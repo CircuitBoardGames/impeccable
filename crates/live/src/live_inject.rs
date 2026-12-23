@@ -116,7 +116,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     }
     let config = LiveConfig { raw: cfg };
     let (resolved_files, outside) = page_files(&cwd, &config);
-    let refused = outside.into_iter().map(|file| json!({ "file": file, "error": "file_outside_project" }));
+    let refused = outside.into_iter().map(outside_project);
     let resolved = resolve_framework(&cwd, Some(&config));
     let is_adapter = resolved.as_ref().map(|r| r.is_adapter()).unwrap_or(false);
 
@@ -156,7 +156,8 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
             let _ = write_file(&abs, &updated);
             results.push(json!({ "file": rel, "removed": detagged != content, "cspReverted": updated != detagged }));
         }
-        let (healed, _) = heal_inject_journal(&cwd, &[]);
+        let (healed, unhealed) = heal_inject_journal(&cwd, &[]);
+        add_refused(&mut results, unhealed);
         clear_inject_journal(&cwd);
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
@@ -209,7 +210,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
         .iter()
         .filter_map(|a| a.get("path").and_then(|p| p.as_str()).map(String::from))
         .collect();
-    let (healed, _) = heal_inject_journal(&cwd, &keep);
+    let (healed, unhealed) = heal_inject_journal(&cwd, &keep);
 
     let git_ignore = ensure_live_git_ignores(&cwd, &framework_ignore_patterns(resolved.as_ref()));
     if let Some(m) = read_json(&jsp::join(&[&cwd, ".impeccable", "live", "roots.json"])) {
@@ -253,6 +254,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     }
 
     let mut results: Vec<Value> = refused.collect();
+    add_refused(&mut results, unhealed);
     let mut written: Vec<String> = Vec::new();
     for rel in &resolved_files {
         let abs = jsp::resolve(&cwd, &[rel]);
@@ -317,6 +319,19 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
         0
     } else {
         1
+    }
+}
+
+fn outside_project(file: String) -> Value {
+    json!({ "file": file, "error": "file_outside_project" })
+}
+
+/// The pages that only the inject journal knows, less those that the list has named already.
+fn add_refused(results: &mut Vec<Value>, files: Vec<String>) {
+    for result in files.into_iter().map(outside_project) {
+        if !results.contains(&result) {
+            results.push(result);
+        }
     }
 }
 

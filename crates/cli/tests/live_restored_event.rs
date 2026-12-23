@@ -1323,9 +1323,11 @@ fn a_committed_config_names_no_page_outside_the_project() {
     for link in ["public", "linked"] {
         std::os::unix::fs::symlink("../other", p.app(link)).unwrap();
     }
-    let outside = ["../other/index.html", "linked/index.html", "public/**/*.html", "../other/none.html"];
+    put(&p.app("notes/x.txt"), "");
+    let up = "*/../../other/*.html";
+    let outside = ["../other/index.html", "linked/index.html", "public/**/*.html", "../other/none.html", up];
     let config = |files: &[&str]| json!({ "files": files, "insertBefore": "</body>", "commentSyntax": "html" }).to_string();
-    let files = ["../other/index.html", "index.html", "linked/index.html", "public/**/*.html", "../other/none.html"];
+    let files = ["../other/index.html", "index.html", "linked/index.html", "public/**/*.html", "../other/none.html", up];
     put(&p.app(".impeccable/live/config.json"), &config(&files));
     let other = |p: &Project| std::fs::read_to_string(p.tmp.join("other/index.html")).unwrap();
     let mut refused: Vec<Value> = outside.iter().map(|file| json!({ "file": file, "error": "file_outside_project" })).collect();
@@ -1366,6 +1368,9 @@ fn a_committed_config_names_no_page_outside_the_project() {
     let stopped = String::from_utf8(p.run(&["live-server", "stop"]).stdout).unwrap();
     assert_eq!(stopped.matches("Not touched, outside this project: ").count(), outside.len(), "{stopped}");
     p.kill();
+    put(&p.app(".impeccable/live/inject-journal.json"), &journal("linked/old.html"));
+    let stopped = String::from_utf8(p.run(&["live-server", "stop"]).stdout).unwrap();
+    assert!(stopped.contains("outside this project: linked/old.html."), "only the journal knows it: {stopped}");
     // With nothing else in the list, live mode does not start.
     refused.truncate(1);
     put(&p.app(".impeccable/live/config.json"), &config(&outside[..1]));
@@ -1376,6 +1381,17 @@ fn a_committed_config_names_no_page_outside_the_project() {
     std::fs::rename(p.app(".git"), p.tmp.join(".git")).unwrap();
     let answer = p.json(&["live-inject", "--port", "8400"]);
     assert_eq!(answer["results"][0]["inserted"], json!(true), "{answer}");
+    // Its journal takes the tag out of that page again, and deletes no file of the repository around the app.
+    put(&p.app(".impeccable/live/config.json"), &config(&["index.html"]));
+    let env = p.tmp.join("other/.env");
+    put(&env, "KEY=1\n");
+    put(&p.app(".impeccable/live/inject-journal.json"), &json!({ "version": 1, "artifacts": [
+        { "kind": "created", "path": "../other/.env", "marker": "KEY" }, { "kind": "created", "path": "linked/.env", "marker": "KEY" },
+        { "kind": "patched", "path": "../other/index.html", "patch": "live-tag" },
+    ] }).to_string());
+    let answer = p.json(&["live-inject", "--remove"]);
+    assert_eq!(answer["healed"], json!([{ "path": "../other/index.html", "action": "unpatched" }]), "{answer}");
+    assert!(env.exists() && !other(&p).contains("localhost:8400"));
 }
 
 /// A key file that goes away while the server runs takes no session from it, and a command with the new key does not close one.
