@@ -342,6 +342,17 @@ fn a_source_found_through_a_link_out_of_the_project_is_refused() {
     p.kill();
     let ev = p.restored(&insert());
     assert!(text(&ev).starts_with("Edit nothing"), "insert: {ev}");
+
+    // Nor when it is only in a generated file there.
+    let mut p = Project::new("srclink-generated");
+    put(&p.tmp.join("elsewhere/page.html"), "<!-- @generated -->\n<h1 id=\"hero\">Hi</h1>\n");
+    std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
+    for event in [generate(), insert()] {
+        let ev = p.restored(&event);
+        assert!(text(&ev).starts_with("Edit nothing"), "generated: {ev}");
+        assert!(!ev.to_string().contains("src/page.html"), "{ev}");
+        p.kill();
+    }
 }
 
 /// The `live-wrap` or `live-insert` the agent is told to run, filled in as the text asks.
@@ -382,6 +393,8 @@ fn the_command_for_a_restored_event_stays_in_the_project() {
         put(&outside, page);
         std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();
         let ev = p.restored(event);
+        assert_eq!(ev["restored"], json!(true), "{name}");
+        assert!(p.json(&["live-resume"])["pendingEvent"].get("restored").is_none(), "{name}: read back");
         let command = printed_command(&ev);
         let run = |command: &str| Command::new("sh").args(["-c", command]).current_dir(p.app("")).output().unwrap();
         let out = run(&command);
