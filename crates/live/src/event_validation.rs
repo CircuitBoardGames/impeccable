@@ -8,6 +8,24 @@ pub const MOUNT_URL_MAX_LENGTH: usize = 2000;
 pub const MOUNT_ERROR_MAX_LENGTH: usize = 1000;
 const FORBIDDEN_MANUAL_EDIT_TEXT_CHARS: [char; 4] = ['<', '{', '}', '`'];
 
+/// The knobs of a variant are numbers, switches and short CSS values. An accept writes them into the source, in a comment and in the
+/// styles, so none may hold what ends one of these (impeccable#42).
+pub fn param_values_fault(values: &Value) -> Option<&'static str> {
+    let Value::Object(values) = values else {
+        return Some("must be an object");
+    };
+    let plain = |text: &str| {
+        !text.contains(['<', '>', '{', '}', ';']) && !text.contains("*/") && !text.contains("/*") && !text.contains(char::is_control)
+    };
+    let fits = |value: &Value| match value {
+        Value::String(text) => plain(text),
+        Value::Array(_) | Value::Object(_) => false,
+        _ => true,
+    };
+    let all = values.iter().all(|(id, value)| plain(id) && fits(value));
+    (!all).then_some("can hold only numbers, booleans and CSS values without < > { } ; or a comment")
+}
+
 fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
@@ -326,8 +344,8 @@ pub fn validate_event(msg: &Value) -> Option<String> {
                 return Some("accept: missing or malformed variantId".into());
             }
             if let Some(pv) = obj.get("paramValues") {
-                if !matches!(pv, Value::Object(_)) {
-                    return Some("accept: paramValues must be an object".into());
+                if let Some(fault) = param_values_fault(pv) {
+                    return Some(format!("accept: paramValues {fault}"));
                 }
             }
             None
@@ -430,4 +448,24 @@ pub fn validate_event(msg: &Value) -> Option<String> {
 /// && !Array.isArray(x)` check.
 pub fn is_object(v: Option<&Value>) -> bool {
     is_plain_object(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_knob_holds_nothing_that_ends_a_comment_or_a_style() {
+        for good in [json!({}), json!({ "lead": 1.8, "italic": false, "none": null, "density": "snug", "ease": "cubic-bezier(.2, 0, 0, 1)", "hue": "#fff" })] {
+            assert_eq!(param_values_fault(&good), None, "{good}");
+        }
+        for text in ["a--><script>x</script>", "a*/}", "/*", "red}", "{x", "red;top:0", "</style", "a\nb"] {
+            assert!(param_values_fault(&json!({ "x": text })).is_some(), "{text}");
+            assert!(param_values_fault(&json!({ text: 1 })).is_some(), "{text} as a name");
+        }
+        for other in [json!({ "x": ["-->"] }), json!({ "x": { "y": "-->" } }), json!([]), json!("x")] {
+            assert!(param_values_fault(&other).is_some(), "{other}");
+        }
+    }
 }

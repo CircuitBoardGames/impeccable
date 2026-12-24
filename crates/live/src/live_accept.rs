@@ -215,6 +215,16 @@ fn accept_cli(args: &[String], io: &mut Io) -> i32 {
         }
     }
     let variant_num = variant_num.unwrap_or_default();
+    let param_values = match param_values_raw.as_deref().map(serde_json::from_str::<Value>) {
+        Some(Ok(values @ Value::Object(_))) if !is_discard => {
+            if let Some(fault) = crate::event_validation::param_values_fault(&values) {
+                eprintln(io, &format!("Invalid --param-values: it {fault}"));
+                return 1;
+            }
+            values.as_object().cloned()
+        }
+        _ => None,
+    };
 
     let requested_operation = if is_discard { "discard" } else { "accept" };
     if let Some(prior) = read_accept_receipt(&cwd, &env, &id) {
@@ -264,14 +274,6 @@ fn accept_cli(args: &[String], io: &mut Io) -> i32 {
         }
         println(io, &json_compact(&result));
     };
-
-    let param_values: Option<Map<String, Value>> =
-        param_values_raw
-            .as_deref()
-            .and_then(|raw| match serde_json::from_str::<Value>(raw) {
-                Ok(Value::Object(o)) => Some(o),
-                _ => None,
-            });
 
     let found = find_session_file(&id, &cwd);
     let svelte_manifest = if found.is_some() {

@@ -1413,6 +1413,25 @@ fn late_answer(case: &str) {
     assert_eq!(on_disk(), expected, "{case}");
 }
 
+/// impeccable#42: the values of a variant's knobs go into the source, in a comment, and a text in them ended that comment.
+#[test]
+fn a_knob_value_puts_no_markup_into_the_source() {
+    let p = Project::html("knob");
+    let variant = |n: u32| format!("<div data-impeccable-variant=\"{n}\">\n<h1 id=\"hero\">V{n}</h1>\n</div>\n");
+    let wrapped = format!(
+        "<html>\n<body>\n<!-- impeccable-variants-start {ID} -->\n<div data-impeccable-variants=\"{ID}\" data-impeccable-variant-count=\"1\" style=\"display: contents\">\n<div data-impeccable-variant=\"original\">\n<h1 id=\"hero\">Hi</h1>\n</div>\n<style data-impeccable-css=\"{ID}\">\n@scope ([data-impeccable-variant=\"1\"]) {{ h1 {{ opacity: var(--p-x) }} }}\n</style>\n{}</div>\n<!-- impeccable-variants-end {ID} -->\n</body>\n</html>\n",
+        variant(1)
+    );
+    put(&p.app("index.html"), &wrapped);
+    let accept = |values: &str| p.run(&["live-accept", "--id", ID, "--variant", "1", "--param-values", values]);
+    let out = accept(r#"{"x":"a--><script>alert(1)</script>"}"#);
+    assert!(out.status.code() == Some(1) && String::from_utf8_lossy(&out.stderr).contains("Invalid --param-values"), "{out:?}");
+    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), wrapped);
+    let out = accept(r#"{"x":0.5}"#);
+    let page = std::fs::read_to_string(p.app("index.html")).unwrap();
+    assert!(page.contains(&format!("impeccable-param-values {ID}: {{\"x\":0.5}} -->")), "control: {out:?} {page}");
+}
+
 /// Where no folder can hold a key, the server says that nothing will be restored: at its start, and to `live` and
 /// `live-status`, since the log of one in the background is read by nobody.
 #[test]
