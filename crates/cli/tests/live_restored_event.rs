@@ -1773,6 +1773,18 @@ fn a_committed_roots_file_leads_out_of_no_repository() {
             assert!(health.contains(&format!("\"hasProjectContext\":{}", served != gone)), "{name} {file}: {health}");
             p.kill();
         }
+        // A home folder that is a repository is not the one of an app in it.
+        if name == "roots-mono" {
+            std::os::unix::fs::symlink("../brand", p.app("near")).unwrap();
+            for file in ["../brand/look.md", "near/look.md"] {
+                roots("..", file);
+                let home = p.tmp.to_str().unwrap().to_string();
+                p.start_with(&[("HOME", &home)]);
+                let raw = p.request("GET", "/design-system/raw", &json!({}));
+                assert!(raw.contains(gone), "{file}: {raw}");
+                p.kill();
+            }
+        }
         let _ = std::fs::remove_dir_all(&other);
     }
 }
@@ -1781,7 +1793,8 @@ fn a_committed_roots_file_leads_out_of_no_repository() {
 /// checkout can have a link of that name.
 #[test]
 fn a_roots_file_is_used_where_it_was_found() {
-    let p = Project::html("roots-spelled");
+    let p = Project::monorepo("roots-spelled");
+    put(&p.app("index.html"), "<html>\n<body>\n</body>\n</html>\n");
     let other = p.tmp.join("other");
     let page = std::fs::read_to_string(p.app("index.html")).unwrap();
     put(&other.join(".git/config"), "[core]\n");
@@ -1792,15 +1805,31 @@ fn a_roots_file_is_used_where_it_was_found() {
     let link = p.app("src").join(spelled);
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&other, &link).unwrap();
+    let untouched = |claimed: &str| {
+        assert_eq!(std::fs::read_to_string(other.join("index.html")).unwrap(), page, "{claimed}");
+        assert!(!other.join(".git/info").exists(), "{claimed}");
+    };
     for claimed in [spelled, app.to_str().unwrap()] {
         put(&p.app("index.html"), &page);
         put(&p.app(".impeccable/live/roots.json"), &json!({ "version": 1, "appRoot": claimed, "repoRoot": claimed }).to_string());
         let out = p.cmd(&["live-inject", "--port", "8400"]).current_dir(p.app("src")).output().unwrap();
+        untouched(claimed);
         assert!(out.status.success(), "{claimed}: {}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(std::fs::read_to_string(other.join("index.html")).unwrap(), page, "{claimed}");
-        assert!(!other.join(".git/info").exists(), "{claimed}");
         assert!(std::fs::read_to_string(p.app("index.html")).unwrap().contains("impeccable-live-start"), "{claimed}");
     }
+    // The pointer of the repository names an app so too, and the checkout has a `roots.json` under that name.
+    let claimed = other.to_str().unwrap().trim_start_matches('/');
+    let text = json!({ "version": 1, "appRoot": claimed, "repoRoot": claimed }).to_string();
+    put(&p.tmp.join(claimed).join(".impeccable/live/roots.json"), &text);
+    put(&p.tmp.join(".impeccable/live/app-root.json"), &json!({ "version": 2, "appRoots": [{ "appRoot": claimed }] }).to_string());
+    let inject = || p.cmd(&["live-inject", "--port", "8400"]).current_dir(&p.tmp).output().unwrap();
+    inject();
+    untouched("by the pointer");
+    // Control: a pointer to the app is followed.
+    put(&p.app("index.html"), &page);
+    put(&p.tmp.join(".impeccable/live/app-root.json"), &json!({ "version": 2, "appRoots": [{ "appRoot": app }] }).to_string());
+    assert!(inject().status.success());
+    assert!(std::fs::read_to_string(p.app("index.html")).unwrap().contains("impeccable-live-start"));
 }
 
 /// impeccable#119: a checkout can commit the inject journal. It chose the file and the marker, and the start of live mode

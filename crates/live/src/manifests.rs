@@ -4,7 +4,7 @@
 //! read/write half).
 
 use crate::roots::find_git_root;
-use crate::source_search::may_search;
+use crate::svelte_component::is_git_name;
 use crate::util::{inside_or_equal, iso_now, json_pretty, jsp, read_json, write_state_file, Env};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -110,12 +110,12 @@ pub fn write_roots_manifest(manifest: &RootsManifest) -> String {
 
 /// JS: readManifestAt(appRoot): the roots.json in `appRoot`, trusted only
 /// when its `appRoot` resolves to that directory. impeccable#114: a checkout can commit the file, so it chooses no folder but
-/// one that `live` could have written: a repository around the app, and paths that lead into it, their links followed.
+/// one that `live` could have written: a repository around the app, and paths in it that no link leads out of it.
 pub fn read_manifest_at(app_root: &str, env: &Env) -> Option<RootsManifest> {
-    let raw = read_json(&roots_file_path(app_root))?;
-    let claimed = raw.get("appRoot")?.as_str()?;
-    // As the file spells it, `home/me/app` or `/home/me/app/link/..` can be another folder than the one that was compared.
+    // As a file spells it, `home/me/app` or `/home/me/app/link/..` can be another folder than the one that is compared.
     let app = jsp::resolve(app_root, &[]);
+    let raw = read_json(&roots_file_path(&app))?;
+    let claimed = raw.get("appRoot")?.as_str()?;
     if jsp::resolve(claimed, &[]) != app {
         return None;
     }
@@ -124,9 +124,15 @@ pub fn read_manifest_at(app_root: &str, env: &Env) -> Option<RootsManifest> {
     let named = jsp::resolve(&app, &[&manifest.repo_root]);
     let around = inside_or_equal(&app, &named) && find_git_root(&named, env).as_ref() == Some(&named);
     let repo = if around { named } else { find_git_root(&app, env).unwrap_or_else(|| app.clone()) };
+    // By its text first: on Windows, to ask the disk about `\\host\share` is to sign in there.
+    let real_repo = std::fs::canonicalize(&repo).ok();
+    let in_repo = |path: &str| {
+        let real = || std::fs::canonicalize(path).ok()?.strip_prefix(real_repo.as_ref()?).ok().map(|rel| rel.to_path_buf());
+        inside_or_equal(path, &repo) && real().is_some_and(|rel| !rel.components().any(|c| is_git_name(c.as_os_str())))
+    };
     for path in [&mut manifest.context_root, &mut manifest.product_path, &mut manifest.design_path] {
         let full = path.take().filter(|p| !p.is_empty()).map(|p| jsp::resolve(&app, &[&p]));
-        *path = full.filter(|p| may_search(p, &repo));
+        *path = full.filter(|p| in_repo(p));
     }
     manifest.session_root = jsp::join(&[&app, ".impeccable", "live"]);
     manifest.repo_root = repo;
