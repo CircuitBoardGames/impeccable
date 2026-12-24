@@ -454,7 +454,7 @@ fn mark_pseudo_rule(
                 let mn = js::math_min3(c.r, c.g, c.b);
                 if c.alpha_or_one() >= 0.1 && mx - mn >= 30.0 {
                     let ids: Vec<NodeId> = doc
-                        .query_selector_all(base_selector)
+                        .query_page_selector(base_selector)
                         .iter()
                         .map(|e| e.id())
                         .collect();
@@ -490,7 +490,7 @@ fn mark_pseudo_rule(
             if let Some(surf) = surf {
                 if surf.alpha_or_one() >= 0.9 && !GRADIENT_RE.is_match(&surf_raw) {
                     let ids: Vec<NodeId> = doc
-                        .query_selector_all(base_selector)
+                        .query_page_selector(base_selector)
                         .iter()
                         .map(|e| e.id())
                         .collect();
@@ -549,7 +549,7 @@ pub fn build_static_style_map(
                 };
                 let matched: Vec<NodeId> = match doc.compile(match_selector) {
                     Ok(_) => doc
-                        .query_selector_all(match_selector)
+                        .query_page_selector(match_selector)
                         .iter()
                         .map(|e| e.id())
                         .collect(),

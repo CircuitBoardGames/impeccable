@@ -1,5 +1,5 @@
 //! What recurses once for each level of a file must not end the process when the file is nested deep: `:has` in the page's own CSS
-//! (impeccable#153), and brackets in the CSS (impeccable#156).
+//! (impeccable#153), and brackets in the CSS (impeccable#156). Below them, files that kept the scan busy.
 
 use impeccable_html::{detect_html_source, DetectHtmlOptions};
 use std::path::Path;
@@ -129,4 +129,41 @@ fn a_file_of_nested_div_is_read_as_far_as_the_budget_goes() {
     assert!(found.iter().any(|finding| finding.antipattern == "low-contrast"), "the start is checked");
     let warnings = warnings.into_inner();
     assert!(warnings.len() == 1 && warnings[0].contains("only the start of the file was parsed"), "{warnings:?}");
+}
+
+/// impeccable#159: 350 bytes kept the scan busy for ever. The rules of that selector are lost, with a message, and no others.
+#[test]
+fn a_selector_that_takes_too_long_to_match_is_skipped() {
+    let warnings = std::cell::RefCell::new(Vec::new());
+    let warn = |m: &str| warnings.borrow_mut().push(m.to_string());
+    let options = DetectHtmlOptions { warn: Some(&warn), ..Default::default() };
+    let slow = format!("{}q i{} b", ":is(".repeat(60), ") i".repeat(60));
+    // The last one asks for some more than its free steps, so it needs what the slow one may not take.
+    let html = format!(
+        "<!doctype html><html><head><style>{slow}{{color:red}} {slow}{{margin:0}} :is(q i) i p,p{{color:#777777;background-color:#888888}}</style></head>\
+         <body>{}<p>some text that is long enough</p><b></b></body></html>",
+        "<i>".repeat(60)
+    );
+    let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &options);
+    assert!(found.iter().any(|finding| finding.antipattern == "low-contrast"), "the other rules are matched");
+    let warnings = warnings.into_inner();
+    assert!(warnings.len() == 1 && warnings[0].contains(" 1 CSS selector(s) of "), "given up once, not again for each rule: {warnings:?}");
+}
+
+/// impeccable#159: a rule has a finding for each of its animations, and all of them ask what the one selector matches.
+#[test]
+fn a_selector_is_matched_once_for_all_animations_of_its_rule() {
+    let warnings = std::cell::RefCell::new(Vec::new());
+    let warn = |m: &str| warnings.borrow_mut().push(m.to_string());
+    let options = DetectHtmlOptions { warn: Some(&warn), ..Default::default() };
+    let names: Vec<_> = (0..200).map(|i| format!("m{i}")).collect();
+    let frames: String = names.iter().map(|name| format!("@keyframes {name}{{to{{transform:translateX(-99%)}}}}")).collect();
+    // One match takes some millions of steps, 200 of them more than there are. No pseudo-class: those are taken out before the page is asked.
+    let html = format!(
+        "<!doctype html><html><head><style>{frames}b~i{{animation-name:{};animation-iteration-count:infinite}}</style></head><body>{}</body></html>",
+        names.join(","), "<i></i>".repeat(2_000)
+    );
+    let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &options);
+    assert_eq!(found.iter().filter(|finding| finding.antipattern == "marquee").count(), 200);
+    assert!(warnings.into_inner().is_empty());
 }

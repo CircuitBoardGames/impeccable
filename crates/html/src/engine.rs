@@ -34,6 +34,7 @@ use impeccable_core::inline_ignores::apply_inline_ignores;
 use impeccable_core::page::is_full_page;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// The design-system pieces of `detectHtml` (`design-system.mjs`), supplied
@@ -322,20 +323,18 @@ pub fn detect_html_source(
                     .collect()
             },
         );
+        // One list of selectors can have a finding for each of a thousand animations: it is matched once for them (impeccable#159).
+        let mut ignored: HashMap<(String, String), bool> = HashMap::new();
         for f in pattern_hits {
             if let Some(selector) = f.selector.as_deref() {
                 let stripped = PSEUDO_STRIP_RE.replace_all(selector, "");
                 let stripped = impeccable_core::js::trim(&stripped);
-                let matches = match doc.compile(stripped) {
-                    Ok(_) => Some(doc.query_selector_all(stripped)),
-                    Err(_) => None,
-                };
-                if let Some(matches) = matches {
-                    if !matches.is_empty()
-                        && matches.iter().all(|el| scoped_ignore_active(el, &f.id))
-                    {
-                        continue;
-                    }
+                let ignored = *ignored.entry((stripped.to_string(), f.id.clone())).or_insert_with(|| {
+                    let matches = if doc.compile(stripped).is_ok() { doc.query_page_selector(stripped) } else { Vec::new() };
+                    !matches.is_empty() && matches.iter().all(|el| scoped_ignore_active(el, &f.id))
+                });
+                if ignored {
+                    continue;
                 }
             }
             if let Some(mut item) = mk(&f.id, &f.snippet) {
@@ -388,6 +387,10 @@ pub fn detect_html_source(
     // Of the cascade, and of the scans of the text above.
     if let Some(warn) = options.warn.filter(|_| measures::refusals() > refusals_before) {
         warn(&measures::refusal_notice(fp));
+    }
+    let given_up = doc.given_up.borrow().len();
+    if let Some(warn) = options.warn.filter(|_| given_up > 0) {
+        warn(&format!("impeccable detect: {given_up} CSS selector(s) of {fp} take too long to match and were skipped with their rules, so a finding there can be missing or wrong\n"));
     }
 
     if options.inline_ignores_disabled {

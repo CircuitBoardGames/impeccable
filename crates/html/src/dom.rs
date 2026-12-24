@@ -35,7 +35,7 @@
 //!   ASCII case-insensitive on both sides so selectors agree, but
 //!   `tagName` reads lowercase as htmlparser2 (`lowerCaseTags`) reports it.
 
-use crate::select::{El, Selector, SelectorError};
+use crate::select::{El, Selector, SelectorError, MAX_WORK, WORK_A_BYTE};
 use ego_tree::{NodeId, NodeRef};
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::ParseOpts;
@@ -44,7 +44,7 @@ use impeccable_core::js;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use scraper::{Html, Node};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use crate::cascade::StyleValues;
@@ -61,6 +61,9 @@ pub struct StaticDocument {
     pseudo_surface: HashMap<NodeId, Rgba>,
     selector_cache: RefCell<HashMap<String, Result<Selector, SelectorError>>>,
     unsupported_selectors: RefCell<Vec<String>>,
+    /// The steps that the page's selectors have left, and those that were given up for want of them (impeccable#159).
+    work: Cell<u64>,
+    pub(crate) given_up: RefCell<HashSet<String>>,
     pub(crate) from_above: RefCell<crate::background::FromAbove>,
     /// What `closest` found, by selector: each element asks for the same few (impeccable#58).
     closest: RefCell<HashMap<String, HashMap<NodeId, Option<NodeId>>>>,
@@ -215,6 +218,8 @@ impl StaticDocument {
             pseudo_surface: HashMap::new(),
             selector_cache: RefCell::new(HashMap::new()),
             unsupported_selectors: RefCell::new(Vec::new()),
+            work: Cell::new(MAX_WORK),
+            given_up: RefCell::default(),
             from_above: RefCell::default(),
             closest: RefCell::default(),
         }
@@ -223,7 +228,7 @@ impl StaticDocument {
     /// Parse and wrap.
     pub fn parse(source: &str) -> Self {
         let (html, cut) = parse_html_within_budget(source);
-        StaticDocument { cut, ..Self::new(html) }
+        StaticDocument { cut, work: Cell::new(MAX_WORK + WORK_A_BYTE * source.len() as u64), ..Self::new(html) }
     }
 
     fn root(&self) -> NodeRef<'_, Node> {
@@ -266,52 +271,38 @@ impl StaticDocument {
     }
 
     /// css-select `selectAll(selector, nodes)`: every element among `nodes`
-    /// and their descendants (document order) matching `selector`.
-    fn select_all_in<'a>(
-        &'a self,
-        selector: &Selector,
-        roots: impl Iterator<Item = NodeRef<'a, Node>>,
-    ) -> Vec<StaticElement<'a>> {
-        let mut out = Vec::new();
-        for root in roots {
-            for n in root.descendants() {
-                if n.value().is_element() && selector.matches(&El(n)) {
-                    out.push(self.wrap(n));
-                }
-            }
-        }
-        out
+    /// and their descendants (document order) matching `selector`, or the first alone; none for an
+    /// unsupported selector. `None` if there is not enough `work` for it.
+    fn select_in<'a>(&'a self, selector: &str, roots: impl Iterator<Item = NodeRef<'a, Node>>, first: bool, work: Option<&Cell<u64>>) -> Option<Vec<StaticElement<'a>>> {
+        let Ok(compiled) = self.compile(selector) else {
+            return Some(Vec::new());
+        };
+        let elements = roots.flat_map(|root| root.descendants()).filter(|n| n.value().is_element()).map(El);
+        let found = compiled.query(elements, first, work)?;
+        Some(found.into_iter().map(|el| self.wrap(el.0)).collect())
     }
 
-    fn select_one_in<'a>(
-        &'a self,
-        selector: &Selector,
-        roots: impl Iterator<Item = NodeRef<'a, Node>>,
-    ) -> Option<StaticElement<'a>> {
-        for root in roots {
-            for n in root.descendants() {
-                if n.value().is_element() && selector.matches(&El(n)) {
-                    return Some(self.wrap(n));
-                }
-            }
+    /// What a selector of the page's own CSS matches: none if it takes too long, and it is not tried again. For the selectors of the
+    /// program there is no such limit, and what the page does to its own changes nothing for them. A rule pack has to ask this one too
+    /// for a selector that it has from the page.
+    pub fn query_page_selector(&self, selector: &str) -> Vec<StaticElement<'_>> {
+        if self.given_up.borrow().contains(selector) {
+            return Vec::new();
         }
-        None
+        self.select_in(selector, self.root().children(), false, Some(&self.work)).unwrap_or_else(|| {
+            self.given_up.borrow_mut().insert(selector.to_string());
+            Vec::new()
+        })
     }
 
     /// JS `document.querySelectorAll(selector)`: `[]` for an unsupported selector.
     pub fn query_selector_all(&self, selector: &str) -> Vec<StaticElement<'_>> {
-        match self.compile(selector) {
-            Ok(sel) => self.select_all_in(&sel, self.root().children()),
-            Err(_) => Vec::new(),
-        }
+        self.select_in(selector, self.root().children(), false, None).unwrap_or_default()
     }
 
     /// JS `document.querySelector(selector)`.
     pub fn query_selector(&self, selector: &str) -> Option<StaticElement<'_>> {
-        match self.compile(selector) {
-            Ok(sel) => self.select_one_in(&sel, self.root().children()),
-            Err(_) => None,
-        }
+        self.select_in(selector, self.root().children(), true, None)?.pop()
     }
 
     /// JS `document.documentElement`.
@@ -555,18 +546,12 @@ impl<'a> StaticElement<'a> {
 
     /// JS `el.querySelectorAll(selector)`: `[]` for an unsupported selector.
     pub fn query_selector_all(&self, selector: &str) -> Vec<StaticElement<'a>> {
-        match self.doc.compile(selector) {
-            Ok(sel) => self.doc.select_all_in(&sel, self.node.children()),
-            Err(_) => Vec::new(),
-        }
+        self.doc.select_in(selector, self.node.children(), false, None).unwrap_or_default()
     }
 
     /// JS `el.querySelector(selector)`.
     pub fn query_selector(&self, selector: &str) -> Option<StaticElement<'a>> {
-        match self.doc.compile(selector) {
-            Ok(sel) => self.doc.select_one_in(&sel, self.node.children()),
-            Err(_) => None,
-        }
+        self.doc.select_in(selector, self.node.children(), true, None)?.pop()
     }
 
     /// JS `closest(selector)`: self-or-ancestor walk over `tag`-typed nodes;
@@ -692,5 +677,26 @@ mod tests {
         assert_eq!(doc.query_selector_all("*").len(), 3 * max + 6);
         assert_eq!(doc.query_selector_all("*").iter().map(level).max(), Some(max));
         assert_eq!(doc.body().unwrap().text_content(), "beforeafteronetwothreefour");
+    }
+
+    /// impeccable#159: a page cannot take a selector from the program by spending the budget.
+    #[test]
+    fn a_selector_that_the_page_gives_up_still_works_for_the_program() {
+        let attributes: String = (0..8_000).map(|i| format!(" a{i}")).collect();
+        let doc = StaticDocument::parse(&format!("<html{attributes}><body><p aria-hidden=true><b>x</b></p></body></html>"));
+        let hidden = "[aria-hidden=\"true\"]";
+        assert_eq!((doc.query_page_selector(hidden).len(), doc.given_up.borrow().len()), (1, 0));
+        assert!(doc.work.get() > MAX_WORK + 3_000_000, "a long page has more");
+        doc.work.set(0);
+        for _ in 0..2 {
+            assert_eq!((doc.query_page_selector(hidden).len(), doc.given_up.borrow().len()), (0, 1));
+        }
+        assert!(doc.query_selector_all(hidden).len() == 1 && doc.query_selector(hidden).is_some());
+        let html = doc.document_element().unwrap();
+        assert!(html.query_selector_all(hidden).len() == 1 && html.query_selector(hidden).is_some());
+        assert!(doc.query_selector("b").unwrap().closest(hidden).is_some());
+        doc.work.set(MAX_WORK);
+        assert!(doc.query_page_selector(hidden).is_empty(), "it is not tried again");
+        assert_eq!(doc.query_page_selector("b").len(), 1);
     }
 }
