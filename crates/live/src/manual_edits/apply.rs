@@ -1905,11 +1905,11 @@ pub fn rollback_timed_out_reply(
     )
 }
 
-/// JS: cancelPendingEvents(pageUrl, reason)
+/// JS: cancelPendingEvents(pageUrl, reason), for a discard: the reason is `DISCARDED` for an event of an apply that it undid. There
+/// can be others of the same page.
 pub fn cancel_pending_events(
     st: &mut crate::server_state::ServerState,
     page_url: Option<&str>,
-    reason: &str,
 ) -> Vec<Value> {
     let cwd = st.cwd.clone();
     let env = st.env.clone();
@@ -1981,7 +1981,8 @@ pub fn cancel_pending_events(
         });
         canceled.retain(|(k, _)| *k != eid);
         canceled.push((eid.clone(), rec));
-        let _ = deferred.tx.send(Err(reason.to_string()));
+        let over = deferred.transaction.as_ref().is_some_and(|id| st.discarded_applies.contains(id));
+        let _ = deferred.tx.send(Err(if over { DISCARDED } else { "manual_edit_discard_incomplete" }.to_string()));
     }
     if !canceled.is_empty() {
         st.flush_pending_polls();

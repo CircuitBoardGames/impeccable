@@ -1189,6 +1189,12 @@ fn a_discard_that_cannot_write_leaves_the_copy() {
     late_answer("discard that cannot write");
 }
 
+/// Two tabs apply the same edit, and the discard undoes the second apply. The first one has to undo itself.
+#[test]
+fn a_discard_of_two_applies_leaves_nothing_of_the_first() {
+    late_answer("two applies");
+}
+
 /// The user tried again and it went well. The late answer to the first try took both edits out.
 #[test]
 fn a_late_answer_leaves_a_second_try_alone() {
@@ -1209,7 +1215,7 @@ fn late_answer(case: &str) {
     let edit = |id: &str, ops: &[Value]| json!({ "id": id, "pageUrl": "/", "ops": ops });
     let (one, two) = (op(1, "h1", "One", "Eins"), op(2, "p", "Two", "Zwei"));
     // An edit in two chunks fails as a whole. Of two edits the first can stay.
-    let whole = ["undone", "another apply", "discard", "second try"].contains(&case);
+    let whole = ["undone", "another apply", "discard", "second try", "two applies"].contains(&case);
     let entries = if whole { vec![edit("e1", &[one, two])] } else { vec![edit("e1", &[one]), edit("e2", &[two])] };
     let list = p.app(".impeccable/live/pending-manual-edits.json");
     put(&list, &json!({ "version": 1, "entries": entries }).to_string());
@@ -1239,19 +1245,35 @@ fn late_answer(case: &str) {
     assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
     let first = p.poll();
     assert_eq!((&first["type"], &first["chunk"]["total"]), (&json!("manual_edit_apply"), &json!(2)), "{first}");
-    // Not the text of the edit in one case, so that the apply needs a repair.
-    let half = page.replace("One", if ["decision", "discard in repair", "discard of a moved apply", "discard that cannot write"].contains(&case) { "Einz" } else { "Eins" });
-    write(&half);
-    let answer = reply(&first["id"], "e1");
-    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     let after = |earlier: &Value| {
         let next = (0..6).map(|_| p.poll()).find(|e| e["type"] == "manual_edit_apply" && e["id"] != earlier["id"]);
         next.unwrap_or_else(|| panic!("{case}: no event after {earlier}"))
     };
-    let mut second = after(&first);
+    let of_the_second = (case == "two applies").then(|| {
+        let answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1", &json!({}));
+        assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+        after(&first)
+    });
+    // Not the text of the edit in some cases, so that the apply needs a repair.
+    let half = page.replace("One", if ["decision", "discard in repair", "discard of a moved apply", "discard that cannot write"].contains(&case) { "Einz" } else { "Eins" });
+    write(&half);
+    let answer = reply(&first["id"], "e1");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let mut second = after(of_the_second.as_ref().unwrap_or(&first));
     assert_eq!(second["chunk"]["index"], json!(2), "{second}");
     // The agent is slow with the second one, and the apply ends without it.
     match case {
+        "two applies" => {
+            let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
+            assert!(answer.starts_with("HTTP/1.1 200") && answer.matches("\"entryCount\"").count() == 2, "{answer}");
+            for _ in 0..100 {
+                if on_disk() == page {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("{}", on_disk());
+        }
         "discard of a moved apply" | "discard that cannot write" => {
             let copies = || {
                 let names = std::fs::read_dir(p.app(".impeccable/live/cache")).into_iter().flatten().map(|e| e.unwrap().path());
@@ -1272,17 +1294,16 @@ fn late_answer(case: &str) {
                 put(&list, &json!({ "version": 1, "entries": [entries[0], entries[1], other] }).to_string());
                 let answer = p.request("POST", "/manual-edit-commit?pageUrl=/about&async=1", &json!({}));
                 assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
-                for _ in 0..200 {
-                    if copies() == 1 {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                assert_eq!(copies(), 1, "control");
+                // It ends before the discard, so that nothing of it comes after the last thing that the first one does.
+                let about = after(&second);
+                assert_eq!((copies(), &about["pageUrl"]), (1, &json!("/about")), "{about}");
+                let data = json!({ "status": "error", "appliedEntryIds": [], "failed": [{ "entryId": "e9", "reason": "no" }], "files": [], "notes": [] });
+                let answer = p.request("POST", "/poll", &json!({ "id": about["id"], "type": "done", "data": data }));
+                assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+                ended("manual_edit_commit_done");
             }
             let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
             assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"canceledApplyEvents\":[{"), "{answer}");
-            // The other apply runs out of time before that.
             ended("manual_edit_repair_needs_decision");
             assert_eq!((copies(), on_disk()), (1, half));
             return;

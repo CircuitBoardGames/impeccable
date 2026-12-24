@@ -2355,11 +2355,7 @@ fn handle_manual_edit_route(
             // Only then is the apply over. Else its commit goes on, and keeps the text from before for as long as it is needed.
             let undone = transaction_rollback.as_ref().filter(|r| r.get("skipped").is_none() && r["rollbackFailures"] == json!([]));
             st.discarded_applies.extend(undone.and_then(|r| r["id"].as_str()).map(String::from));
-            let canceled = manual_apply::cancel_pending_events(
-                &mut st,
-                page_url.as_deref(),
-                if undone.is_some() { manual_apply::DISCARDED } else { "manual_edit_discard_incomplete" },
-            );
+            let canceled = manual_apply::cancel_pending_events(&mut st, page_url.as_deref());
             let (total, per_page) = manual_buffer::count_by_page(&cwd, &env);
             let mut details = Map::new();
             details.insert(
