@@ -14,7 +14,7 @@ use crate::util::{exists, jsp, Env};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
-const ROLLBACK_EXTENSIONS: [&str; 23] = [
+pub(crate) const ROLLBACK_EXTENSIONS: [&str; 23] = [
     ".astro", ".cjs", ".css", ".eex", ".ex", ".heex", ".htm", ".html", ".js", ".json", ".jsx",
     ".md", ".mdx", ".mjs", ".scss", ".svelte", ".svg", ".ts", ".tsx", ".txt", ".vue", ".yaml",
     ".yml",

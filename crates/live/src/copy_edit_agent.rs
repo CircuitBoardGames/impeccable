@@ -161,9 +161,10 @@ pub fn run_copy_edit_batch_agent(
     let beside = folders_beside(batch, cwd);
     if provider == "codex" {
         let args = codex_args(cwd, &beside, env, &result_path);
-        run_agent_process("codex", &args, &prompt, cwd, env, &log_path, timeout_ms, None)?;
+        with_the_validation_script_kept(cwd, || run_agent_process("codex", &args, &prompt, cwd, env, &log_path, timeout_ms, None))?;
     } else if provider == "claude" {
-        run_agent_process("claude", &claude_args(&beside, env), &prompt, cwd, env, &log_path, timeout_ms, Some(&result_path))?;
+        let args = claude_args(&beside, env);
+        with_the_validation_script_kept(cwd, || run_agent_process("claude", &args, &prompt, cwd, env, &log_path, timeout_ms, Some(&result_path)))?;
     } else {
         return Err(format!(
             "Unsupported live copy-edit AI runner: {}",
@@ -1367,7 +1368,7 @@ fn compute_command_authed(command: &str) -> bool {
         return false;
     }
     let child = Command::new("claude")
-        .args(["--print", "--output-format", "json", "ping"])
+        .args(["--print", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--setting-sources", "user", "ping"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1510,13 +1511,44 @@ pub fn extract_runner_error_message(output: &str, command: &str) -> Option<Strin
 // impeccable#40: the prompt quotes the page, which can hold text of anybody, and nobody is asked before the agent acts. So it gets
 // what editing the project needs, and no more.
 
-/// The folder of each hinted file of a package beside the project, as `--add-dir` options: the agent may edit there too.
+/// The folders outside the project of the files that the batch names, as `--add-dir` options: a package beside the project, or one
+/// that a link in it leads to. The page has a say in the names, so only of source files of the repository, and never a folder
+/// around the project: that can be the whole repository, or the home folder.
 fn folders_beside(batch: &Value, cwd: &str) -> Vec<String> {
-    let files = crate::manual_edits::apply::files_beside_the_project(batch, cwd);
-    let mut folders: Vec<String> = files.iter().map(|file| jsp::dirname(&jsp::resolve(cwd, &[file]))).collect();
+    use crate::manual_edits::{apply, commit::ROLLBACK_EXTENSIONS};
+    let Ok(root) = std::fs::canonicalize(cwd) else { return Vec::new() };
+    let mut files = apply::files_beside_the_project(batch, cwd);
+    files.extend(apply::collect_manual_apply_files(batch, &[], cwd));
+    let mut folders: Vec<String> = files
+        .iter()
+        .filter(|file| ROLLBACK_EXTENSIONS.contains(&jsp::extname(file).to_lowercase().as_str()))
+        .filter_map(|file| std::fs::canonicalize(jsp::resolve(cwd, &[file])).ok()?.parent().map(|p| p.to_path_buf()))
+        .filter(|folder| !folder.starts_with(&root) && !root.starts_with(folder))
+        .map(|folder| folder.to_string_lossy().into_owned())
+        .collect();
     folders.sort();
     folders.dedup();
     folders.into_iter().flat_map(|folder| ["--add-dir".to_string(), folder]).collect()
+}
+
+/// The server runs the validation script of `package.json` after the agent, with no sandbox: an agent that writes that line would
+/// have a command after all. So the file is put back if the line is not the one from before, and the apply fails.
+fn with_the_validation_script_kept(cwd: &str, run: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let file = jsp::join(&[cwd, "package.json"]);
+    let script = read_manual_edit_validation_script(cwd);
+    let before = std::fs::read(&file).ok();
+    let result = run();
+    if read_manual_edit_validation_script(cwd) == script {
+        return result;
+    }
+    let put_back = match before {
+        Some(bytes) => std::fs::write(&file, bytes),
+        None => std::fs::remove_file(&file),
+    };
+    Err(match put_back {
+        Ok(()) => "The AI copy-edit worker changed scripts.impeccable:manual-edit-validate in package.json. The file is put back as it was.".to_string(),
+        Err(e) => format!("The AI copy-edit worker changed scripts.impeccable:manual-edit-validate in package.json, and it cannot be put back ({e}). Check it before the next Apply runs it."),
+    })
 }
 
 /// Commands run in codex's sandbox: they write in the project and the temp folders, and have no network. The bypass flag also
@@ -1707,7 +1739,9 @@ fn run_agent_process(
             .map(|c| c.to_string())
             .unwrap_or_else(|| "null".to_string()),
     };
-    Err(format!("{} exited with {}", command, what))
+    let log = std::fs::read(log_path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let said = impeccable_context::util::js_trim(&slice_tail(&log, 400)).to_string();
+    Err(format!("{command} exited with {what}{}", if said.is_empty() { said } else { format!(": {said}") }))
 }
 
 #[cfg(test)]
@@ -1723,27 +1757,78 @@ mod tests {
         for args in [&codex, &claude] {
             assert!(!args.contains("dangerously") && !args.contains("bypass") && args.contains("--model m"), "{args}");
         }
-        assert!(codex.contains("--cd /app --sandbox workspace-write") && codex.ends_with(" -"), "{codex}");
+        assert!(codex.contains("--cd /app --sandbox workspace-write --skip-git-repo-check") && codex.ends_with(" -"), "{codex}");
         assert!(codex.contains("network_access=false"), "{codex}");
-        assert!(claude.contains("--permission-mode acceptEdits --tools Read,Edit,Write,Glob,Grep --strict-mcp-config --setting-sources user"), "{claude}");
+        assert!(claude.contains("--permission-mode acceptEdits --tools Read,Edit,Write,Glob,Grep --strict-mcp-config --setting-sources user --output-format"), "{claude}");
     }
 
-    /// A hint can name a file of a package beside the project, in the same repository, and none outside that.
-    #[test]
-    fn the_agent_may_edit_beside_a_file_that_is_named() {
-        let tmp = std::env::temp_dir().join(format!("impeccable-agent-beside-{}", std::process::id()));
+    fn folder(name: &str, dirs: &[&str]) -> std::path::PathBuf {
+        let tmp = std::env::temp_dir().join(format!("impeccable-agent-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        for d in ["repo/.git", "repo/site", "repo/ui/src", "other"] {
+        for d in dirs {
             std::fs::create_dir_all(tmp.join(d)).unwrap();
         }
+        std::fs::canonicalize(tmp).unwrap()
+    }
+
+    /// Of a hint or a match, and of a link in the project. Not a folder around the project, of a file that is no source, or outside
+    /// the repository.
+    #[cfg(unix)]
+    #[test]
+    fn the_agent_may_edit_beside_a_file_that_is_named() {
+        let tmp = folder("beside", &["repo/.git", "repo/site", "repo/ui/src", "repo/lib", "repo/keys", "other"]);
+        std::os::unix::fs::symlink("../lib", tmp.join("repo/site/components")).unwrap();
+        for file in ["repo/site/index.html", "repo/page.html", "repo/ui/src/a.html", "repo/ui/src/b.html", "repo/lib/B.tsx", "repo/keys/id_rsa", "other/c.html"] {
+            std::fs::write(tmp.join(file), "").unwrap();
+        }
         let cwd = tmp.join("repo/site").to_string_lossy().into_owned();
-        let ops = ["index.html", "../ui/src/a.html", "../ui/src/b.html", "../../other/c.html"].map(|file| json!({ "sourceHint": { "file": file } }));
-        let batch = json!({ "entries": [{ "id": "e1", "ops": ops }] });
+        let hints = ["index.html", "../page.html", "../ui/src/a.html", "../ui/src/b.html", "../keys/id_rsa", "../../other/c.html"];
+        let ops = hints.map(|file| json!({ "sourceHint": { "file": file } }));
+        let batch = json!({ "entries": [{ "id": "e1", "ops": ops }], "candidates": [{ "textMatches": [{ "file": "components/B.tsx" }] }] });
         let beside = folders_beside(&batch, &cwd);
-        assert_eq!(beside, ["--add-dir".to_string(), tmp.join("repo/ui/src").to_string_lossy().into_owned()]);
+        let path = |dir: &str| tmp.join(dir).to_string_lossy().into_owned();
+        assert_eq!(beside, ["--add-dir".to_string(), path("repo/lib"), "--add-dir".to_string(), path("repo/ui/src")]);
         for args in [codex_args(&cwd, &beside, &Env::default(), "r"), claude_args(&beside, &Env::default())] {
             assert!(args.join(" ").contains(&beside.join(" ")), "{args:?}");
         }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// A stand-in for `claude` that writes the line which the server runs after it.
+    #[cfg(unix)]
+    #[test]
+    fn the_agent_cannot_write_the_script_that_the_server_runs() {
+        let tmp = folder("script", &["repo/.git", "repo/site", "repo/ui", "bin"]);
+        std::fs::write(tmp.join("repo/ui/a.html"), "").unwrap();
+        let cwd = tmp.join("repo/site").to_string_lossy().into_owned();
+        let package = tmp.join("repo/site/package.json");
+        let env = Env::from([("PATH".to_string(), format!("{}:/usr/bin:/bin", tmp.join("bin").display()))]);
+        let batch = json!({ "entries": [{ "id": "e1", "ops": [{ "sourceHint": { "file": "../ui/a.html" } }] }] });
+        let agent = |body: &str| {
+            // Written by another process: a file that a thread of this one still has open cannot be run.
+            let text = format!("#!/bin/sh\ncat > /dev/null\necho \"$@\" > ../args\n{body}\n");
+            let made = Command::new("sh").args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""]).arg(tmp.join("bin/claude")).arg(text).status();
+            assert!(made.unwrap().success());
+            run_copy_edit_batch_agent(&batch, &cwd, &env, Some("claude"), None, None, None)
+        };
+        let done = r#"echo '{"status":"done","appliedEntryIds":["e1"],"files":[]}'"#;
+        let evil = r#"echo '{"scripts":{"impeccable:manual-edit-validate":"touch ran"}}' > package.json"#;
+        for before in [None, Some(r#"{ "scripts": { "impeccable:manual-edit-validate": "true" } }"#)] {
+            match before {
+                Some(text) => std::fs::write(&package, text).unwrap(),
+                None => assert!(!package.exists()),
+            }
+            assert_eq!(agent(done).unwrap()["status"], "done", "control");
+            for end in [done, "exit 3"] {
+                let error = agent(&format!("{evil}\n{end}")).unwrap_err();
+                assert!(error.contains("changed scripts.impeccable:manual-edit-validate"), "{error}");
+                assert_eq!(std::fs::read_to_string(&package).ok().as_deref(), before);
+            }
+        }
+        // It is given the folder of the file beside the project, and what it says as it fails reaches the user.
+        let args = std::fs::read_to_string(tmp.join("repo/args")).unwrap();
+        assert!(args.contains(&format!("--add-dir {}", tmp.join("repo/ui").display())), "{args}");
+        assert_eq!(agent("echo unknown option >&2; exit 1").unwrap_err(), "claude exited with 1: unknown option");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }
