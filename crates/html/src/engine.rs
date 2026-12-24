@@ -27,6 +27,7 @@ use crate::page::{
 use crate::profile::{self, Meta, ProfileSink};
 use crate::quality::{check_element_quality, check_page_quality_from_doc, pf0};
 use impeccable_core::checks::html_patterns::{check_html_patterns, HtmlPatternCorpora};
+use impeccable_core::checks::measures;
 use impeccable_core::checks::rules::RuleHit;
 use impeccable_core::findings::{try_finding, Finding};
 use impeccable_core::inline_ignores::apply_inline_ignores;
@@ -207,6 +208,7 @@ pub fn detect_html_source(
         Meta::new("parse-html", "parse-document", fp),
         || StaticDocument::parse(html),
     );
+    let refusals_before = measures::refusals();
     let css_text = collect_static_css_text(&doc, &file_dir, profile, fp, options.warn);
     build_static_style_map(&mut doc, css_text.as_str(), profile, fp);
     let doc = doc;
@@ -376,6 +378,11 @@ pub fn detect_html_source(
             || pack.check_text(html, fp, &ext),
         );
         findings.extend(pack_findings);
+    }
+
+    // Of the cascade, and of the scans of the text above.
+    if let Some(warn) = options.warn.filter(|_| measures::refusals() > refusals_before) {
+        warn(&measures::refusal_notice(fp));
     }
 
     if options.inline_ignores_disabled {

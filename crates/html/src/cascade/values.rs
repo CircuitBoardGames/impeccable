@@ -275,7 +275,16 @@ pub fn normalize_static_css_value(
     parent_style: Option<&StyleValues>,
     current_style: Option<&StyleValues>,
 ) -> String {
-    let mut resolved = resolve_var_refs(js::trim(value), custom_props);
+    normalize_resolved_css_value(prop, resolve_var_refs(js::trim(value), custom_props), parent_style, current_style)
+}
+
+/// The same for a value whose `var()` references are resolved.
+pub fn normalize_resolved_css_value(
+    prop: &str,
+    mut resolved: String,
+    parent_style: Option<&StyleValues>,
+    current_style: Option<&StyleValues>,
+) -> String {
     if resolved == "inherit" {
         if let Some(v) = style_get(parent_style, prop) {
             if !v.is_empty() {

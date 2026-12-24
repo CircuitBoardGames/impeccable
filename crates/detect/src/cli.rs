@@ -4,6 +4,7 @@
 use std::io::Write;
 
 use impeccable_common::Io;
+use impeccable_core::checks::measures::{refusal_notice, refusals};
 use impeccable_core::findings::Finding;
 use impeccable_core::registry::{filter_by_scopes, rule_scopes};
 use serde_json::Value;
@@ -291,8 +292,13 @@ impl<'a> Ctx<'a> {
                 }));
             }
         };
-        Ok(detect_text(
-            &content,
+        Ok(self.scan_text(&content, file_path, options))
+    }
+
+    fn scan_text(&mut self, content: &str, file_path: &str, options: &ScanOptions) -> Vec<Finding> {
+        let refusals_before = refusals();
+        let findings = detect_text(
+            content,
             file_path,
             &TextOptions {
                 profile: options.profile.as_deref(),
@@ -300,7 +306,11 @@ impl<'a> Ctx<'a> {
                 inline_ignores: options.inline_ignores,
                 rule_pack: options.rule_pack,
             },
-        ))
+        );
+        if refusals() > refusals_before {
+            let _ = self.io.stderr.write_all(refusal_notice(file_path).as_bytes());
+        }
+        findings
     }
 
     fn handle_stdin(&mut self) -> Result<Vec<Finding>, EngineError> {
@@ -319,16 +329,7 @@ impl<'a> Ctx<'a> {
             }
         }
         let opts = self.scan_options_for(None);
-        Ok(detect_text(
-            &input,
-            "<stdin>",
-            &TextOptions {
-                profile: opts.profile.as_deref(),
-                design_system: opts.design_system.as_deref(),
-                inline_ignores: opts.inline_ignores,
-                rule_pack: opts.rule_pack,
-            },
-        ))
+        Ok(self.scan_text(&input, "<stdin>", &opts))
     }
 }
 

@@ -27,38 +27,9 @@ macro_rules! re {
     };
 }
 
-re!(
-    VAR_REF_RE,
-    format!(r"var\({WS}*(--[a-zA-Z0-9_-]+){WS}*(?:,{WS}*([^)]+))?\)")
-);
-
-/// JS: checks.mjs#resolveVarRefs (Section 4). Kept private to the CSS-text
-/// scanners; the measures module carries the public port.
+/// JS: checks.mjs#resolveVarRefs (Section 4), with the one budget that this scan of the text has.
 pub(crate) fn resolve_var_refs(raw: &str, custom_props: &CustomProps) -> String {
-    resolve_var_refs_depth(raw, custom_props, 0)
-}
-
-fn resolve_var_refs_depth(raw: &str, custom_props: &CustomProps, depth: u32) -> String {
-    if !raw.contains("var(") {
-        return raw.to_string();
-    }
-    if depth > 8 {
-        return raw.to_string();
-    }
-    VAR_REF_RE
-        .replace_all(raw, |m: &regex::Captures| {
-            let name = &m[1];
-            if let Some(v) = custom_props.get(name) {
-                return resolve_var_refs_depth(v, custom_props, depth + 1);
-            }
-            match m.get(2).map(|f| f.as_str()) {
-                Some(fallback) if !fallback.is_empty() => {
-                    resolve_var_refs_depth(js::trim(fallback), custom_props, depth + 1)
-                }
-                _ => m[0].to_string(),
-            }
-        })
-        .into_owned()
+    custom_props.resolve(raw)
 }
 
 // ─── cssTextHasDarkRootBg ───────────────────────────────────────────────────
@@ -340,6 +311,10 @@ pub fn scan_css_text_for_radial_halo(content: &str) -> Vec<IndexedHit> {
                 Some(e) => e,
                 None => break,
             };
+            // Gradients inside of gradients: each is read to its end.
+            if !custom_props.spend(end - open) {
+                break;
+            }
             let args = split_top_level_commas(&value[open + 1..end]);
             if args.len() < 2 {
                 continue;

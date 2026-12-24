@@ -8,10 +8,9 @@
 //! the static document never had, so in the static path they were dead
 //! (`customPropMap` is `null`, `overrides` is `null`).
 
-use super::checks_shim::CustomProps;
 use super::{
     apply_static_declaration, collect_static_css_rules, compare_static_priority,
-    is_static_inherited_prop, make_default_style, normalize_static_css_value,
+    is_static_inherited_prop, make_default_style, normalize_resolved_css_value,
     parse_static_style_attribute, static_default_style, CssRule, DeclMeta, SpecifiedDecl,
     SpecifiedStore, StyleValues, STATIC_DEFAULT_STYLE,
 };
@@ -19,7 +18,7 @@ use crate::dom::StaticDocument;
 use crate::profile::{self, Meta, ProfileSink};
 use ego_tree::NodeId;
 use impeccable_core::checks::css_scan::{collect_css_custom_props, css_length_to_px};
-use impeccable_core::checks::measures;
+use impeccable_core::checks::measures::{resolve_var_refs_within, Budget, Resolved, VarValue};
 use impeccable_core::color::parse_any_color;
 use impeccable_common::jsp;
 use impeccable_core::js;
@@ -330,8 +329,7 @@ static WS_SPLIT_RE: Lazy<Regex> =
 static GRADIENT_RE: Lazy<Regex> = Lazy::new(|| Regex::new("(?i)gradient").expect("GRADIENT_RE"));
 
 fn resolve_root(raw: &str, root: &impeccable_core::checks::css_scan::CustomProps) -> String {
-    let lookup = |name: &str| root.get(name).cloned();
-    measures::resolve_var_refs(raw, &lookup, 0)
+    root.resolve(raw)
 }
 
 /// The `::before` / `::after` rule pre-pass: mark base-selector matches whose
@@ -542,6 +540,30 @@ pub fn build_static_style_map(
     );
 }
 
+/// What one element declares of custom properties; `None` is one that is invalid. An element without any has the scope of its parent, so
+/// that nothing is copied for it.
+struct CustomScope {
+    node: NodeId,
+    own: HashMap<String, Option<Resolved>>,
+    parent: Option<usize>,
+}
+
+fn find_custom_prop<'a>(scopes: &'a [CustomScope], mut at: Option<usize>, name: &str, budget: &Budget) -> VarValue<'a> {
+    while let Some(scope) = at.map(|i| &scopes[i]) {
+        match scope.own.get(name) {
+            Some(Some(value)) => return VarValue::Is { text: value.text.as_str().into(), literal: value.literal },
+            Some(None) => return VarValue::Invalid,
+            // Each step up is paid for: a page can be deep, and a name long.
+            None if !budget.spend(1 + name.len() / 64) => return VarValue::Invalid,
+            None => at = scope.parent,
+        }
+    }
+    VarValue::Missing
+}
+
+/// A value longer than this is paid for at each element that inherits it.
+const SHORT_VALUE: usize = 256;
+
 /// The `computeNode` walk over every `tag`-typed element, root children
 /// first, parents before children (an explicit stack, so a deep DOM cannot
 /// overflow the call stack).
@@ -552,8 +574,12 @@ fn compute_styles(
     placeholder_specified: &SpecifiedStore<NodeId>,
 ) {
     let mut computed: HashMap<NodeId, Rc<StyleValues>> = HashMap::new();
-    let mut customs: HashMap<NodeId, Rc<CustomProps>> = HashMap::new();
-    let empty_custom: Rc<CustomProps> = Rc::new(CustomProps::new());
+    let mut customs: HashMap<NodeId, Option<usize>> = HashMap::new();
+    let mut scopes: Vec<CustomScope> = Vec::new();
+    // For the whole document. A value that it has no room for is invalid, which leaves the inherited or the initial one.
+    let budget = Budget::new(16 << 20);
+    // What came from a declaration or a `var()`, `own` bytes, is there or paid for already. An inherited value is one more copy.
+    let keeps = |value: &str, own: usize| value.len() <= SHORT_VALUE.max(own) || budget.spend(value.len());
     let empty_specified: IndexMap<String, SpecifiedDecl> = IndexMap::new();
 
     // (node, parent) in pre-order.
@@ -569,23 +595,29 @@ fn compute_styles(
 
     while let Some((node, parent)) = stack.pop() {
         let parent_style: Option<Rc<StyleValues>> = parent.and_then(|p| computed.get(&p).cloned());
-        let parent_custom: Rc<CustomProps> = parent
-            .and_then(|p| customs.get(&p).cloned())
-            .unwrap_or_else(|| empty_custom.clone());
+        let mut scope: Option<usize> = parent.and_then(|p| customs.get(&p).copied().flatten());
         let specified_map = specified.get(&node).unwrap_or(&empty_specified);
 
-        let mut custom_props: CustomProps = (*parent_custom).clone();
-        for (prop, decl) in specified_map {
-            if prop.starts_with("--") {
-                let resolved = super::checks_shim::resolve_var_refs(&decl.value, &custom_props);
-                custom_props.insert(prop.clone(), resolved);
+        for (prop, decl) in specified_map.iter().filter(|(prop, _)| prop.starts_with("--")) {
+            // The first one that it declares opens a scope of its own, and each sees those before it.
+            if scope.is_none_or(|i| scopes[i].node != node) {
+                scopes.push(CustomScope { node, own: HashMap::new(), parent: scope });
+                scope = Some(scopes.len() - 1);
+            }
+            let resolved = resolve_var_refs_within(&decl.value, &|name| find_custom_prop(&scopes, scope, name, &budget), &budget);
+            if let Some(own) = scope.map(|i| &mut scopes[i].own) {
+                own.insert(prop.clone(), resolved);
             }
         }
+        let resolve = |value: &str| {
+            let lookup = |name: &str| find_custom_prop(&scopes, scope, name, &budget);
+            resolve_var_refs_within(js::trim(value), &lookup, &budget).map(|value| value.text)
+        };
 
         let mut values: StyleValues = make_default_style();
         for (prop, default) in STATIC_DEFAULT_STYLE {
             let inherited = if is_static_inherited_prop(prop) {
-                parent_style.as_ref().and_then(|ps| ps.get(*prop)).cloned()
+                parent_style.as_ref().and_then(|ps| ps.get(*prop)).filter(|value| keeps(value, 0)).cloned()
             } else {
                 None
             };
@@ -598,14 +630,14 @@ fn compute_styles(
             if prop.starts_with("--") {
                 continue;
             }
-            let next = normalize_static_css_value(
-                prop,
-                &decl.value,
-                &custom_props,
-                parent_style.as_deref(),
-                Some(&values),
-            );
-            values.insert(prop.clone(), next);
+            let Some(resolved) = resolve(&decl.value) else {
+                continue;
+            };
+            let own = resolved.len();
+            let next = normalize_resolved_css_value(prop, resolved, parent_style.as_deref(), Some(&values));
+            if keeps(&next, own) {
+                values.insert(prop.clone(), next);
+            }
         }
 
         // Hover pass: color / backgroundColor only.
@@ -619,14 +651,12 @@ fn compute_styles(
                 if !compare_static_priority(resting, &hover_decl.meta) {
                     continue;
                 }
-                let next = normalize_static_css_value(
-                    prop,
-                    &hover_decl.value,
-                    &custom_props,
-                    parent_style.as_deref(),
-                    Some(&values),
-                );
-                if values.get(prop).map(|s| s.as_str()) == Some(next.as_str()) {
+                let Some(resolved) = resolve(&hover_decl.value) else {
+                    continue;
+                };
+                let own = resolved.len();
+                let next = normalize_resolved_css_value(prop, resolved, parent_style.as_deref(), Some(&values));
+                if values.get(prop).map(|s| s.as_str()) == Some(next.as_str()) || !keeps(&next, own) {
                     continue;
                 }
                 let hv = hover_values.get_or_insert_with(|| values.clone());
@@ -638,23 +668,20 @@ fn compute_styles(
         }
 
         if let Some(ph_map) = placeholder_specified.get(&node) {
-            if let Some(color_decl) = ph_map.get("color") {
-                let next = normalize_static_css_value(
-                    "color",
-                    &color_decl.value,
-                    &custom_props,
-                    Some(&values),
-                    Some(&values),
-                );
-                let mut ph_style = StyleValues::default();
-                ph_style.insert("color".to_string(), next);
-                placeholder_out.push((node, ph_style));
+            if let Some(resolved) = ph_map.get("color").and_then(|decl| resolve(&decl.value)) {
+                let own = resolved.len();
+                let next = normalize_resolved_css_value("color", resolved, Some(&values), Some(&values));
+                if keeps(&next, own) {
+                    let mut ph_style = StyleValues::default();
+                    ph_style.insert("color".to_string(), next);
+                    placeholder_out.push((node, ph_style));
+                }
             }
         }
 
         let style_rc = Rc::new(values);
         computed.insert(node, style_rc);
-        customs.insert(node, Rc::new(custom_props));
+        customs.insert(node, scope);
 
         if let Some(el) = doc.element(node) {
             let children = el.children();

@@ -65,29 +65,24 @@ pub fn retreat_utf16(s: &str, byte_idx: usize, units: usize) -> usize {
     pos
 }
 
-/// JS `value.split(/,(?![^(]*\))/)`: split on commas that are not followed
+/// JS `value.split(/,(?![^(]*\))/)`, and `/,(?![^()]*\))/`, which is the same: split on commas that are not followed
 /// by a `)` before the next `(` (i.e. commas outside parentheses, judged by
 /// the lookahead alone, exactly as the JS regex does).
 pub fn split_commas_outside_parens(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0usize;
+    // Where the next parenthesis is. It is kept, so that many commas before one do not each look for it.
+    let mut paren = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         if b != b',' {
             continue;
         }
         // Lookahead `[^(]*\)`: is there a `)` before any `(` after the comma?
-        let mut closes_first = false;
-        for &c in &bytes[i + 1..] {
-            if c == b'(' {
-                break;
-            }
-            if c == b')' {
-                closes_first = true;
-                break;
-            }
+        if paren <= i {
+            paren = i + 1 + bytes[i + 1..].iter().take_while(|c| !matches!(c, b'(' | b')')).count();
         }
-        if closes_first {
+        if bytes.get(paren) == Some(&b')') {
             continue;
         }
         parts.push(&s[start..i]);
@@ -226,6 +221,14 @@ mod tests {
         );
         assert_eq!(split_commas_outside_parens(""), vec![""]);
         assert_eq!(split_commas_outside_parens("a,b,"), vec!["a", "b", ""]);
+        assert_eq!(split_commas_outside_parens("a,(b,c),d),e"), vec!["a", "(b,c),d)", "e"]);
+        assert_eq!(split_commas_outside_parens(",(,),"), vec!["", "(,)", ""]);
+        assert_eq!(
+            split_commas_outside_parens("0 1px 2px rgba(0,0,0,0.3), 0 0 30px hsl(1, 2%, 3%)"),
+            vec!["0 1px 2px rgba(0,0,0,0.3)", " 0 0 30px hsl(1, 2%, 3%)"]
+        );
+        // One look for each comma takes minutes here.
+        assert_eq!(split_commas_outside_parens(&",".repeat(1 << 20)).len(), (1 << 20) + 1);
         assert_eq!(split_ws("a  b"), vec!["a", "b"]);
         assert_eq!(split_ws(" a b "), vec!["", "a", "b", ""]);
         assert_eq!(split_ws(""), vec![""]);

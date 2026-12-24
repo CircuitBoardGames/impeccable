@@ -2,6 +2,7 @@
 //! utilities that read raw CSS (no DOM), plus the finding shapes the scanners
 //! return. The scanners themselves live in `impeccable-core`.
 
+use crate::css::measures::{resolve_var_refs_within, Budget, VarValue};
 use crate::js::{self, ci, math_max, math_min, parse_float, WS, WS_CHARS};
 use crate::js_ext_a::{
     is_word_byte, last_index_of_byte, split_commas_outside_parens, split_ws, JsMap,
@@ -10,6 +11,7 @@ use crate::rules::types::{ANY, B};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
@@ -17,8 +19,33 @@ macro_rules! re {
     };
 }
 
-/// A CSS custom-property map (`--name` -> raw value), first declaration wins.
-pub type CustomProps = JsMap<String>;
+/// The custom properties of one stylesheet text (`--name` -> raw value), first declaration wins, with the budget for all `var()`
+/// references that are resolved with them.
+#[derive(Debug, Clone)]
+pub struct CustomProps {
+    values: HashMap<String, String>,
+    /// In the order of the text.
+    names: Vec<String>,
+    budget: Budget,
+}
+
+impl CustomProps {
+    pub fn get(&self, name: &str) -> Option<&String> {
+        self.values.get(name)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.names.iter().map(|name| (name, &self.values[name]))
+    }
+    /// `raw` with its `var()` references resolved. Empty where that is no valid value, see `resolve_var_refs_within`.
+    pub fn resolve(&self, raw: &str) -> String {
+        let lookup = |name: &str| self.get(name).map_or(VarValue::Missing, |v| VarValue::declared(v.as_str()));
+        resolve_var_refs_within(raw, &lookup, &self.budget).map(|value| value.text).unwrap_or_default()
+    }
+    /// Pays for work with what `resolve` gave, where that work can be more than one pass over it.
+    pub fn spend(&self, bytes: usize) -> bool {
+        self.budget.spend(bytes)
+    }
+}
 
 /// A declaration block map (`prop` -> value), last declaration wins.
 pub type DeclMap = JsMap<String>;
@@ -54,14 +81,15 @@ re!(
 
 /// JS: checks.mjs#collectCssCustomProps
 pub fn collect_css_custom_props(content: &str) -> CustomProps {
-    let mut map = JsMap::new();
+    let mut props = CustomProps { values: HashMap::new(), names: Vec::new(), budget: Budget::new(4 << 20) };
     for m in CUSTOM_PROP_RE.captures_iter(content) {
         let name = &m[1];
-        if !map.has(name) {
-            map.set(name, js::trim(&m[2]).to_string());
+        if !props.values.contains_key(name) {
+            props.values.insert(name.to_string(), js::trim(&m[2]).to_string());
+            props.names.push(name.to_string());
         }
     }
-    map
+    props
 }
 
 // ─── enclosingCssSelector ───────────────────────────────────────────────────

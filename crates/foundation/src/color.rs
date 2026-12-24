@@ -288,10 +288,13 @@ pub fn parse_gradient_colors(bg_image: Option<&str>) -> Vec<Rgba> {
             colors.push(c);
         }
     }
+    // Both are in the order of the text, so each span is passed once (impeccable#74).
+    let mut spans = token_spans.into_iter().peekable();
     for m in HEX_IN_GRADIENT.captures_iter(bg) {
         // Nested hex inside color-mix is an ingredient, not a stop (issue #578).
         let idx = m.get(0).unwrap().start();
-        if token_spans.iter().any(|&(s, e)| idx >= s && idx < e) {
+        while spans.next_if(|&(_, e)| e <= idx).is_some() {}
+        if spans.peek().is_some_and(|&(s, _)| idx >= s) {
             continue;
         }
         let h = m.get(1).unwrap().as_str();
@@ -675,7 +678,7 @@ fn parse_mix_component(component: &str, nesting: u32) -> Option<MixComponent> {
 /// parse_mix_component -> parse_any_color is one stack cycle per level, and a stack overflow in the native
 /// binary is an uncatchable abort of the whole scan (impeccable#34); JS throws a catchable RangeError there.
 /// Past this the value is not a colour we read, like any other unparseable value. Matches the cap on
-/// resolve_var_refs_depth (crates/core/src/checks/css_scan.rs).
+/// `resolve_var_refs` (css/measures.rs).
 const MAX_COLOR_MIX_DEPTH: u32 = 8;
 
 /// JS `parseColorMix(str)`.
@@ -1061,6 +1064,20 @@ pub fn is_no_paint_color_value(value: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gradient_has_each_hex_outside_of_a_function() {
+        let got = parse_gradient_colors(Some(
+            "linear-gradient(#010203, rgb(4, 0, 0), color-mix(in srgb, #141414, #1e1e1e), #070707 1%, rgba(8, 0, 0, 1)#090909)",
+        ));
+        let mut reds: Vec<f64> = got.iter().map(|c| c.r).collect();
+        reds.sort_by(f64::total_cmp);
+        // Those inside of color-mix() are not stops, their mixture is. Those before, between and after the functions are.
+        assert_eq!(reds, [1.0, 4.0, 7.0, 8.0, 9.0, 25.0]);
+        // Each hex against each function takes minutes here (impeccable#74).
+        let many = format!("linear-gradient({}{})", "rgb(1, 1, 1) ".repeat(150_000), "#020202 ".repeat(150_000));
+        assert_eq!(parse_gradient_colors(Some(&many)).len(), 300_000);
+    }
 
     #[test]
     fn regexes_compile() {
