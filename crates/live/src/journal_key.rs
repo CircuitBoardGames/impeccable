@@ -369,6 +369,23 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_known_by_its_inode_and_the_time_it_was_made() {
+        let home = Home::new("the-file");
+        let [file, other] = ["a", "b"].map(|name| home.0.join(name));
+        std::fs::write(&file, "x").unwrap();
+        std::fs::write(&other, "x").unwrap();
+        let of = number(&file).unwrap();
+        // Where the file system does not tell the time, no number is good.
+        assert_eq!(is_the_file(&file, &of), cfg!(unix) && of.contains('.'));
+        assert!(!is_the_file(&other, &of), "another file");
+        for guess in [of.split('.').next().unwrap(), "", ".", "0"] {
+            assert!(!is_the_file(&file, guess), "{guess:?}");
+        }
+        std::fs::rename(&file, home.0.join("c")).unwrap();
+        assert_eq!(is_the_file(&home.0.join("c"), &of), cfg!(unix) && of.contains('.'), "renamed");
+    }
+
+    #[test]
     fn a_line_is_good_only_as_it_was_written() {
         let (home, other) = (Home::new("line"), Home::new("line-other"));
         let ours = Signer::new("/project", &home.env(), true);

@@ -1753,7 +1753,8 @@ fn a_server_record_of_the_checkout_is_not_used() {
             let out = p.run(args);
             assert!(!String::from_utf8_lossy(&out.stdout).contains("of the checkout"), "{args:?} {text}");
             assert_eq!(asked.load(Ordering::SeqCst), 0, "{args:?} {text}");
-            assert!(args[0] != "live-poll" || String::from_utf8_lossy(&out.stderr).contains("so it was not used"), "{text}");
+            let said = String::from_utf8_lossy(if args[0] == "live-poll" { &out.stderr } else { &out.stdout }).contains("so it was not used");
+            assert_eq!(said, args[0] == "live-poll" || args[0] == "live-server", "{args:?} {text}");
             assert_eq!(std::fs::read_to_string(&record).unwrap(), text, "{args:?} leaves it: another version's server can have written it");
         }
         let boot = p.json(&["live", "--allow-missing-context"]);
@@ -1762,8 +1763,15 @@ fn a_server_record_of_the_checkout_is_not_used() {
             // The process can be a server of an older version, which takes the record of a second one with it when it ends.
             assert!(boot["error"] == json!("server_record_not_ours") && boot["hint"].as_str().is_some_and(|hint| hint.contains("Ask the user")), "{boot}");
             for args in [&["live-server"][..], &["live-server", "--background"]] {
-                let out = p.run(args);
-                assert!(out.status.code() == Some(1) && String::from_utf8_lossy(&out.stderr).contains("no other server can start"), "{args:?} {text}");
+                // One that starts after all would not end by itself.
+                let mut child = p.cmd(args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+                let ended = (0..400).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    child.try_wait().unwrap().is_some()
+                });
+                let _ = child.kill();
+                let out = child.wait_with_output().unwrap();
+                assert!(ended && out.status.code() == Some(1) && String::from_utf8_lossy(&out.stderr).contains("no other server can start"), "{args:?} {text}");
             }
             assert_eq!(after, text);
         } else {

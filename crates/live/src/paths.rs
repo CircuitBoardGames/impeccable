@@ -124,9 +124,10 @@ fn own_record(file: &str, project: &str, env: &Env) -> Option<Value> {
     let text = crate::util::safe_read(file)?;
     let mut record: Value = serde_json::from_str(&text).ok()?;
     let the_file = record["file"].as_str().is_some_and(|of| is_the_file(std::path::Path::new(file), of));
-    let signer = Signer::new(project, env, false);
     // Windows has no such number. With no place for a key either (a home folder that is a repository), nothing tells one record
-    // from another, and to refuse them all is to have no live mode there.
+    // from another, and to refuse them all is to have no live mode there. Whether there is a place is known only by making the
+    // key: before the first start there is none, and a record that is there then is not live mode's.
+    let signer = Signer::new(project, env, cfg!(not(unix)));
     let cannot_tell = cfg!(not(unix)) && signer.keeps_nothing();
     if !the_file && !cannot_tell && signer.checked_line(RECORD, &text).is_none() {
         return None;
@@ -181,7 +182,7 @@ pub fn unused_record(cwd: &str, env: &Env) -> Option<UnusedRecord> {
     let running = ServerInfo::from_value(&read_json(&path)?).pid.is_some_and(pid_reachable);
     let shown = crate::instructions::one_line(&path);
     let note = if running {
-        format!("{shown} names a process that runs, but this version of live mode did not write it on this machine, so it was not used, and no other server can start. Ask the user. If a live server of an older version still runs for this project, they should end it, which removes the file. If not, the file came with the project or was left behind, and can be deleted. Then start live mode again.")
+        format!("{shown} names a process that runs, but this version of live mode did not write it on this machine, so it was not used, and no other server can start. Ask the user. If they started a live server for this project with an older version and it still runs, they should end it where they started it, which removes the file. If they know of none, the file came with the project or was left behind: delete the file, and leave the process that it names alone, which can be any. Then start live mode again.")
     } else {
         format!("{shown} was not written by live mode on this machine, so it was not used. It came with the project or was left behind.")
     };

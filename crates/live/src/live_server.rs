@@ -481,7 +481,12 @@ fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
     };
     match stopped {
         Some(port) => println(io, &format!("Stopped live server on port {}.", port)),
-        None => println(io, "No running live server found."),
+        None => {
+            println(io, "No running live server found.");
+            if let Some(unused) = crate::paths::unused_record(cwd, &env) {
+                println(io, &unused.note);
+            }
+        }
     }
     if !keep_inject {
         // JS: execFileSync(node, [live-inject.mjs, '--remove'], { cwd })
