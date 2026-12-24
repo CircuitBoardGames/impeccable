@@ -1413,7 +1413,7 @@ Schema (`validateConfig`, error messages verbatim):
 #### 3. server.json / token / port handshake
 
 - Server picks port: `--port=N` or first free port from 8400 upward (bind 127.0.0.1). Token = `randomUUID()`.
-- Written on listen: `.impeccable/live/server.json` = `{"pid","port","token"}`.
+- Written on listen: `.impeccable/live/server.json` = `{"pid","port","token","mac"}`.
 - `readLiveServerInfo(cwd)`: tries primary then legacy `.impeccable-live.json`; if `pid` recorded and `process.kill(pid,0)` throws ESRCH → unlink that file and continue; EPERM counts as alive. Returns `{info, path}` or null.
 - Browser gets the token from the injected `<script src="http://localhost:PORT/live.js?token=TOKEN">`; server prepends to /live.js body: `window.__IMPECCABLE_TOKEN__='…'; window.__IMPECCABLE_PORT__=N; window.__IMPECCABLE_LIVE_BAR_HIDDEN__=true` (only while the helper's `hideLiveBar` preference is set, so the overlay mounts its global bar hidden instead of drawing it and hiding it on `connected`; a plain helper's script carries no such line) `; window.__IMPECCABLE_APP_ROOT__=<json abs appRoot>; window.__IMPECCABLE_COMMAND_PREFIX__="/"; window.__IMPECCABLE_VOCAB__=[…LIVE_COMMANDS]; window.__IMPECCABLE_LIVE_UI_SURFACES__=[…]; window.__IMPECCABLE_LIVE_MOUNT_CONTRACT__=["root","transport","state","actions"];` followed by, in order, `// --- impeccable live script part: session-state (live-browser-session.js) ---`, `dom-helpers (live-browser-dom.js)`, `browser-ui (live-browser.js)` each preceded by that comment line. Parts are re-read from disk on every request.
 - Browser sends the token BOTH as `?token=` query (authorizes CORS preflight) and in JSON body `token` for POSTs.

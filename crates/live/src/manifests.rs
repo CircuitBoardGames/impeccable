@@ -108,11 +108,12 @@ pub fn write_roots_manifest(manifest: &RootsManifest) -> String {
     file
 }
 
-/// Whether `path` is in the repository at `repo`, its links followed, and not in its `.git`. By its text first: on Windows, to
-/// ask the disk about `\\host\share` is to sign in there.
+/// Whether `path` is in the repository at `repo`, both with their links followed, and not in its `.git`. A share is not asked
+/// for, unless the repository is on one: on Windows, to ask the disk about `\\host\share` is to sign in there.
 pub fn in_repo(path: &str, repo: &str) -> bool {
     let real = || std::fs::canonicalize(path).ok()?.strip_prefix(std::fs::canonicalize(repo).ok()?).ok().map(|rel| rel.to_path_buf());
-    inside_or_equal(path, repo) && real().is_some_and(|rel| !rel.components().any(|c| is_git_name(c.as_os_str())))
+    let on_share = |p: &str| p.len() > 1 && p.bytes().take(2).all(|b| matches!(b, b'/' | b'\\'));
+    (!on_share(path) || on_share(repo)) && real().is_some_and(|rel| !rel.components().any(|c| is_git_name(c.as_os_str())))
 }
 
 /// JS: readManifestAt(appRoot): the roots.json in `appRoot`, trusted only

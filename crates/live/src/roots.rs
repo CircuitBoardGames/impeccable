@@ -368,9 +368,11 @@ pub fn resolve_live_roots(
         if let Some(git_root) = find_git_root(&abs_cwd, &env) {
             let candidates: Vec<RootsManifest> = read_pointer_entries(&git_root)
                 .iter()
-                // A checkout can commit the pointer too (impeccable#113).
-                .filter(|e| in_repo(&e.app_root, &git_root))
-                .filter_map(|e| read_manifest_at(&e.app_root, &env))
+                // A checkout can commit the pointer too (impeccable#113). What is asked about is the path that is used:
+                // `/repo/link/../app` and `repo/app` are others for the disk.
+                .map(|e| jsp::resolve(&e.app_root, &[]))
+                .filter(|app| in_repo(app, &git_root))
+                .filter_map(|app| read_manifest_at(&app, &env))
                 .collect();
             if !candidates.is_empty() {
                 let live_apps: Vec<RootsManifest> = candidates

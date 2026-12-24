@@ -1786,6 +1786,25 @@ fn a_server_record_of_the_checkout_chooses_no_app() {
     roots(&other, &linked);
     points(&[&linked, &third]);
     assert_eq!(chosen(&p), (third.clone(), false), "another project through a link");
+    // For the disk both are folders in the repository, but live mode would use the link.
+    std::os::unix::fs::symlink(third.join(".impeccable"), p.tmp.join("deep")).unwrap();
+    let dots = p.tmp.join("deep/../linked");
+    std::fs::create_dir_all(third.join("linked")).unwrap();
+    let bare = PathBuf::from(linked.to_str().unwrap().trim_start_matches('/'));
+    std::fs::create_dir_all(p.tmp.join(&bare)).unwrap();
+    for named in [&dots, &bare] {
+        points(&[named, &third]);
+        assert_eq!(chosen(&p), (third.clone(), false), "{}", named.display());
+    }
+    // Control: the repository under another name that the user has for it.
+    let alias = p.tmp.with_extension("alias");
+    let _ = std::fs::remove_file(&alias);
+    std::os::unix::fs::symlink(&p.tmp, &alias).unwrap();
+    roots(&first, &alias.join("first"));
+    points(&[&alias.join("first")]);
+    let by_alias = chosen(&p);
+    let _ = std::fs::remove_file(&alias);
+    assert_eq!(by_alias, (alias.join("first"), false), "the user's own link to the repository");
     let _ = std::fs::remove_dir_all(&other);
 }
 
