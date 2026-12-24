@@ -1737,8 +1737,9 @@ fn an_adapter_touches_no_file_outside_the_project() {
     };
     let (layout, live_root) = ("src/routes/+layout.svelte", "src/lib/impeccable/ImpeccableLiveRoot.svelte");
     let (plugin, route, mount) = ("plugins/impeccable-live.client.ts", "src/routes/__root.tsx", "src/impeccable/ImpeccableLiveRoot.tsx");
-    // The adapter, what is a link, the file that is then refused, and whether live mode makes that file.
-    let cases: [(&str, &dyn Fn(&Project), &str, &str, bool); 9] = [
+    // The adapter, its project, what is a link, the file that is then refused, and whether live mode makes that file.
+    type Case<'a> = (&'a str, &'a dyn Fn(&Project), &'a str, &'a str, bool);
+    let cases: [Case; 9] = [
         ("sveltekit", &sveltekit, layout, layout, false),
         ("sveltekit", &sveltekit, "src/routes", layout, false),
         ("sveltekit", &sveltekit, "src/lib", live_root, true),
