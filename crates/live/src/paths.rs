@@ -124,7 +124,11 @@ fn own_record(file: &str, project: &str, env: &Env) -> Option<Value> {
     let text = crate::util::safe_read(file)?;
     let mut record: Value = serde_json::from_str(&text).ok()?;
     let the_file = record["file"].as_str().is_some_and(|of| is_the_file(std::path::Path::new(file), of));
-    if !the_file && Signer::new(project, env, false).checked_line(RECORD, &text).is_none() {
+    let signer = Signer::new(project, env, false);
+    // Windows has no such number. With no place for a key either (a home folder that is a repository), nothing tells one record
+    // from another, and to refuse them all is to have no live mode there.
+    let cannot_tell = cfg!(not(unix)) && signer.keeps_nothing();
+    if !the_file && !cannot_tell && signer.checked_line(RECORD, &text).is_none() {
         return None;
     }
     // Nobody else needs them, and `--background` prints the record.
@@ -159,12 +163,29 @@ pub fn read_live_server_info(cwd: &str, env: &Env) -> Option<(ServerInfo, String
     None
 }
 
-/// What to say of a record that `read_live_server_info` skipped. It names no process: a checkout can have written it.
-pub fn unused_record_note(cwd: &str, env: &Env) -> Option<String> {
-    let file = live_server_path(cwd, env);
-    (exists(&file) && read_live_server_info(cwd, env).is_none() && exists(&file)).then(|| {
-        format!("{} was not written by this version of live mode on this machine, so it was not used. A live server that an older version started is one such case: ask the user to end it, and to load the page again after a new start.", crate::instructions::one_line(&file))
-    })
+/// A record that `read_live_server_info` skipped.
+pub struct UnusedRecord {
+    pub path: String,
+    /// Whether the process it names runs. It can be a live server of an older version, and that one deletes `server.json`
+    /// when it ends, whoever wrote it: a second server would be lost with it.
+    pub running: bool,
+    pub note: String,
+}
+
+/// The one in the place of `server.json`. The note names no process to end: a checkout can have written the file.
+pub fn unused_record(cwd: &str, env: &Env) -> Option<UnusedRecord> {
+    let path = live_server_path(cwd, env);
+    if read_live_server_info(cwd, env).is_some() {
+        return None;
+    }
+    let running = ServerInfo::from_value(&read_json(&path)?).pid.is_some_and(pid_reachable);
+    let shown = crate::instructions::one_line(&path);
+    let note = if running {
+        format!("{shown} names a process that runs, but this version of live mode did not write it on this machine, so it was not used, and no other server can start. Ask the user. If a live server of an older version still runs for this project, they should end it, which removes the file. If not, the file came with the project or was left behind, and can be deleted. Then start live mode again.")
+    } else {
+        format!("{shown} was not written by live mode on this machine, so it was not used. It came with the project or was left behind.")
+    };
+    Some(UnusedRecord { path, running, note })
 }
 
 /// JS: writeLiveServerInfo(cwd, info)

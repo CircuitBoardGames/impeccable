@@ -1756,14 +1756,30 @@ fn a_server_record_of_the_checkout_is_not_used() {
             assert!(args[0] != "live-poll" || String::from_utf8_lossy(&out.stderr).contains("so it was not used"), "{text}");
             assert_eq!(std::fs::read_to_string(&record).unwrap(), text, "{args:?} leaves it: another version's server can have written it");
         }
-        // `live` starts a server of its own, and says so.
         let boot = p.json(&["live", "--allow-missing-context"]);
-        let own = std::fs::read_to_string(&record).unwrap();
-        let _ = p.run(&["live-server", "stop"]);
-        assert!(boot["ok"] == json!(true) && boot["serverNote"].as_str().is_some_and(|note| note.contains("so it was not used")), "{boot}");
-        assert!(boot["serverPort"] != json!(port) && own != text, "{boot}");
+        let after = std::fs::read_to_string(&record).unwrap();
+        if text.contains("\"pid\"") {
+            // The process can be a server of an older version, which takes the record of a second one with it when it ends.
+            assert!(boot["error"] == json!("server_record_not_ours") && boot["hint"].as_str().is_some_and(|hint| hint.contains("Ask the user")), "{boot}");
+            for args in [&["live-server"][..], &["live-server", "--background"]] {
+                let out = p.run(args);
+                assert!(out.status.code() == Some(1) && String::from_utf8_lossy(&out.stderr).contains("no other server can start"), "{args:?} {text}");
+            }
+            assert_eq!(after, text);
+        } else {
+            // With no process there is none to wait for: `live` starts a server of its own, and says so.
+            let _ = p.run(&["live-server", "stop"]);
+            assert!(boot["ok"] == json!(true) && boot["serverNote"].as_str().is_some_and(|note| note.contains("so it was not used")), "{boot}");
+            assert!(boot["serverPort"] != json!(port) && after != text, "{boot}");
+        }
         assert_eq!(asked.load(Ordering::SeqCst), 0, "{text}");
     }
+    let _ = std::fs::remove_file(&record);
+    // The place that older versions had for it.
+    put(&p.app(".impeccable-live.json"), &forged[1].to_string());
+    let out = p.run(&["live-poll", "--timeout=500"]);
+    assert!(out.status.code() == Some(1) && asked.load(Ordering::SeqCst) == 0, "{}", String::from_utf8_lossy(&out.stdout));
+    std::fs::remove_file(p.app(".impeccable-live.json")).unwrap();
 
     // Control: the real one, for a command with the same key, and for one with another home folder.
     p.start();

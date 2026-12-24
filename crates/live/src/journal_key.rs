@@ -138,9 +138,10 @@ pub(crate) fn number(_: &Path) -> Option<String> {
     Some("0".to_string())
 }
 
-/// Whether the file at `path` is the one that was given the number `of`. Never where files have none.
+/// Whether the file at `path` is the one that was given the number `of`. Never where files have none, or where the time it was
+/// made is not told: the inode alone can be known before.
 pub(crate) fn is_the_file(path: &Path, of: &str) -> bool {
-    cfg!(unix) && number(path).is_some_and(|is| same_file(of, &is))
+    cfg!(unix) && of.contains('.') && number(path).is_some_and(|is| of == is)
 }
 
 /// Whether a key file that names the number `of` is the one that has the number `is`. A process that is not told the time (an

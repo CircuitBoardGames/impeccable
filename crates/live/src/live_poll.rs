@@ -2,7 +2,7 @@
 //! variant mode poll/reply protocol.
 
 use crate::instructions::instructions_for_event;
-use crate::paths::{read_live_server_info, unused_record_note};
+use crate::paths::{read_live_server_info, unused_record};
 use crate::roots::enter_live_root;
 use crate::util::{println, Env};
 use impeccable_common::Io;
@@ -711,8 +711,8 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             "No running live server found. Start one with: {}\n",
             script_cmd(&env, &cwd, "live")
         ));
-        if let Some(note) = unused_record_note(&cwd, &env) {
-            io.err(&format!("{note}\n"));
+        if let Some(unused) = unused_record(&cwd, &env) {
+            io.err(&format!("{}\n", unused.note));
         }
         return 1;
     };

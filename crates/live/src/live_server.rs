@@ -99,6 +99,11 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return stop(&argv, &cwd, io);
     }
 
+    if let Some(unused) = crate::paths::unused_record(&cwd, &env).filter(|u| u.running) {
+        io.err(&format!("{}\n", unused.note));
+        return 1;
+    }
+
     if argv.iter().any(|a| a == "--background") {
         let child_args: Vec<String> = argv
             .iter()
