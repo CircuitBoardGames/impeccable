@@ -4,6 +4,7 @@
 //! read/write half).
 
 use crate::roots::find_git_root;
+use crate::source_search::may_search;
 use crate::util::{inside_or_equal, iso_now, json_pretty, jsp, read_json, write_state_file, Env};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -108,20 +109,28 @@ pub fn write_roots_manifest(manifest: &RootsManifest) -> String {
 }
 
 /// JS: readManifestAt(appRoot): the roots.json in `appRoot`, trusted only
-/// when its `appRoot` resolves to that directory. impeccable#114: a checkout can commit the file, so the repository is the one
-/// that is found around the app, as `resolve_roots` does it, whatever the file says, and each other path in it is in there.
+/// when its `appRoot` resolves to that directory. impeccable#114: a checkout can commit the file, so it chooses no folder but
+/// one that `live` could have written: a repository around the app, and paths that lead into it, their links followed.
 pub fn read_manifest_at(app_root: &str, env: &Env) -> Option<RootsManifest> {
     let raw = read_json(&roots_file_path(app_root))?;
     let claimed = raw.get("appRoot")?.as_str()?;
-    if jsp::resolve(claimed, &[]) != jsp::resolve(app_root, &[]) {
+    // As the file spells it, `home/me/app` or `/home/me/app/link/..` can be another folder than the one that was compared.
+    let app = jsp::resolve(app_root, &[]);
+    if jsp::resolve(claimed, &[]) != app {
         return None;
     }
     let mut manifest = manifest_from_value(&raw)?;
-    let repo = find_git_root(app_root, env).unwrap_or_else(|| jsp::resolve(app_root, &[]));
+    // An app can be a repository of its own in the one that `live` ran in, a submodule say.
+    let named = jsp::resolve(&app, &[&manifest.repo_root]);
+    let around = inside_or_equal(&app, &named) && find_git_root(&named, env).as_ref() == Some(&named);
+    let repo = if around { named } else { find_git_root(&app, env).unwrap_or_else(|| app.clone()) };
     for path in [&mut manifest.context_root, &mut manifest.product_path, &mut manifest.design_path] {
-        *path = path.take().map(|p| jsp::resolve(app_root, &[&p])).filter(|p| inside_or_equal(p, &repo));
+        let full = path.take().filter(|p| !p.is_empty()).map(|p| jsp::resolve(&app, &[&p]));
+        *path = full.filter(|p| may_search(p, &repo));
     }
+    manifest.session_root = jsp::join(&[&app, ".impeccable", "live"]);
     manifest.repo_root = repo;
+    manifest.app_root = app;
     Some(manifest)
 }
 

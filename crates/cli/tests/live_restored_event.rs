@@ -1720,42 +1720,86 @@ fn the_ignore_block_is_not_written_out_of_the_project() {
 #[test]
 fn a_committed_roots_file_leads_out_of_no_repository() {
     let block = |file: PathBuf| std::fs::read_to_string(file).is_ok_and(|text| text.contains("# impeccable-live-ignore-start"));
-    for (name, monorepo) in [("roots-own", false), ("roots-mono", true)] {
-        let mut p = if monorepo { Project::monorepo(name) } else { Project::html(name) };
-        put(&p.app("index.html"), "<html>\n<body>\n</body>\n</html>\n");
+    // Where the `.git` is: in the app, around it, in both (a submodule), in neither.
+    for (name, own, around) in [("roots-own", true, false), ("roots-mono", false, true), ("roots-sub", true, true), ("roots-none", false, false)] {
+        let mut p = Project::html(name);
+        if !own {
+            std::fs::remove_dir_all(p.app(".git")).unwrap();
+        }
+        let exclude = p.tmp.join(".git/info/exclude");
+        if around {
+            put(&p.tmp.join(".git/config"), "[core]\n");
+        }
         let other = p.tmp.with_extension("other");
         let config = |rule: &str| json!({ "detector": { "ignoreRules": [rule] } }).to_string();
         put(&other.join(".git/config"), "[core]\n");
-        put(&other.join("DESIGN.md"), "the other design\n");
+        put(&other.join("look.md"), "the other design\n");
         put(&other.join(".impeccable/config.json"), &config("rule-of-the-other"));
         put(&p.tmp.join(".impeccable/config.json"), &config("rule-of-the-parent"));
+        put(&p.tmp.join("brand/look.md"), "the design around\n");
         put(&p.app("brand/look.md"), "the own design\n");
-        let beside = format!("../../{}", other.file_name().unwrap().to_str().unwrap());
+        std::os::unix::fs::symlink(&other, p.app("link")).unwrap();
         let app = p.app("");
-        let roots = |root: &str, design: &str| {
-            let file = json!({ "version": 1, "appRoot": app, "repoRoot": root, "contextRoot": root, "designPath": design });
-            put(&app.join(".impeccable/live/roots.json"), &file.to_string());
+        let (around_app, beside) = (app.parent().unwrap().to_str().unwrap(), format!("../../{}", other.file_name().unwrap().to_str().unwrap()));
+        let roots = |root: &str, file: &str| {
+            let text = json!({ "version": 1, "appRoot": app, "repoRoot": root, "contextRoot": root, "productPath": file, "designPath": file });
+            put(&app.join(".impeccable/live/roots.json"), &text.to_string());
         };
-        // Another repository, a folder that is none, and the folder around the project.
-        for root in [other.to_str().unwrap(), &beside, "../victim", "..", app.parent().unwrap().to_str().unwrap()] {
+        // Another repository, one through a link, a folder that is none, and the folder around the app.
+        for root in [other.to_str().unwrap(), &beside, "link", "../victim", "..", around_app] {
+            let _ = std::fs::remove_file(&exclude);
             roots(root, "");
-            assert_eq!(p.json(&["live-inject", "--port", "8400"])["ok"], json!(true), "{root}");
-            assert!(!other.join(".git/info").exists() && !other.join(".gitignore").exists(), "{root}");
-            assert!(!p.tmp.join(".gitignore").exists(), "{root}");
-            // In a monorepo the block goes to the repository around the app, as `live` has it.
-            assert_eq!(block(p.tmp.join(".git/info/exclude")), monorepo, "{root}");
+            assert_eq!(p.json(&["live-inject", "--port", "8400"])["ok"], json!(true), "{name} {root}");
+            assert!(!other.join(".git/info").exists() && !other.join(".gitignore").exists(), "{name} {root}");
+            assert!(!p.tmp.join(".gitignore").exists(), "{name} {root}");
+            // The repository around the app gets it, as from `live`. A submodule is asked for that only by the right name.
+            assert_eq!(block(exclude.clone()), around && (!own || root == ".." || root == around_app), "{name} {root}");
             p.victim_untouched();
         }
-        for (root, design, own) in [(beside.as_str(), format!("{beside}/DESIGN.md"), false), ("..", "brand/look.md".to_string(), true)] {
-            roots(root, &design);
+        let gone = "404";
+        for (root, file, served) in [
+            (beside.as_str(), format!("{beside}/look.md"), gone),
+            ("link", "link/look.md".to_string(), gone),
+            ("..", String::new(), gone),
+            ("..", "../brand/look.md".to_string(), if around { "the design around" } else { gone }),
+            ("..", "brand/look.md".to_string(), "the own design"),
+        ] {
+            roots(root, &file);
             p.start();
-            let (script, raw) = (p.request("GET", "/live.js?", &json!({})), p.request("GET", "/design-system/raw", &json!({})));
-            assert!(script.contains("200 OK") && !script.contains("rule-of-the-other"), "{root}");
-            assert_eq!(script.contains("rule-of-the-parent"), monorepo, "{root}");
-            assert!(raw.contains(if own { "the own design" } else { "404" }), "{raw}");
+            let [script, raw, health] = ["/live.js?", "/design-system/raw", "/health"].map(|at| p.request("GET", at, &json!({})));
+            assert!(script.contains("200 OK") && !script.contains("rule-of-the-other"), "{name} {file}");
+            assert_eq!(script.contains("rule-of-the-parent"), around && (!own || root == ".."), "{name} {file}");
+            assert!(raw.contains(served), "{name} {file}: {raw}");
+            assert!(health.contains(&format!("\"hasProjectContext\":{}", served != gone)), "{name} {file}: {health}");
             p.kill();
         }
         let _ = std::fs::remove_dir_all(&other);
+    }
+}
+
+/// impeccable#114: `home/me/app` was taken for `/home/me/app`, and then used from the folder that the command ran in, where a
+/// checkout can have a link of that name.
+#[test]
+fn a_roots_file_is_used_where_it_was_found() {
+    let p = Project::html("roots-spelled");
+    let other = p.tmp.join("other");
+    let page = std::fs::read_to_string(p.app("index.html")).unwrap();
+    put(&other.join(".git/config"), "[core]\n");
+    put(&other.join("index.html"), &page);
+    put(&other.join(".impeccable/live/config.json"), &std::fs::read_to_string(p.app(".impeccable/live/config.json")).unwrap());
+    let app = p.tmp.join("app");
+    let spelled = app.to_str().unwrap().trim_start_matches('/');
+    let link = p.app("src").join(spelled);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    for claimed in [spelled, app.to_str().unwrap()] {
+        put(&p.app("index.html"), &page);
+        put(&p.app(".impeccable/live/roots.json"), &json!({ "version": 1, "appRoot": claimed, "repoRoot": claimed }).to_string());
+        let out = p.cmd(&["live-inject", "--port", "8400"]).current_dir(p.app("src")).output().unwrap();
+        assert!(out.status.success(), "{claimed}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read_to_string(other.join("index.html")).unwrap(), page, "{claimed}");
+        assert!(!other.join(".git/info").exists(), "{claimed}");
+        assert!(std::fs::read_to_string(p.app("index.html")).unwrap().contains("impeccable-live-start"), "{claimed}");
     }
 }
 
