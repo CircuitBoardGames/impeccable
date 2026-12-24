@@ -155,6 +155,10 @@ pub fn on_interrupt(flag: &'static AtomicBool) {
             libc::SIGTERM,
             unix_on_signal as *const () as libc::sighandler_t,
         );
+        // The terminal was closed. `nohup` has it ignored, and that stays.
+        if libc::signal(libc::SIGHUP, unix_on_signal as *const () as libc::sighandler_t) == libc::SIG_IGN {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        }
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     #[cfg(windows)]

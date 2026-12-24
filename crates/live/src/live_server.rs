@@ -22,7 +22,7 @@ use crate::paths::{
 use crate::random::random_uuid;
 use crate::roots::enter_live_root;
 use crate::server_state::{
-    lease_event, lock, now_i64, resolve_project_context, truthy, ServerState, Shared,
+    lease_event, lock, now_i64, resolve_project_context, truthy, RunningApply, ServerState, Shared,
     DEFAULT_POLL_TIMEOUT, SSE_HEARTBEAT_INTERVAL_MS,
 };
 use crate::session::create_live_session_store;
@@ -185,6 +185,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             last_poll_at: 0,
             timed_out_apply_ids: Vec::new(),
             discarded_applies: Vec::new(),
+            running_applies: Vec::new(),
             next_poll_id: 1,
             next_client_id: 1,
             next_apply_timer_gen: 0,
@@ -547,6 +548,7 @@ fn shutdown(shared: &Shared) {
         return;
     }
     st.cleaned_up = true;
+    crate::copy_edit_agent::end_running_agents(false);
     remove_all_svelte_component_sessions(&st.cwd);
     remove_live_server_info(&st.cwd, &st.env);
     st.lease_timer_gen += 1;
@@ -566,6 +568,7 @@ fn shutdown(shared: &Shared) {
     // Give response writers a moment to flush before the process exits.
     drop(st);
     std::thread::sleep(Duration::from_millis(50));
+    crate::copy_edit_agent::end_running_agents(true);
 }
 
 /// Does `host` (an HTTP `Host` header) name a loopback host: `localhost`, `127.0.0.1` or `[::1]`, with
@@ -2313,6 +2316,12 @@ fn handle_manual_edit_route(
                 page_url.as_deref(),
                 "manual_edit_discarded",
             );
+            // The applies end, also if the list cannot be written below: the files are given back. One whose files are not does that itself.
+            let undone = transaction_rollback.as_ref().filter(|r| r.get("skipped").is_none() && r["rollbackFailures"] == json!([]));
+            st.discarded_applies.extend(undone.and_then(|r| r["id"].as_str()).map(String::from));
+            let of_the_page = |apply: &&mut RunningApply| page_url.is_none() || apply.page_url.is_none() || apply.page_url == page_url;
+            st.running_applies.iter_mut().filter(of_the_page).for_each(|apply| apply.stopped = true);
+            let canceled = manual_apply::cancel_pending_events(&mut st, page_url.as_deref());
             let (discarded_entries, discarded): (Vec<Value>, usize) = match page_url.as_deref() {
                 Some(pu) => {
                     let entries: Vec<Value> = buffer
@@ -2353,10 +2362,6 @@ fn handle_manual_edit_route(
                     (buffer.entries.clone(), n)
                 }
             };
-            // Only then is the apply over. Else its commit goes on, and keeps the text from before for as long as it is needed.
-            let undone = transaction_rollback.as_ref().filter(|r| r.get("skipped").is_none() && r["rollbackFailures"] == json!([]));
-            st.discarded_applies.extend(undone.and_then(|r| r["id"].as_str()).map(String::from));
-            let canceled = manual_apply::cancel_pending_events(&mut st, page_url.as_deref());
             let (total, per_page) = manual_buffer::count_by_page(&cwd, &env);
             let mut details = Map::new();
             details.insert(
@@ -2524,12 +2529,20 @@ fn handle_manual_edit_commit(
             ),
         );
     }
-    // The commit itself.
+    // The commit itself. The process of a discarded apply can write until it has ended, and that is not what the files were before
+    // this one.
+    let still_ends = || lock(shared).running_applies.iter().any(|a| a.stopped);
+    for _ in 0..200 {
+        if !still_ends() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let mut routed_provider = "subprocess";
     let mut transaction: Option<Value> = None;
     let mut commit_batch: Option<Value> = None;
-    let mut not_started: Option<String> = None;
-    if pending_count > 0 {
+    let mut not_started: Option<String> = still_ends().then(|| "an apply that was discarded has not ended yet: try again".to_string());
+    if pending_count > 0 && not_started.is_none() {
         let transaction_batch = crate::manual_edits::evidence::build_manual_edit_evidence(
             cwd,
             env,
@@ -2580,13 +2593,30 @@ fn handle_manual_edit_commit(
                 .and_then(|v| v.as_str())
                 .map(String::from)
         });
+    let apply_id = transaction.as_ref().and_then(|t| t["id"].as_str()).map(String::from);
+    if let Some(id) = &apply_id {
+        lock(shared).running_applies.push(RunningApply { transaction: id.clone(), page_url: page_url.clone(), stopped: false, named: Vec::new() });
+    }
+    let on_undo = || {
+        if let Some(t) = &transaction {
+            manual_apply::snapshots_from_before(&mut lock(shared), t);
+        }
+    };
+    let stop = || -> Option<&'static str> {
+        let id = apply_id.as_ref()?;
+        let st = lock(shared);
+        if st.discarded_applies.contains(id) {
+            return Some(manual_apply::DISCARDED);
+        }
+        st.running_applies.iter().any(|a| a.transaction == *id && a.stopped).then_some(manual_apply::DISCARD_INCOMPLETE)
+    };
     let result: Result<Value, String> = if let Some(message) = not_started {
         Err(message)
     } else if use_chat {
         routed_provider = "chat";
         let shared_c = shared.clone();
         let page_url_c = page_url_val.clone();
-        let apply_id = transaction.as_ref().and_then(|t| t["id"].as_str()).map(String::from);
+        let apply_id = apply_id.clone();
         let mut apply_cb = move |batch: &Value, repair: Option<&Value>| -> Result<Value, String> {
             manual_apply::push_batch_in_chunks_and_wait(&shared_c, batch, &page_url_c, repair, apply_id.as_deref())
         };
@@ -2602,6 +2632,9 @@ fn handle_manual_edit_commit(
                 repair_only,
                 transaction_id: transaction_id.as_deref(),
                 batch: commit_batch.as_ref(),
+                stop: Some(&stop),
+                transaction: transaction.as_ref(),
+                on_undo: Some(&on_undo),
             },
         )
     } else {
@@ -2622,9 +2655,19 @@ fn handle_manual_edit_commit(
                 repair_only,
                 transaction_id: transaction_id.as_deref(),
                 batch: commit_batch.as_ref(),
+                stop: Some(&stop),
+                transaction: transaction.as_ref(),
+                on_undo: Some(&on_undo),
             },
         )
     };
+    let mut named: Vec<Value> = Vec::new();
+    if let Some(id) = &apply_id {
+        let mut st = lock(shared);
+        if let Some(at) = st.running_applies.iter().position(|a| a.transaction == *id) {
+            named = st.running_applies.remove(at).named;
+        }
+    }
     let result = match result {
         Ok(r) => r,
         Err(message) => {
@@ -2673,7 +2716,7 @@ fn handle_manual_edit_commit(
         if result.get("rolledBackFiles").is_some() {
             manual_apply::snapshots_from_before(&mut lock(shared), t);
         } else if result["applied"].as_array().is_some_and(|a| !a.is_empty()) {
-            manual_apply::snapshots_after(&mut lock(shared), t);
+            manual_apply::snapshots_after(&mut lock(shared), t, result["files"].as_array().map_or(&[], Vec::as_slice));
         }
         let some = |key: &str| result[key].as_array().is_some_and(|a| !a.is_empty());
         if some("failed") && !some("applied") && !keep {
@@ -2684,7 +2727,14 @@ fn handle_manual_edit_commit(
                 result["rollbackFailures"] = json!(left);
             }
         }
-        let not_restored = |f: &Value| f["reason"] == "restore_failed";
+        // An answer to an earlier chunk of a discarded apply is not in the result.
+        if result["failed"].as_array().is_some_and(|f| f.iter().any(|f| f["reason"].as_str().is_some_and(manual_apply::is_a_discard))) {
+            let mut left = result["rollbackFailures"].as_array().cloned().unwrap_or_default();
+            manual_apply::report_named(&mut left, &named, t["files"].as_array().map_or(&[], Vec::as_slice), cwd);
+            result["rollbackFailures"] = json!(left);
+        }
+        // `changed_since`: some of the edits can be left in the file.
+        let not_restored = |f: &Value| f["reason"] == "restore_failed" || f["reason"] == "changed_since";
         if result["rollbackFailures"].as_array().is_some_and(|f| f.iter().any(not_restored)) && !keep {
             // It has the text of a file that the rollback could not write.
             if let Some(kept) = manual_apply::keep_manual_apply_transaction(cwd, env, id) {

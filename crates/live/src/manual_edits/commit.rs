@@ -9,7 +9,7 @@ use crate::manual_edits::evidence::{
     arr, build_manual_edit_evidence_value, collapse_ws, count_ops, ins, js_string_or_empty,
     utf16_len,
 };
-use crate::manual_edits::apply::DISCARDED;
+use crate::manual_edits::apply::{is_a_discard, DISCARDED, DISCARD_INCOMPLETE};
 use crate::manual_edits::is_generated_file;
 use crate::util::{exists, jsp, Env};
 use serde_json::{json, Map, Value};
@@ -56,6 +56,12 @@ pub struct CommitOptions<'a> {
     pub repair_only: bool,
     pub transaction_id: Option<&'a str>,
     pub batch: Option<&'a Value>,
+    /// Whether the user discarded the edits on the way: `DISCARDED` if that gave every file back, `DISCARD_INCOMPLETE` if not.
+    pub stop: Option<&'a dyn Fn() -> Option<&'static str>>,
+    /// The transaction of this apply. It has the files as they were, also for a repair that began when they were half applied.
+    pub transaction: Option<&'a Value>,
+    /// Called before the files are given back. A late answer that comes after it must find what they were before the apply.
+    pub on_undo: Option<&'a dyn Fn()>,
 }
 
 /// JS: commitManualEdits(opts). `Err(message)` models a thrown error.
@@ -79,6 +85,8 @@ pub fn commit_manual_edits_value(opts: CommitOptions, page_url: Value) -> Result
         timeout_ms: opts.timeout_ms,
         apply_batch_to_source: opts.apply_batch_to_source,
         chat_available: opts.chat_available,
+        stop: opts.stop,
+        named: Vec::new(),
     };
     let transaction_id = opts.transaction_id.map(String::from);
     run_commit(
@@ -89,6 +97,8 @@ pub fn commit_manual_edits_value(opts: CommitOptions, page_url: Value) -> Result
         opts.repair_only,
         transaction_id.as_deref(),
         opts.batch,
+        opts.transaction,
+        opts.on_undo.unwrap_or(&|| ()),
     )
 }
 
@@ -102,10 +112,52 @@ struct Agent<'a> {
     apply_batch_to_source:
         Option<&'a mut dyn FnMut(&Value, Option<&Value>) -> Result<Value, String>>,
     chat_available: Option<&'a dyn Fn() -> bool>,
+    stop: Option<&'a dyn Fn() -> Option<&'static str>>,
+    /// The files that it said it changed.
+    named: Vec<Value>,
 }
 
 impl Agent<'_> {
+    fn discarded(&self) -> Option<&'static str> {
+        self.stop.and_then(|asked| asked())
+    }
+
+    /// An error that `is_a_discard` is the end of the apply.
     fn run(&mut self, batch: &Value) -> Result<Value, String> {
+        if let Some(why) = self.discarded() {
+            return Err(why.to_string());
+        }
+        let is_chat = self.apply_batch_to_source.is_some();
+        let result = self.run_once(batch);
+        if let Ok(result) = &result {
+            self.named.extend(arr(result.get("files")));
+        }
+        match self.discarded() {
+            // A process can have written after the discard gave the files back, up to its end.
+            Some(why) => Err(if is_chat { why } else { DISCARD_INCOMPLETE }.to_string()),
+            None => result,
+        }
+    }
+
+    /// Takes the applied edits off the list, unless they were discarded. That is asked after it too: a discard that came first has
+    /// given the files back, and one that comes later finds nothing on the list.
+    fn finish(&self, applied_entry_ids: &[Value], warnings: &mut Vec<Value>) -> Result<usize, String> {
+        if let Some(why) = self.discarded() {
+            return Err(why.to_string());
+        }
+        let cleared = clear_applied_entries(&self.cwd, &self.env, applied_entry_ids);
+        if let Some(why) = self.discarded() {
+            return Err(why.to_string());
+        }
+        Ok(cleared.unwrap_or_else(|e| {
+            // First, as the page is given only some of them.
+            warnings.insert(0, still_staged(e));
+            0
+        }))
+    }
+
+    fn run_once(&mut self, batch: &Value) -> Result<Value, String> {
+        let stop = self.stop;
         let cb = self.apply_batch_to_source.as_mut().map(|f| &mut **f as &mut dyn FnMut(&Value, Option<&Value>) -> Result<Value, String>);
         run_copy_edit_batch_agent(
             batch,
@@ -115,6 +167,7 @@ impl Agent<'_> {
             self.timeout_ms,
             cb,
             self.chat_available,
+            stop.is_some().then_some(&|| stop.is_some_and(|asked| asked().is_some())),
         )
     }
 }
@@ -1453,10 +1506,7 @@ fn rollback_changed_files(
         let content = before.and_then(super::content_to_restore);
         if !existed_false && content.is_some() {
             let content = content.unwrap();
-            if let Some(parent) = std::path::Path::new(&absolute).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(&absolute, content) {
+            match crate::util::write_back(&absolute, &content) {
                 Ok(()) => rolled_back_files.push(file),
                 Err(e) => rollback_failures.push(
                     json!({ "file": file, "reason": "restore_failed", "message": e.to_string() }),
@@ -1665,7 +1715,7 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Result<V
 
         let repair_result = match agent.run(&build_repair_batch(batch, Value::Object(repair))) {
             Ok(v) => v,
-            Err(message) if message == DISCARDED => return Err(message),
+            Err(message) if is_a_discard(&message) => return Err(message),
             Err(message) => {
                 current_failures = vec![json!({
                     "reason": "repair_agent_failed",
@@ -1703,10 +1753,7 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Result<V
             continue;
         }
 
-        let cleared = clear_applied_entries(cwd, env, &verified.verified_ids).unwrap_or_else(|e| {
-            current_warnings.push(still_staged(e));
-            0
-        });
+        let cleared = agent.finish(&verified.verified_ids, &mut current_warnings)?;
         let counts = count_by_page_value(cwd, env);
         let verified_id_set: HashSet<String> = verified
             .verified_ids
@@ -1748,6 +1795,9 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Result<V
         return Ok(Value::Object(m));
     }
 
+    if let Some(why) = agent.discarded() {
+        return Err(why.to_string());
+    }
     let decision_failed_entries: Vec<Value> = if !current_applied_ids.is_empty() {
         let applied: HashSet<&String> = current_applied_ids.iter().collect();
         get_arr(batch, "entries")
@@ -1839,6 +1889,7 @@ fn base_result(
     m
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_commit(
     cwd: &str,
     env: &Env,
@@ -1847,6 +1898,8 @@ fn run_commit(
     repair_only: bool,
     transaction_id: Option<&str>,
     provided_batch: Option<&Value>,
+    transaction: Option<&Value>,
+    on_undo: &dyn Fn(),
 ) -> Result<Value, String> {
     if let Err(message) = read_buffer_strict(cwd, env) {
         let mut m = base_result(vec![], vec![], vec![], 0, 0, &page_url);
@@ -1874,6 +1927,10 @@ fn run_commit(
 
     let base_rollback_scope = collect_apply_owned_files(&batch, cwd, &[]);
     let rollback_snapshot = snapshot_rollback_files(cwd, Some(&base_rollback_scope));
+    let give_back = |extra_files: &[Value], scope: &[String]| {
+        on_undo();
+        rollback_changed_files(cwd, &rollback_snapshot, extra_files, scope)
+    };
 
     let result = if repair_only {
         let mut m = Map::new();
@@ -1893,12 +1950,17 @@ fn run_commit(
         agent.run(&batch)
     };
 
-    let undone = |message: String| -> Result<Value, String> {
-        // The files are as before since the discard, and what the user or another apply wrote after that has to stay.
-        let (rolled_back_files, rollback_failures) = if message == DISCARDED {
-            (vec![], vec![])
+    // `named` are the files that the agent said it changed.
+    let undone = |message: String, named: &[Value]| -> Result<Value, String> {
+        let (rolled_back_files, rollback_failures) = if is_a_discard(&message) {
+            // Not the whole files: the user, or an apply of another page, can have written there since.
+            on_undo();
+            let ops: Vec<Value> = get_arr(&batch, "entries").iter().flat_map(|e| get_arr(e, "ops")).collect();
+            let files = transaction.map(|t| arr(t.get("files"))).unwrap_or_default();
+            let given_back = message == DISCARDED;
+            super::apply::take_edits_back(if given_back { &[] } else { &files }, &files, named, &ops, cwd)
         } else {
-            rollback_changed_files(cwd, &rollback_snapshot, &[], &base_rollback_scope)
+            give_back(&[], &base_rollback_scope)
         };
         let failed: Vec<Value> = get_arr(&batch, "entries")
             .iter()
@@ -1926,7 +1988,7 @@ fn run_commit(
     };
     let result = match result {
         Ok(v) => v,
-        Err(message) => return undone(message),
+        Err(message) => return undone(message, &agent.named),
     };
 
     let result_files = arr(result.get("files"));
@@ -1937,7 +1999,7 @@ fn run_commit(
     if status == "error" {
         let rollback_scope = with_base_scope(collect_apply_owned_files(&batch, cwd, &result_files), &base_rollback_scope);
         let (rolled_back_files, rollback_failures) =
-            rollback_changed_files(cwd, &rollback_snapshot, &result_files, &rollback_scope);
+            give_back(&result_files, &rollback_scope);
         let message = if truthy(result.get("message")) {
             js_string_or_empty(result.get("message"))
         } else {
@@ -1982,7 +2044,7 @@ fn run_commit(
 
     if !conflicting_applied_ids.is_empty() {
         let (rolled_back_files, rollback_failures) =
-            rollback_changed_files(cwd, &rollback_snapshot, &result_files, &rollback_scope);
+            give_back(&result_files, &rollback_scope);
         let conflicting_entries: Vec<Value> = get_arr(&batch, "entries")
             .into_iter()
             .filter(|entry| match entry.get("id") {
@@ -2024,7 +2086,7 @@ fn run_commit(
         let mut scope = rollback_scope.clone();
         scope.extend(unreported_files.iter().cloned());
         let (rolled_back_files, rollback_failures) =
-            rollback_changed_files(cwd, &rollback_snapshot, &result_files, &scope);
+            give_back(&result_files, &scope);
         let failed = verification_failures_for_entries(
             &batch,
             &get_arr(&batch, "entries"),
@@ -2052,7 +2114,7 @@ fn run_commit(
 
     if status == "done" && reported_applied_ids.is_empty() {
         let (rolled_back_files, rollback_failures) =
-            rollback_changed_files(cwd, &rollback_snapshot, &result_files, &rollback_scope);
+            give_back(&result_files, &rollback_scope);
         let failed = verification_failures_for_entries(
             &batch,
             &get_arr(&batch, "entries"),
@@ -2104,7 +2166,7 @@ fn run_commit(
             },
             agent,
         )
-        .or_else(undone);
+        .or_else(|message| undone(message, &agent.named));
     }
 
     let mut verified_applied_ids: Vec<Value> = Vec::new();
@@ -2193,7 +2255,7 @@ fn run_commit(
             })
             .collect();
         let (rolled_back_files, rollback_failures) =
-            rollback_changed_files(cwd, &rollback_snapshot, &result_files, &rollback_scope);
+            give_back(&result_files, &rollback_scope);
         let mut all_failed = leaked_unapplied.clone();
         all_failed.extend(
             failed
@@ -2246,7 +2308,7 @@ fn run_commit(
             },
             agent,
         )
-        .or_else(undone);
+        .or_else(|message| undone(message, &agent.named));
     }
 
     let post_check_files = unique_strings(&result_files);
@@ -2297,15 +2359,15 @@ fn run_commit(
             },
             agent,
         )
-        .or_else(undone);
+        .or_else(|message| undone(message, &agent.named));
     }
 
     let mut warnings = result_warnings;
     warnings.extend(arr(post_checks.get("warnings")));
-    let cleared = clear_applied_entries(cwd, env, &verified_applied_ids).unwrap_or_else(|e| {
-        warnings.push(still_staged(e));
-        0
-    });
+    let cleared = match agent.finish(&verified_applied_ids, &mut warnings) {
+        Ok(cleared) => cleared,
+        Err(message) => return undone(message, &agent.named),
+    };
     let counts = count_by_page_value(cwd, env);
     let mut m = base_result(
         summarize_applied_entries(&get_arr(&batch, "entries"), &verified_applied_ids),
@@ -2400,6 +2462,35 @@ mod tests {
             lost.len()
         );
         assert!(!ids.contains(&"applied".to_string()), "{ids:?}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// impeccable#132: the discard comes while the list is cleared. The page must not be told that the edits are applied.
+    #[test]
+    fn a_discard_while_the_list_is_cleared_is_seen() {
+        let cwd = project("discard-at-the-end");
+        let env = Env::new();
+        for discarded_from in [0, 1, 2] {
+            stage_entry(&cwd, &env, &entry("applied")).unwrap();
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                (asked.get() > discarded_from).then_some(DISCARDED)
+            };
+            let agent = Agent {
+                cwd: cwd.clone(),
+                env: env.clone(),
+                provider: None,
+                timeout_ms: None,
+                apply_batch_to_source: None,
+                chat_available: None,
+                stop: Some(&stop),
+                named: Vec::new(),
+            };
+            let expected = if discarded_from == 2 { Ok(1) } else { Err(DISCARDED.to_string()) };
+            assert_eq!(agent.finish(&[json!("applied")], &mut Vec::new()), expected, "{discarded_from}");
+            assert_eq!(staged_ids(&cwd, &env).len(), usize::from(discarded_from == 0), "{discarded_from}");
+        }
         let _ = std::fs::remove_dir_all(&cwd);
     }
 

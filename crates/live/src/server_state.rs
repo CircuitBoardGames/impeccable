@@ -99,6 +99,7 @@ pub struct ApplyDeferred {
     pub tx: Sender<Result<Value, String>>,
     pub event: Map<String, Value>,
     pub batch: Value,
+    pub ops: Vec<Value>,
     pub page_url: Value,
     pub rollback_snapshot: Vec<(String, FileSnapshot)>,
     pub cwd: String,
@@ -109,9 +110,21 @@ pub struct ApplyDeferred {
 
 pub struct TimedOutApply {
     pub batch: Value,
+    /// The edits of the whole apply. The batch of an event can have some of them only.
+    pub ops: Vec<Value>,
     pub rollback_snapshot: Vec<(String, FileSnapshot)>,
     pub cwd: String,
     pub transaction: Option<String>,
+}
+
+pub struct RunningApply {
+    pub transaction: String,
+    /// None for all pages.
+    pub page_url: Option<String>,
+    /// The user discarded its edits.
+    pub stopped: bool,
+    /// The files that its chat agent said it changed, chunk by chunk.
+    pub named: Vec<Value>,
 }
 
 pub struct ServerState {
@@ -153,6 +166,8 @@ pub struct ServerState {
     pub timed_out_apply_ids: Vec<(String, TimedOutApply)>,
     /// The transactions of applies that the user discarded on the way, where that gave every file back: no more events for them.
     pub discarded_applies: Vec<String>,
+    /// The applies that run now, for a discard that does not give every file back (impeccable#132).
+    pub running_applies: Vec<RunningApply>,
     pub next_poll_id: u64,
     pub next_client_id: u64,
     pub next_apply_timer_gen: u64,

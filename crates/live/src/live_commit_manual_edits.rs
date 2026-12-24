@@ -61,6 +61,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         repair_only: false,
         transaction_id: None,
         batch: None,
+        stop: None,
+        transaction: None,
+        on_undo: None,
     };
     match commit_manual_edits_value(opts, page_url) {
         Ok(result) => {

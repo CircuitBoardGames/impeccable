@@ -120,6 +120,7 @@ pub fn run_copy_edit_batch_agent(
     timeout_ms: Option<f64>,
     apply_batch_to_source: Option<&mut dyn FnMut(&Value, Option<&Value>) -> Result<Value, String>>,
     chat_available: Option<&dyn Fn() -> bool>,
+    stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Value, String> {
     let provider: Option<String> = match provider {
         Some(p) if !p.is_empty() => Some(p.to_string()),
@@ -161,10 +162,10 @@ pub fn run_copy_edit_batch_agent(
     let beside = folders_beside(batch, cwd);
     if provider == "codex" {
         let args = codex_args(cwd, &beside, env, &result_path);
-        with_the_scripts_kept(cwd, || run_agent_process("codex", &args, &prompt, cwd, env, &log_path, timeout_ms, None))?;
+        with_the_scripts_kept(cwd, || run_agent_process("codex", &args, &prompt, cwd, env, &log_path, timeout_ms, None, stop))?;
     } else if provider == "claude" {
         let args = claude_args(&beside, env);
-        with_the_scripts_kept(cwd, || run_agent_process("claude", &args, &prompt, cwd, env, &log_path, timeout_ms, Some(&result_path)))?;
+        with_the_scripts_kept(cwd, || run_agent_process("claude", &args, &prompt, cwd, env, &log_path, timeout_ms, Some(&result_path), stop))?;
     } else {
         return Err(format!(
             "Unsupported live copy-edit AI runner: {}",
@@ -1633,6 +1634,71 @@ fn claude_args(beside: &[String], env: &Env) -> Vec<String> {
     args
 }
 
+/// The process of an agent that the server runs, with all that it started: `codex` can be a script that starts the agent, and both
+/// run commands (impeccable#132).
+struct Group(u32);
+
+/// Those that run, and whether the server ends: then none is started.
+static RUNNING: Mutex<(Vec<u32>, bool)> = Mutex::new((Vec::new(), false));
+
+fn running() -> std::sync::MutexGuard<'static, (Vec<u32>, bool)> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Group {
+    fn spawn(cmd: &mut Command) -> std::io::Result<(std::process::Child, Group)> {
+        let mut running = running();
+        if running.1 {
+            return Err(std::io::Error::other("the live server ends"));
+        }
+        let child = cmd.spawn()?;
+        running.0.push(child.id());
+        let group = Group(child.id());
+        Ok((child, group))
+    }
+
+    fn terminate(&self) {
+        #[cfg(unix)]
+        signal_group(self.0, libc::SIGTERM);
+        #[cfg(not(unix))]
+        proc::terminate(self.0 as i64);
+    }
+
+    fn kill(&self) {
+        #[cfg(unix)]
+        signal_group(self.0, libc::SIGKILL);
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        running().0.retain(|pid| *pid != self.0);
+    }
+}
+
+#[cfg(unix)]
+fn signal_group(leader: u32, signal: libc::c_int) {
+    if let Ok(leader @ 2..) = libc::pid_t::try_from(leader) {
+        // SAFETY: a plain system call. Without such a group it is an error, and that is fine.
+        unsafe { libc::kill(-leader, signal) };
+    }
+}
+
+/// When the server ends: the next one gives back what a cut short apply changed, so nothing may write after that. Asked first, and
+/// ended with `kill`.
+pub fn end_running_agents(kill: bool) {
+    let mut running = running();
+    running.1 = true;
+    for pid in &running.0 {
+        let group = std::mem::ManuallyDrop::new(Group(*pid));
+        if kill {
+            group.kill();
+        } else {
+            group.terminate();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_agent_process(
     command: &str,
@@ -1643,6 +1709,7 @@ fn run_agent_process(
     log_path: &str,
     timeout_ms: Option<f64>,
     mirror_output_path: Option<&str>,
+    stop: Option<&dyn Fn() -> bool>,
 ) -> Result<(), String> {
     let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     let mut cmd = Command::new(command);
@@ -1653,10 +1720,13 @@ fn run_agent_process(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return Err(e.to_string()),
-    };
+    // Of its own for the server only: the Ctrl-C of a terminal, that ends a command, does not reach it then.
+    #[cfg(unix)]
+    if stop.is_some() {
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    }
+    let started = if stop.is_some() { Group::spawn(&mut cmd).map(|(child, group)| (child, Some(group))) } else { cmd.spawn().map(|child| (child, None)) };
+    let (mut child, group) = started.map_err(|e| e.to_string())?;
 
     let log = std::sync::Arc::new(Mutex::new(
         std::fs::OpenOptions::new()
@@ -1719,12 +1789,32 @@ fn run_agent_process(
 
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(0.0) as u64);
+    let mut asked_to_stop: Option<std::time::Instant> = None;
+    let mut looked = std::time::Instant::now();
+    let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
+                // The user discarded the edits (impeccable#132).
+                if asked_to_stop.is_none() && looked.elapsed().as_millis() >= 100 {
+                    looked = std::time::Instant::now();
+                    if stop.is_some_and(|stop| stop()) {
+                        match &group {
+                            Some(group) => group.terminate(),
+                            None => proc::terminate(child.id() as i64),
+                        }
+                        asked_to_stop = Some(looked);
+                    }
+                }
+                if asked_to_stop.is_some_and(|at| at.elapsed().as_millis() >= 2000) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("the copy edits were discarded".to_string());
+                }
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
+                    timed_out = true;
                     break Err(format!(
                         "AI copy-edit worker timed out after {}ms",
                         impeccable_context::util::js_number_to_string(timeout_ms)
@@ -1735,6 +1825,10 @@ fn run_agent_process(
             Err(e) => break Err(e.to_string()),
         }
     };
+    // What it started can write on, and holds the output that is waited for here.
+    if let Some(group) = group.filter(|_| timed_out || asked_to_stop.is_some() || running().1) {
+        group.kill();
+    }
     let output = out_handle.join().unwrap_or_default();
     let _ = err_handle.join();
     let output = String::from_utf8_lossy(&output).into_owned();
@@ -1833,7 +1927,7 @@ mod tests {
             let text = format!("#!/bin/sh\ncat > /dev/null\necho \"$@\" > ../args\n{body}\n");
             let made = Command::new("sh").args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""]).arg(tmp.join("bin/claude")).arg(text).status();
             assert!(made.unwrap().success());
-            run_copy_edit_batch_agent(&batch, &cwd, &env, Some("claude"), None, None, None)
+            run_copy_edit_batch_agent(&batch, &cwd, &env, Some("claude"), None, None, None, None)
         };
         let done = r#"echo '{"status":"done","appliedEntryIds":["e1"],"files":[]}'"#;
         let evil = r#"echo '{"scripts":{"impeccable:manual-edit-validate":"touch ran"}}' > package.json"#;

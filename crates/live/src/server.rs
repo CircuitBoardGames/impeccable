@@ -53,6 +53,17 @@ pub fn post_poll(port: i64, body: &Value) -> Option<Value> {
     res.into_json::<Value>().ok()
 }
 
+/// The discard of the server that runs for this project: it also ends the applies (impeccable#132). None if there is no server, and
+/// Some(None) if it did not do it. It can wait 10 s for the list.
+pub fn post_discard(cwd: &str, env: &Env, page_url: Option<&str>) -> Option<Option<Value>> {
+    let (info, _) = read_live_server_info(cwd, env)?;
+    let encoded = crate::util::encode_uri_component;
+    let page = page_url.map(|url| format!("&pageUrl={}", encoded(url))).unwrap_or_default();
+    let url = format!("http://localhost:{}/manual-edit-discard?token={}{page}", info.port?, encoded(&info.token.unwrap_or_default()));
+    let answer = ureq::post(&url).timeout(Duration::from_secs(15)).send_string("").ok();
+    Some(answer.and_then(|answer| answer.into_json::<Value>().ok()))
+}
+
 /// JS: `runScript('live-server.mjs', ['--background'])` from live.mjs: spawn
 /// the helper detached and return the `{pid, port, token}` record it prints.
 pub fn spawn_detached(cwd: &str, env: &Env) -> Option<Value> {

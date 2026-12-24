@@ -17,9 +17,23 @@ pub struct SourceLocked {
     pub message: String,
 }
 
-/// JS: sourceLockPath(file, cwd)
+/// The path that a file has whichever links lead to it. What does not exist yet is added to its nearest folder that does.
+fn real_path(path: &str) -> String {
+    let path = std::path::Path::new(path);
+    let real = path.ancestors().find_map(|at| Some((std::fs::canonicalize(at).ok()?, path.strip_prefix(at).ok()?)));
+    match real {
+        // Joining nothing adds a separator.
+        Some((real, rest)) if rest.as_os_str().is_empty() => real,
+        Some((real, rest)) => real.join(rest),
+        None => path.to_path_buf(),
+    }
+    .to_string_lossy()
+    .into_owned()
+}
+
+/// JS: sourceLockPath(file, cwd), but of the real path: a project reached by two paths had two locks for one file (impeccable#138).
 pub fn source_lock_path(file: &str, cwd: &str, env: &Env) -> String {
-    let digest = sha256_hex(&jsp::resolve(cwd, &[file]));
+    let digest = sha256_hex(&real_path(&jsp::resolve(cwd, &[file])));
     jsp::join(&[
         &live_dir(cwd, env),
         "locks",
@@ -34,16 +48,26 @@ fn read_lock(lock_path: &str) -> Option<Value> {
 
 /// JS: clearStaleLock(lockPath). Between the look at a stale lock and its removal another waiter could remove it and make its own,
 /// which was then removed in its place (impeccable#65). So one waiter at a time does both, under a lock of the system, which
-/// ends with its process: on a file of its own, that stays.
+/// ends with its process: on a file of its own, that stays. A checkout can commit a link there, and two waiters that both took it away
+/// each had a file of their own (impeccable#132): so it is left, and they take the folder of the locks in its place.
 fn clear_stale_lock(lock_path: &str) {
     if !is_stale(lock_path, pid_reachable) {
         return;
     }
-    let judge = format!("{lock_path}.judge");
-    if std::path::Path::new(&judge).is_symlink() {
-        let _ = std::fs::remove_file(&judge); // Of a checkout: it would make a file where it leads.
-    }
-    let judge = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(judge);
+    #[cfg(unix)]
+    let judge = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let own = std::fs::OpenOptions::new().create(true).truncate(false).write(true).custom_flags(libc::O_NOFOLLOW).open(format!("{lock_path}.judge"));
+        own.or_else(|_| std::fs::File::open(jsp::dirname(lock_path)))
+    };
+    #[cfg(not(unix))]
+    let judge = {
+        let judge = format!("{lock_path}.judge");
+        if std::path::Path::new(&judge).is_symlink() {
+            let _ = std::fs::remove_file(&judge); // Of a checkout: it would make a file where it leads.
+        }
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(judge)
+    };
     if let Ok(judge) = &judge {
         if matches!(judge.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
             return;
@@ -158,7 +182,11 @@ pub fn with_source_lock<T>(
                     "at": now_ms() as i64,
                     "file": jsp::resolve(cwd, &[file]),
                 });
-                let _ = fd.write_all(format!("{}\n", payload).as_bytes());
+                // Without its text it would count as stale after a minute, also while it is held.
+                if let Err(e) = fd.write_all(format!("{}\n", payload).as_bytes()) {
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Err(SourceLocked { message: e.to_string() });
+                }
                 break;
             }
             Err(e) => {
@@ -250,6 +278,27 @@ mod tests {
         std::fs::write(&lock_path, json!({ "token": "t" }).to_string()).unwrap();
         assert!(with_source_lock("a.json", "test", &cwd, &env, 1_000.0, || ()).is_ok());
         assert!(!tmp.join("outside").exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#138: by the real path and by a link to the project, for a file that is there and for one that is not.
+    #[test]
+    fn a_file_has_one_lock_whichever_path_leads_to_it() {
+        let (tmp, cwd, env) = project("two-paths");
+        let by_link = format!("{cwd}-link");
+        let _ = std::fs::remove_file(&by_link);
+        std::os::unix::fs::symlink(&cwd, &by_link).unwrap();
+        std::fs::write(tmp.join("styles.css"), "p {}").unwrap();
+        for file in ["styles.css", "not/there.css"] {
+            let in_the_link = format!("{by_link}/{file}");
+            with_source_lock(&format!("{cwd}/{file}"), "test", &cwd, &env, 0.0, || {
+                assert_eq!(with_source_lock(&in_the_link, "test", &by_link, &env, 0.0, || ()).unwrap_err().message, "source_locked");
+                assert!(with_source_lock("other.css", "test", &by_link, &env, 0.0, || ()).is_ok(), "control");
+            })
+            .unwrap();
+            assert!(with_source_lock(&in_the_link, "test", &by_link, &env, 0.0, || ()).is_ok(), "control");
+        }
+        std::fs::remove_file(&by_link).unwrap();
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

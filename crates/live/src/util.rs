@@ -371,6 +371,18 @@ pub fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
     }
 }
 
+/// For a rollback: `content` in a file that is there or not, in its place, so that one that nobody may write stays as it is.
+pub fn write_back(path: &str, content: &[u8]) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    if path.is_file() {
+        return write_over(path, content);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, content)
+}
+
 /// Writes a file in its place, and puts the old text back if that fails: the disk can be full. So nothing is cut off before the new
 /// text is there, and on most file systems the old one still has its room. Where it has not (copy on write), and after a crash half
 /// way, the file is a mix of both; the error of the first says so.

@@ -1165,6 +1165,18 @@ fn a_late_answer_after_a_discard() {
     late_answer("discard");
 }
 
+/// An apply of all pages: a discard of one of them undoes it, and its event is called back too (impeccable#132).
+#[test]
+fn a_discard_of_one_page_ends_an_apply_of_all() {
+    late_answer("discard of all pages");
+}
+
+/// By the command: the chat agent is called back too, and gets nothing more (impeccable#132).
+#[test]
+fn a_discard_by_the_command_calls_the_chat_agent_back() {
+    late_answer("discard by the command");
+}
+
 /// Of two edits, where the first is in the page. The commit then found it missing, and sent both to the agent for a repair.
 #[test]
 fn a_discarded_edit_is_not_sent_again() {
@@ -1177,13 +1189,13 @@ fn a_discarded_edit_is_not_repaired() {
     late_answer("discard in repair");
 }
 
-/// An apply of another page has moved the transaction, so the discard gives nothing back. The only copy of the text from before stays.
+/// An apply of another page has moved the transaction, so the discard gives nothing back: the apply does it (impeccable#132).
 #[test]
-fn a_discard_that_gives_nothing_back_leaves_the_copy() {
+fn a_discard_that_gives_nothing_back_ends_the_apply() {
     late_answer("discard of a moved apply");
 }
 
-/// The same where a file cannot be written.
+/// The same where a file cannot be written. The only copy of the text from before stays.
 #[test]
 fn a_discard_that_cannot_write_leaves_the_copy() {
     late_answer("discard that cannot write");
@@ -1195,10 +1207,22 @@ fn a_discard_of_two_applies_leaves_nothing_of_the_first() {
     late_answer("two applies");
 }
 
+/// The same with two edits: the first stayed in the page, as "applied" (impeccable#132).
+#[test]
+fn a_discard_of_two_applies_of_two_edits() {
+    late_answer("two applies, two edits");
+}
+
 /// The discard comes while the project's own check runs, and then the user writes. The check fails, and what they wrote stays.
 #[test]
 fn a_discard_during_the_check_leaves_what_the_user_wrote_since() {
     late_answer("discard in the check");
+}
+
+/// The same where the check passes: the page was told "Applied 2 edits" (impeccable#132).
+#[test]
+fn a_discard_during_a_check_that_passes() {
+    late_answer("passing, discard in the check");
 }
 
 /// The slow agent writes its edit while the check of the first one runs.
@@ -1219,6 +1243,19 @@ fn a_late_answer_leaves_what_was_applied() {
     late_answer("kept");
 }
 
+/// impeccable#132: what the user wrote after the apply ended was overwritten. The edit goes, and a file that only the answer names
+/// is reported.
+#[test]
+fn a_late_answer_leaves_what_the_user_wrote() {
+    late_answer("undone, and the user wrote");
+}
+
+/// The first repair timed out, the second one worked. The late answer to the first took both edits out.
+#[test]
+fn a_late_answer_to_a_repair_leaves_a_later_one_alone() {
+    late_answer("later repair");
+}
+
 fn late_answer(case: &str) {
     let mut p = Project::html(&format!("late-{}", case.replace(' ', "-")));
     let page = "<h1>One</h1>\n<p>Two</p>\n";
@@ -1227,12 +1264,12 @@ fn late_answer(case: &str) {
     let edit = |id: &str, ops: &[Value]| json!({ "id": id, "pageUrl": "/", "ops": ops });
     let (one, two) = (op(1, "h1", "One", "Eins"), op(2, "p", "Two", "Zwei"));
     // An edit in two chunks fails as a whole. Of two edits the first can stay.
-    let whole = ["undone", "another apply", "discard", "second try", "two applies"].contains(&case);
+    let whole = ["undone", "undone, and the user wrote", "another apply", "discard", "discard by the command", "discard of all pages", "second try", "two applies"].contains(&case);
     let entries = if whole { vec![edit("e1", &[one, two])] } else { vec![edit("e1", &[one]), edit("e2", &[two])] };
     let list = p.app(".impeccable/live/pending-manual-edits.json");
     put(&list, &json!({ "version": 1, "entries": entries }).to_string());
     if case.ends_with("in the check") {
-        let end = if case.starts_with("kept") { 0 } else { 1 };
+        let end = if case.starts_with("kept") || case.starts_with("passing") { 0 } else { 1 };
         let check = format!("touch ran; for i in $(seq 200); do [ -e go ] && exit {end}; sleep 0.1; done; exit 9");
         put(&p.app("package.json"), &json!({ "name": "app", "scripts": { "impeccable:manual-edit-validate": check } }).to_string());
     }
@@ -1240,7 +1277,7 @@ fn late_answer(case: &str) {
         ("IMPECCABLE_LIVE_COPY_AGENT", "chat"),
         ("IMPECCABLE_LIVE_MANUAL_EDIT_CHUNK_SIZE", "1"),
         ("IMPECCABLE_LIVE_APPLY_EVENT_HARD_TIMEOUT_MS", "8000"),
-        ("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS", if case == "discard in repair" { "2" } else { "1" }),
+        ("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS", if ["discard in repair", "later repair"].contains(&case) { "2" } else { "1" }),
     ]);
     let in_the_check = || {
         for _ in 0..200 {
@@ -1253,8 +1290,10 @@ fn late_answer(case: &str) {
     };
     let write = |text: &str| std::fs::write(p.app("index.html"), text).unwrap();
     let on_disk = || std::fs::read_to_string(p.app("index.html")).unwrap();
+    // One of them names a file that no edit is in.
+    let files = if case == "discard" { json!(["index.html", "other.html"]) } else { json!(["index.html"]) };
     let reply = |id: &Value, edit: &str| {
-        let data = json!({ "status": "done", "appliedEntryIds": [edit], "failed": [], "files": ["index.html"], "notes": [] });
+        let data = json!({ "status": "done", "appliedEntryIds": [edit], "failed": [], "files": files, "notes": [] });
         p.request("POST", "/poll", &json!({ "id": id, "type": "done", "data": data }))
     };
     let ended = |activity: &str| {
@@ -1267,7 +1306,8 @@ fn late_answer(case: &str) {
         }
         panic!("{case}: no {activity}: {}", p.request("GET", "/status", &json!({})));
     };
-    let answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1", &json!({}));
+    let pages = if case == "discard of all pages" { "" } else { "pageUrl=/&" };
+    let answer = p.request("POST", &format!("/manual-edit-commit?{pages}async=1"), &json!({}));
     assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
     let first = p.poll();
     assert_eq!((&first["type"], &first["chunk"]["total"]), (&json!("manual_edit_apply"), &json!(2)), "{first}");
@@ -1275,21 +1315,25 @@ fn late_answer(case: &str) {
         let next = (0..6).map(|_| p.poll()).find(|e| e["type"] == "manual_edit_apply" && e["id"] != earlier["id"]);
         next.unwrap_or_else(|| panic!("{case}: no event after {earlier}"))
     };
-    let of_the_second = (case == "two applies").then(|| {
+    let of_the_second = case.starts_with("two applies").then(|| {
         let answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1", &json!({}));
         assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
         after(&first)
     });
     // Not the text of the edit in some cases, so that the apply needs a repair.
-    let half = page.replace("One", if ["decision", "discard in repair", "discard of a moved apply", "discard that cannot write"].contains(&case) { "Einz" } else { "Eins" });
+    let half = page.replace("One", if ["decision", "later repair", "discard in repair", "discard of a moved apply", "discard that cannot write"].contains(&case) { "Einz" } else { "Eins" });
     write(&half);
+    // Only now: a file that was there when the apply began would be in its transaction.
+    if ["discard", "undone, and the user wrote"].contains(&case) {
+        std::fs::write(p.app("other.html"), "<p>Two</p>\n").unwrap();
+    }
     let answer = reply(&first["id"], "e1");
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     let mut second = after(of_the_second.as_ref().unwrap_or(&first));
     assert_eq!(second["chunk"]["index"], json!(2), "{second}");
     // The agent is slow with the second one, and the apply ends without it.
     match case {
-        "two applies" => {
+        "two applies" | "two applies, two edits" => {
             let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
             assert!(answer.starts_with("HTTP/1.1 200") && answer.matches("\"entryCount\"").count() == 2, "{answer}");
             for _ in 0..100 {
@@ -1300,7 +1344,7 @@ fn late_answer(case: &str) {
             }
             panic!("{}", on_disk());
         }
-        "discard in the check" => {
+        "discard in the check" | "passing, discard in the check" => {
             write(&half.replace("Two", "Zwei"));
             let answer = reply(&second["id"], "e2");
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
@@ -1312,6 +1356,8 @@ fn late_answer(case: &str) {
             std::fs::write(p.app("go"), "").unwrap();
             ended("manual_edit_commit_done");
             assert_eq!(on_disk(), "<h1>Mine</h1>\n");
+            let status = p.request("GET", "/status", &json!({}));
+            assert!(status.contains("\"appliedCount\":0"), "{status}");
             return;
         }
         "kept, written in the check" => {
@@ -1354,8 +1400,43 @@ fn late_answer(case: &str) {
             }
             let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
             assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"canceledApplyEvents\":[{"), "{answer}");
-            ended("manual_edit_repair_needs_decision");
-            assert_eq!((copies(), on_disk()), (1, half));
+            ended("manual_edit_commit_done");
+            let left = if case == "discard of a moved apply" { (0, page.to_string()) } else { (1, half) };
+            assert_eq!((copies(), on_disk()), left);
+            return;
+        }
+        "later repair" => {
+            // The second chunk fails. The answer to the first repair does not come in time.
+            let data = json!({ "status": "error", "appliedEntryIds": [], "failed": [{ "entryId": "e2", "reason": "no" }], "files": [], "notes": [] });
+            let answer = p.request("POST", "/poll", &json!({ "id": second["id"], "type": "done", "data": data }));
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            let slow = after(&second);
+            assert_eq!(slow["repair"]["attempt"], json!(1), "{slow}");
+            let in_time = (0..12).map(|_| p.poll()).find(|e| e["repair"]["attempt"] == json!(2)).expect("no second repair");
+            let good = page.replace("One", "Eins");
+            write(&good);
+            let answer = reply(&in_time["id"], "e1");
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            ended("manual_edit_commit_done");
+            assert_eq!(on_disk(), good, "control");
+            write(&half);
+            let answer = reply(&slow["id"], "e1");
+            assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+            assert_eq!(on_disk(), good);
+            return;
+        }
+        "undone, and the user wrote" => {
+            ended("manual_edit_commit_done");
+            assert_eq!(on_disk(), page, "control");
+            write(&format!("{}<p>Mine</p>\n", half.replace("Two", "Zwei")));
+            let data = json!({ "status": "done", "appliedEntryIds": ["e1"], "failed": [], "files": ["index.html", "other.html"], "notes": [] });
+            let answer = p.request("POST", "/poll", &json!({ "id": second["id"], "type": "done", "data": data }));
+            assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+            let body: Value = serde_json::from_str(answer.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(on_disk(), format!("{page}<p>Mine</p>\n"));
+            let mut left: Vec<(&str, &str)> = body["rollbackFailures"].as_array().unwrap().iter().map(|f| (f["file"].as_str().unwrap(), f["reason"].as_str().unwrap())).collect();
+            left.sort();
+            assert_eq!(left, [("index.html", "changed_since"), ("other.html", "no_snapshot")]);
             return;
         }
         "decision" => {
@@ -1364,7 +1445,13 @@ fn late_answer(case: &str) {
             let answer = p.request("POST", "/manual-edit-repair-decision", &json!({ "action": "rollback", "pageUrl": "/" }));
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         }
-        "discard" | "discard of two" | "discard in repair" => {
+        "discard by the command" => {
+            assert_eq!(p.json(&["live-discard-manual-edits", "--page-url=/"])["discarded"], json!(2));
+            assert_eq!(on_disk(), page);
+            ended("manual_edit_commit_done");
+            assert!(p.request("GET", "/status", &json!({})).contains("\"pendingEvents\":[]"));
+        }
+        "discard" | "discard of all pages" | "discard of two" | "discard in repair" => {
             if case == "discard in repair" {
                 let data = json!({ "status": "error", "appliedEntryIds": [], "failed": [{ "entryId": "e2", "reason": "no" }], "files": [], "notes": [] });
                 let answer = p.request("POST", "/poll", &json!({ "id": second["id"], "type": "done", "data": data }));
@@ -1376,7 +1463,10 @@ fn late_answer(case: &str) {
             assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"canceledApplyEvents\":[{"), "{answer}");
             // The next thing that it does: nothing was sent in between.
             ended("manual_edit_commit_done");
-            assert!(p.request("GET", "/status", &json!({})).contains("\"pendingEvents\":[]"));
+            let status = p.request("GET", "/status", &json!({}));
+            assert!(status.contains("\"pendingEvents\":[]"), "{status}");
+            // The answer to the first chunk named it, and the discarded apply says so.
+            assert_eq!(status.contains("other.html") && status.contains("no_snapshot"), case == "discard", "{status}");
         }
         _ => ended("manual_edit_commit_done"),
     }
@@ -1411,6 +1501,202 @@ fn late_answer(case: &str) {
     let answer = reply(&second["id"], if whole { "e1" } else { "e2" });
     assert!(answer.starts_with("HTTP/1.1 409") && answer.contains("\"rolledBackFiles\":[\"index.html\"]"), "{answer}");
     assert_eq!(on_disk(), expected, "{case}");
+}
+
+/// impeccable#138: another process has the lock of a file by its real path, and the accept comes to it through a link.
+#[test]
+fn an_accept_through_a_link_waits_for_the_lock_of_the_file() {
+    let p = Project::html("two-paths");
+    let wrapped = format!(
+        "<html>\n<body>\n<!-- impeccable-variants-start {ID} -->\n<div data-impeccable-variants=\"{ID}\" data-impeccable-variant-count=\"1\" style=\"display: contents\">\n<div data-impeccable-variant=\"original\">\n<h1 id=\"hero\">Hi</h1>\n</div>\n<div data-impeccable-variant=\"1\">\n<h1 id=\"hero\">V1</h1>\n</div>\n</div>\n<!-- impeccable-variants-end {ID} -->\n</body>\n</html>\n"
+    );
+    put(&p.app("index.html"), &wrapped);
+    let link = p.tmp.join("link");
+    std::os::unix::fs::symlink(p.app(""), &link).unwrap();
+    let accept = || p.run(&["live-accept", "--target", link.to_str().unwrap(), "--id", ID, "--variant", "1"]);
+    let real = p.app("index.html");
+    let (cwd, env) = (p.app("").to_str().unwrap().trim_end_matches('/').to_string(), [("HOME".to_string(), p.home().to_str().unwrap().to_string())].into());
+    let out = impeccable_live::source_lock::with_source_lock(real.to_str().unwrap(), "test", &cwd, &env, 0.0, accept).unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("source_locked"), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), wrapped);
+    let out = accept();
+    assert!(std::fs::read_to_string(&real).unwrap().contains("V1") && String::from_utf8_lossy(&out.stdout).contains("\"handled\":true"), "control: {out:?}");
+}
+
+/// impeccable#132: `codex` runs as a process of the server, and went on after a discard. Here it writes the first edit, and the
+/// second one when it is told to go.
+fn discarded_while_codex_runs(name: &str, trap: &str, discard: impl Fn(&Project)) {
+    let mut p = Project::html(name);
+    let page = "<h1>One</h1>\n<p>Two</p>\n";
+    std::fs::write(p.app("index.html"), page).unwrap();
+    let edit = |id: &str, line: i64, tag: &str, from: &str, to: &str| {
+        let op = json!({ "ref": tag, "tag": tag, "originalText": from, "newText": to, "sourceHint": { "file": "index.html", "line": line } });
+        json!({ "id": id, "pageUrl": "/", "ops": [op] })
+    };
+    let list = p.app(".impeccable/live/pending-manual-edits.json");
+    put(&list, &json!({ "version": 1, "entries": [edit("e1", 1, "h1", "One", "Eins"), edit("e2", 2, "p", "Two", "Zwei")] }).to_string());
+    let done = json!({ "status": "done", "appliedEntryIds": ["e1", "e2"], "failed": [], "files": ["index.html"], "notes": [] });
+    let codex = p.tmp.join("bin/codex");
+    put(
+        &codex,
+        &format!(
+            // What writes is a process that it started.
+            "#!/bin/sh\ncat > /dev/null\n{trap}\necho run >> ../runs\n(sed s/One/Eins/ index.html > ../new && cat ../new > index.html\ntouch ../half\n\
+             for i in $(seq 100); do [ -e ../go ] && break; sleep 0.1; done\n\
+             sed s/Two/Zwei/ index.html > ../new && cat ../new > index.html\ntouch ../whole) &\nwait\necho '{done}' > \"$9\"\n"
+        ),
+    );
+    std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(p.tmp.join("t")).unwrap();
+    p.start_with(&[("IMPECCABLE_LIVE_COPY_AGENT", "codex")]);
+    let wait = |what: &str, is: &dyn Fn() -> bool| {
+        for _ in 0..80 {
+            if is() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("{name}: {what}: {}", p.request("GET", "/status", &json!({})));
+    };
+    let ended = || p.request("GET", "/status", &json!({})).contains("\"type\":\"manual_edit_commit_done\"");
+    let answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1", &json!({}));
+    assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+    wait("codex did not start", &|| p.tmp.join("half").exists());
+    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), page.replace("One", "Eins"), "control");
+    discard(&p);
+    // It would write for 10 s: this ends before.
+    wait("the apply goes on", &ended);
+    assert!(!p.tmp.join("whole").exists(), "codex ran to its end");
+    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), page);
+    assert_eq!(std::fs::read_to_string(p.tmp.join("runs")).unwrap(), "run\n");
+    assert!(p.request("GET", "/status", &json!({})).contains("\"appliedCount\":0"));
+    assert!(!p.app(".impeccable/live/manual-edit-apply-transaction.json").exists());
+    // Control: without a discard the same agent applies both.
+    let _ = std::fs::remove_file(p.tmp.join("half"));
+    std::fs::write(p.tmp.join("go"), "").unwrap();
+    put(&list, &json!({ "version": 1, "entries": [edit("e1", 1, "h1", "One", "Eins"), edit("e2", 2, "p", "Two", "Zwei")] }).to_string());
+    let answer = p.request("POST", "/manual-edit-commit?pageUrl=/", &json!({}));
+    assert!(answer.contains("\"cleared\":2"), "{answer}");
+    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), "<h1>Eins</h1>\n<p>Zwei</p>\n");
+}
+
+#[test]
+fn a_discard_ends_the_process_of_the_agent() {
+    discarded_while_codex_runs("discard-process", "", |p| {
+        let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
+        assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"discarded\":2"), "{answer}");
+    });
+}
+
+/// The command has the server do it. This agent does not end when it is asked to.
+#[test]
+fn a_discard_by_the_command_ends_the_apply() {
+    discarded_while_codex_runs("discard-command", "trap '' TERM", |p| {
+        assert_eq!(p.json(&["live-discard-manual-edits"])["discarded"], json!(2));
+    });
+}
+
+/// Another page's apply has moved the transaction, so the discard gives nothing back, and no chat waits: the process has to be told.
+#[test]
+fn a_discard_of_a_moved_apply_ends_the_process() {
+    // Only the first one works; that of the other page fails at once.
+    discarded_while_codex_runs("discard-moved-process", "[ -e ../half ] && exit 1", |p| {
+        std::fs::write(p.app("about.html"), "<h1>About</h1>\n").unwrap();
+        let list = p.app(".impeccable/live/pending-manual-edits.json");
+        let mut staged: Value = serde_json::from_str(&std::fs::read_to_string(&list).unwrap()).unwrap();
+        let op = json!({ "ref": "h1", "tag": "h1", "originalText": "About", "newText": "Mehr", "sourceHint": { "file": "about.html", "line": 1 } });
+        staged["entries"].as_array_mut().unwrap().push(json!({ "id": "e9", "pageUrl": "/about", "ops": [op] }));
+        put(&list, &staged.to_string());
+        p.request("POST", "/manual-edit-commit?pageUrl=/about", &json!({}));
+        assert!(!p.tmp.join("whole").exists(), "control");
+        let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
+        assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"discarded\":2"), "{answer}");
+    });
+}
+
+/// The agent writes once more when it is asked to end: the discard has given the file back by then.
+#[test]
+fn a_discard_takes_out_what_the_process_wrote_at_its_end() {
+    let writes = "trap 'sed s/One/Eins/ index.html > ../new && cat ../new > index.html; touch ../wrote; exit 1' TERM";
+    discarded_while_codex_runs("discard-late-write", writes, |p| {
+        let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
+        assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"discarded\":2"), "{answer}");
+        for _ in 0..50 {
+            if p.tmp.join("wrote").exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("it was not asked to end");
+    });
+}
+
+/// The server has the agent in a group of its own, so it ends it when it ends itself: nothing writes after the next one has given
+/// the files back. What writes here does not listen, and is left when its leader has ended.
+#[test]
+fn the_agent_of_an_apply_ends_with_the_server() {
+    let mut p = Project::html("agent-ends");
+    std::fs::write(p.app("index.html"), "<h1>One</h1>\n").unwrap();
+    let op = json!({ "ref": "h1", "tag": "h1", "originalText": "One", "newText": "Eins", "sourceHint": { "file": "index.html", "line": 1 } });
+    put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [{ "id": "e1", "pageUrl": "/", "ops": [op] }] }).to_string());
+    let codex = p.tmp.join("bin/codex");
+    put(&codex, "#!/bin/sh\ncat > /dev/null\n(trap '' TERM; touch ../runs; sleep 4; echo late > index.html) &\nwait\n");
+    std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(p.tmp.join("t")).unwrap();
+    p.start_with(&[("IMPECCABLE_LIVE_COPY_AGENT", "codex")]);
+    let answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1", &json!({}));
+    assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+    for _ in 0..80 {
+        if p.tmp.join("runs").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(p.tmp.join("runs").exists(), "control");
+    p.run(&["live-server", "stop"]);
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), "<h1>One</h1>\n");
+}
+
+/// impeccable#132: a repair that the user asks for begins with half applied files, so what they were is in the transaction only.
+#[test]
+fn a_discard_during_a_repair_gives_back_what_was_before_the_apply() {
+    let mut p = Project::html("discard-asked-repair");
+    let page = "<h1>One</h1>\n";
+    std::fs::write(p.app("index.html"), page).unwrap();
+    let op = json!({ "ref": "h1", "tag": "h1", "originalText": "One", "newText": "Eins", "sourceHint": { "file": "index.html", "line": 1 } });
+    put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [{ "id": "e1", "pageUrl": "/", "ops": [op] }] }).to_string());
+    let done = json!({ "status": "done", "appliedEntryIds": ["e1"], "failed": [], "files": ["index.html"], "notes": [] });
+    let codex = p.tmp.join("bin/codex");
+    // Each run leaves a text that is not that of the edit. The one after the word `slow` takes its time.
+    put(
+        &codex,
+        &format!(
+            "#!/bin/sh\ncat > /dev/null\necho '<h1>Falsch</h1>' > index.html\nif [ -e ../slow ]; then touch ../repairs; sleep 10; fi\necho '{done}' > \"$9\"\n"
+        ),
+    );
+    std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(p.tmp.join("t")).unwrap();
+    p.start_with(&[("IMPECCABLE_LIVE_COPY_AGENT", "codex"), ("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS", "1")]);
+    let answer = p.request("POST", "/manual-edit-commit?pageUrl=/", &json!({}));
+    assert!(answer.contains("needsManualDecision"), "{answer}");
+    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), "<h1>Falsch</h1>\n", "control");
+    std::fs::write(p.tmp.join("slow"), "").unwrap();
+    let answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1&repair=1", &json!({}));
+    assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+    let wait = |what: &str, is: &dyn Fn() -> bool| {
+        for _ in 0..80 {
+            if is() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("{what}: {}", p.request("GET", "/status", &json!({})));
+    };
+    wait("no repair", &|| p.tmp.join("repairs").exists());
+    assert_eq!(p.json(&["live-discard-manual-edits"])["discarded"], json!(1));
+    wait("the repair goes on", &|| p.request("GET", "/status", &json!({})).contains("\"type\":\"manual_edit_commit_done\""));
+    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), page);
 }
 
 /// impeccable#42: the values of a variant's knobs go into the source, in a comment, and a text in them ended that comment.

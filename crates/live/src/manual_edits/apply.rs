@@ -1106,12 +1106,14 @@ pub fn snapshot_apply_event_files(batch: &Value, cwd: &str) -> Vec<(String, File
     out
 }
 
-/// JS: rollbackApplySnapshot(batch, rollbackSnapshot, extraFiles, reason, cwd)
+/// JS: rollbackApplySnapshot(batch, rollbackSnapshot, extraFiles, reason, cwd). For a late answer `late` has the edits of its apply:
+/// the user can have written in the files since, and that stays (impeccable#132).
 pub fn rollback_apply_snapshot(
     batch: &Value,
     snapshot: &[(String, FileSnapshot)],
     extra_files: &[Value],
     cwd: &str,
+    late: Option<&[Value]>,
 ) -> Value {
     let scope = collect_manual_apply_files(batch, extra_files, cwd);
     let mut rolled: Vec<String> = Vec::new();
@@ -1120,16 +1122,25 @@ pub fn rollback_apply_snapshot(
         extra_files.iter().filter(left).map(|f| json!({ "file": f, "reason": "outside_project" })).collect();
     for rel in scope {
         let Some((_, before)) = snapshot.iter().find(|(k, _)| *k == rel) else {
+            // Only the answer names it: nobody knows what it was.
+            failures.push(json!({ "file": rel, "reason": "no_snapshot" }));
             continue;
         };
         let abs = jsp::resolve(cwd, &[&rel]);
+        let now = late.filter(|_| before.exists).and_then(|_| std::fs::read(&abs).ok());
         let res: Result<(), String> = (|| {
             if before.exists {
                 let content = before.content.as_ref().ok_or(NOT_READ)?;
-                if let Some(parent) = std::path::Path::new(&abs).parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                match (late, now) {
+                    (Some(ops), Some(now)) => {
+                        let (text, others) = super::late::without_the_edits(ops, &rel, content, &now);
+                        crate::util::write_back(&abs, &text).map_err(|e| e.to_string())?;
+                        if others {
+                            failures.push(json!({ "file": rel, "reason": "changed_since" }));
+                        }
+                    }
+                    _ => crate::util::write_back(&abs, content).map_err(|e| e.to_string())?,
                 }
-                std::fs::write(&abs, content).map_err(|e| e.to_string())?;
             } else if exists(&abs) {
                 std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
             }
@@ -1332,6 +1343,79 @@ pub fn clear_manual_apply_transaction(cwd: &str, env: &Env, transaction_id: Opti
     std::fs::remove_file(manual_apply_transaction_path(cwd, env)).is_ok()
 }
 
+/// Writes the files of a transaction back. Returns those, and what could not be written.
+pub fn restore_files(files: &[Value], cwd: &str) -> (Vec<String>, Vec<Value>) {
+    let mut rolled: Vec<String> = Vec::new();
+    let mut failures: Vec<Value> = Vec::new();
+    for item in files {
+        let Some(rel) = normalize_project_file(item.get("file"), cwd) else {
+            // It was the project's when the apply began; a link has come in the way since.
+            failures.push(json!({ "file": item.get("file"), "reason": "outside_project" }));
+            continue;
+        };
+        let abs = jsp::resolve(cwd, &[&rel]);
+        let res: Result<(), String> = (|| {
+            if truthy(item.get("exists")) {
+                let content = super::content_to_restore(item).ok_or(NOT_READ)?;
+                crate::util::write_back(&abs, &content).map_err(|e| e.to_string())?;
+            } else if exists(&abs) {
+                std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => rolled.push(rel),
+            Err(e) => {
+                failures.push(json!({ "file": rel, "reason": "restore_failed", "message": e }))
+            }
+        }
+    }
+    (rolled, failures)
+}
+
+/// The files that an agent said it changed and that are not in the transaction: nobody knows what they were.
+pub fn report_named(failures: &mut Vec<Value>, named: &[Value], files: &[Value], cwd: &str) {
+    for file in named {
+        let rel = normalize_project_file(Some(file), cwd);
+        if rel.as_ref().is_some_and(|rel| files.iter().any(|item| item["file"] == rel.as_str())) || failures.iter().any(|f| f["file"] == *file) {
+            continue;
+        }
+        failures.push(json!({ "file": file, "reason": if rel.is_some() { "no_snapshot" } else { "outside_project" } }));
+    }
+}
+
+/// Takes the edits of a discarded apply out of `files`, those of its transaction as they were before. `all` are all of them: a file
+/// that only the agent named is reported, as nobody knows what it was.
+pub fn take_edits_back(files: &[Value], all: &[Value], named: &[Value], ops: &[Value], cwd: &str) -> (Vec<String>, Vec<Value>) {
+    let (mut rolled, mut failures) = (Vec::new(), Vec::new());
+    for item in files {
+        let rel = normalize_project_file(item.get("file"), cwd);
+        let now = rel.as_ref().and_then(|rel| std::fs::read(jsp::resolve(cwd, &[rel])).ok());
+        let before = truthy(item.get("exists")).then(|| super::content_to_restore(item)).flatten();
+        let (Some(rel), Some(now), Some(before)) = (rel, now, before) else {
+            let (back, left) = restore_files(std::slice::from_ref(item), cwd);
+            rolled.extend(back);
+            failures.extend(left);
+            continue;
+        };
+        let (text, others) = super::late::without_the_edits(ops, &rel, &before, &now);
+        if text != now {
+            match crate::util::write_back(&jsp::resolve(cwd, &[&rel]), &text) {
+                Ok(()) => rolled.push(rel.clone()),
+                Err(e) => {
+                    failures.push(json!({ "file": rel, "reason": "restore_failed", "message": e.to_string() }));
+                    continue;
+                }
+            }
+        }
+        if others {
+            failures.push(json!({ "file": rel, "reason": "changed_since" }));
+        }
+    }
+    report_named(&mut failures, named, all, cwd);
+    (rolled, failures)
+}
+
 /// JS: rollbackManualApplyTransaction({ cwd, pageUrl, reason,
 /// recordManualEditActivity }). `activity` receives the rolled-back
 /// activity entry to record (the caller holds the state lock).
@@ -1374,34 +1458,7 @@ pub fn rollback_manual_apply_transaction(
             None,
         );
     }
-    let mut rolled: Vec<String> = Vec::new();
-    let mut failures: Vec<Value> = Vec::new();
-    for item in arr(transaction.get("files")) {
-        let Some(rel) = normalize_project_file(item.get("file"), cwd) else {
-            // It was the project's when the apply began; a link has come in the way since.
-            failures.push(json!({ "file": item.get("file"), "reason": "outside_project" }));
-            continue;
-        };
-        let abs = jsp::resolve(cwd, &[&rel]);
-        let res: Result<(), String> = (|| {
-            if truthy(item.get("exists")) {
-                let content = super::content_to_restore(item).ok_or(NOT_READ)?;
-                if let Some(parent) = std::path::Path::new(&abs).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                std::fs::write(&abs, content).map_err(|e| e.to_string())?;
-            } else if exists(&abs) {
-                std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => rolled.push(rel),
-            Err(e) => {
-                failures.push(json!({ "file": rel, "reason": "restore_failed", "message": e }))
-            }
-        }
-    }
+    let (rolled, mut failures) = restore_files(arr(transaction.get("files")), cwd);
     // It may hold the only copy of what could not be written back.
     let kept = if failures.is_empty() { None } else { keep_manual_apply_transaction(cwd, env, None) };
     if failures.is_empty() {
@@ -1461,11 +1518,19 @@ fn tombstone(st: &mut crate::server_state::ServerState, event_id: &str, details:
 /// How an apply ends whose edits the user discarded on the way. The discard gave every file back.
 pub const DISCARDED: &str = "manual_edit_discarded";
 
+/// The same where the discard did not give every file back: the apply does that itself.
+pub const DISCARD_INCOMPLETE: &str = "manual_edit_discard_incomplete";
+
+pub fn is_a_discard(message: &str) -> bool {
+    [DISCARDED, DISCARD_INCOMPLETE].contains(&message)
+}
+
 /// JS: pushApplyEventAndWait(batch, pageUrl, chunk, repair): mints the
 /// event, dispatches, and blocks until the agent replies (Ok(result)) or the
 /// hard timeout / a cancel rejects (Err(reason)).
 pub fn push_apply_event_and_wait(
     shared: &Shared,
+    whole: &Value,
     batch: &Value,
     page_url: &Value,
     chunk: Option<&Value>,
@@ -1521,6 +1586,7 @@ pub fn push_apply_event_and_wait(
                 tx,
                 event: event.clone(),
                 batch: batch.clone(),
+                ops: entries_of(whole).iter().flat_map(|e| arr(e.get("ops"))).cloned().collect(),
                 page_url: page_url.clone(),
                 rollback_snapshot,
                 cwd: cwd.clone(),
@@ -1565,6 +1631,7 @@ pub fn push_apply_event_and_wait(
                 &eid,
                 TimedOutApply {
                     batch: deferred.batch.clone(),
+                    ops: deferred.ops.clone(),
                     rollback_snapshot: deferred.rollback_snapshot.clone(),
                     cwd: deferred.cwd.clone(),
                     transaction: deferred.transaction.clone(),
@@ -1617,7 +1684,7 @@ pub fn push_batch_in_chunks_and_wait(
         .cloned()
         .or_else(|| batch.get("repair").filter(|r| truthy(Some(r))).cloned());
     if let Some(r) = repair {
-        return push_apply_event_and_wait(shared, batch, page_url, None, Some(&r), transaction);
+        return push_apply_event_and_wait(shared, batch, batch, page_url, None, Some(&r), transaction);
     }
     let chunk_size = {
         let st = lock(shared);
@@ -1625,7 +1692,7 @@ pub fn push_batch_in_chunks_and_wait(
     };
     let chunks = split_manual_apply_batch(batch, chunk_size as usize);
     if chunks.len() <= 1 {
-        return push_apply_event_and_wait(shared, batch, page_url, None, None, transaction);
+        return push_apply_event_and_wait(shared, batch, batch, page_url, None, None, transaction);
     }
     let expected_ops_by_entry: Vec<(Value, usize)> = entries_of(batch)
         .iter()
@@ -1648,6 +1715,7 @@ pub fn push_batch_in_chunks_and_wait(
         }
         let result = match push_apply_event_and_wait(
             shared,
+            batch,
             &chunk.batch,
             page_url,
             chunk.meta.as_ref(),
@@ -1655,7 +1723,7 @@ pub fn push_batch_in_chunks_and_wait(
             transaction,
         ) {
             Ok(r) => normalize_apply_chunk_result(&r),
-            Err(e) if e == DISCARDED => return Err(e),
+            Err(e) if is_a_discard(&e) => return Err(e),
             Err(e) => {
                 let reason = if e.is_empty() {
                     "chat_agent_error".to_string()
@@ -1794,6 +1862,19 @@ pub fn resolve_deferred(
     let (_, deferred) = st.pending_apply_deferreds.remove(pos);
     let env = st.env.clone();
     remove_manual_apply_evidence(deferred.event.get("evidencePath"), &deferred.cwd, &env);
+    for apply in st.running_applies.iter_mut().filter(|a| Some(&a.transaction) == deferred.transaction.as_ref()) {
+        apply.named.extend(arr(body.get("files")).iter().cloned());
+    }
+    // An event of the same apply that timed out before this one, a repair: its late answer must not undo what this one did.
+    let of_the_apply = |e: &TimedOutApply| e.transaction.is_some() && e.transaction == deferred.transaction;
+    for (rel, sent) in &deferred.rollback_snapshot {
+        let now = snapshot_of(rel, &deferred.cwd);
+        if now.as_ref().is_none_or(|now| (now.exists, &now.content) == (sent.exists, &sent.content)) {
+            continue;
+        }
+        let earlier = st.timed_out_apply_ids.iter_mut().filter(|(_, e)| of_the_apply(e)).flat_map(|(_, e)| &mut e.rollback_snapshot);
+        earlier.filter(|(file, _)| file == rel).for_each(|(_, before)| *before = now.clone().unwrap());
+    }
     let _ = deferred.tx.send(Ok(body));
     true
 }
@@ -1860,24 +1941,46 @@ pub fn snapshots_from_before(st: &mut crate::server_state::ServerState, transact
     }
 }
 
-/// For an apply that is in the source. A late answer to an earlier one, that was undone, must not take it out again: for the files
-/// that this one changed, before is what it left.
-pub fn snapshots_after(st: &mut crate::server_state::ServerState, transaction: &Value) {
+/// None for a file that is there and cannot be read.
+fn snapshot_of(rel: &str, cwd: &str) -> Option<FileSnapshot> {
+    let (exists, content) = super::before_an_apply(&jsp::resolve(cwd, &[rel]));
+    (!exists || content.is_some()).then_some(FileSnapshot { exists, content })
+}
+
+/// For an apply that is in the source. An earlier one that was undone, or one that still waits, must not take it out again: for the
+/// files that this one changed, before is what it left. `reported` are the files that its agent named: they can be others.
+pub fn snapshots_after(st: &mut crate::server_state::ServerState, transaction: &Value, reported: &[Value]) {
     let cwd = st.cwd.clone();
+    keep_in_snapshots(&cwd, &mut st.timed_out_apply_ids, &mut st.pending_apply_deferreds, transaction, reported);
+}
+
+fn keep_in_snapshots(
+    cwd: &str,
+    late: &mut [(String, TimedOutApply)],
+    waiting: &mut [(String, ApplyDeferred)],
+    transaction: &Value,
+    reported: &[Value],
+) {
     let id = transaction.get("id").and_then(Value::as_str);
-    for item in arr(transaction.get("files")) {
-        let Some(file) = item["file"].as_str() else {
+    let files = arr(transaction.get("files"));
+    let known = files.iter().filter_map(|item| Some((item["file"].as_str()?.to_string(), Some(item))));
+    let others = reported.iter().filter_map(|file| normalize_project_file(Some(file), cwd));
+    let others = others.filter(|rel| !files.iter().any(|item| item["file"] == rel.as_str())).map(|rel| (rel, None));
+    for (file, item) in known.chain(others) {
+        let Some(now) = snapshot_of(&file, cwd) else {
             continue;
         };
-        let (exists, content) = super::before_an_apply(&jsp::resolve(&cwd, &[file]));
-        let was = truthy(item.get("exists")).then(|| super::content_to_restore(item)).flatten();
-        if content.is_none() || content == was {
+        let is_as_before = |item: &Value| {
+            let was = truthy(item.get("exists"));
+            now.exists == was && (!was || now.content == super::content_to_restore(item))
+        };
+        if item.is_some_and(is_as_before) {
             continue;
         }
-        let earlier = st.timed_out_apply_ids.iter_mut().filter(|(_, e)| e.transaction.as_deref() != id);
-        for (_, before) in earlier.flat_map(|(_, e)| &mut e.rollback_snapshot).filter(|(rel, _)| rel == file) {
-            *before = FileSnapshot { exists, content: content.clone() };
-        }
+        let late = late.iter_mut().map(|(_, e)| (&e.transaction, &mut e.rollback_snapshot));
+        let waiting = waiting.iter_mut().map(|(_, e)| (&e.transaction, &mut e.rollback_snapshot));
+        let of_others = late.chain(waiting).filter(|(of, _)| of.as_deref() != id).flat_map(|(_, snapshot)| snapshot);
+        of_others.filter(|(rel, _)| *rel == file).for_each(|(_, before)| *before = now.clone());
     }
 }
 
@@ -1902,6 +2005,7 @@ pub fn rollback_timed_out_reply(
         &details.rollback_snapshot,
         &extra,
         &details.cwd,
+        Some(&details.ops),
     )
 }
 
@@ -1913,9 +2017,14 @@ pub fn cancel_pending_events(
 ) -> Vec<Value> {
     let cwd = st.cwd.clone();
     let env = st.env.clone();
+    // An apply of all pages is undone by a discard of one of them.
+    let of_undone = |d: &ApplyDeferred| d.transaction.as_ref().is_some_and(|id| st.discarded_applies.contains(id));
+    let undone: Vec<Value> = st.pending_apply_deferreds.iter().filter(|(_, d)| of_undone(d)).map(|(id, _)| json!(id)).collect();
     let should_cancel = |event: &Map<String, Value>| -> bool {
         event.get("type").and_then(|t| t.as_str()) == Some("manual_edit_apply")
-            && (page_url.is_none() || event.get("pageUrl").and_then(|p| p.as_str()) == page_url)
+            && (page_url.is_none()
+                || event.get("pageUrl").and_then(|p| p.as_str()) == page_url
+                || event.get("id").is_some_and(|id| undone.contains(id)))
     };
     let mut canceled: Vec<(String, Value)> = Vec::new();
     let mut i = st.pending_events.len();
@@ -1960,12 +2069,14 @@ pub fn cancel_pending_events(
             &deferred.rollback_snapshot,
             &[],
             &deferred.cwd,
+            Some(&deferred.ops),
         );
         tombstone(
             st,
             &eid,
             TimedOutApply {
                 batch: deferred.batch.clone(),
+                ops: deferred.ops.clone(),
                 rollback_snapshot: deferred.rollback_snapshot.clone(),
                 cwd: deferred.cwd.clone(),
                 transaction: deferred.transaction.clone(),
@@ -1982,7 +2093,7 @@ pub fn cancel_pending_events(
         canceled.retain(|(k, _)| *k != eid);
         canceled.push((eid.clone(), rec));
         let over = deferred.transaction.as_ref().is_some_and(|id| st.discarded_applies.contains(id));
-        let _ = deferred.tx.send(Err(if over { DISCARDED } else { "manual_edit_discard_incomplete" }.to_string()));
+        let _ = deferred.tx.send(Err(if over { DISCARDED } else { DISCARD_INCOMPLETE }.to_string()));
     }
     if !canceled.is_empty() {
         st.flush_pending_polls();
@@ -2041,6 +2152,102 @@ mod link_tests {
         let mut signed = transaction.clone();
         signed["mac"] = json!(transaction_signer(cwd, env, true).sign("transaction", "", &transaction.to_string()));
         signed.to_string()
+    }
+
+    /// impeccable#132: what an apply left is what an earlier one of the same files must give back: also a file that it deleted, or
+    /// that only its agent named, and also for an event that still waits.
+    #[test]
+    fn an_apply_that_went_well_is_before_for_the_earlier_ones() {
+        let (tmp, _) = project("snapshots-after");
+        let cwd = tmp.join("app").to_str().unwrap().to_string();
+        std::fs::write(tmp.join("app/index.html"), "after").unwrap();
+        std::fs::write(tmp.join("app/same.html"), "before").unwrap();
+        std::fs::write(tmp.join("app/named.html"), "after").unwrap();
+        let files = ["index.html", "same.html", "gone.html"].map(|f| json!({ "file": f, "exists": true, "content": "before" }));
+        let transaction = json!({ "id": "t2", "files": files });
+        // A slow agent has written in `same.html` since, by this snapshot: the apply did not change it.
+        let snapshot = || ["index.html", "same.html", "gone.html", "named.html"].map(|f| (f.to_string(), FileSnapshot { exists: true, content: Some(b"old".to_vec()) })).to_vec();
+        let of = |id: &str| TimedOutApply { batch: Value::Null, ops: vec![], rollback_snapshot: snapshot(), cwd: cwd.clone(), transaction: Some(id.into()) };
+        let (tx, _rx) = channel();
+        let event = ApplyDeferred { tx, event: Map::new(), batch: Value::Null, ops: vec![], page_url: Value::Null, rollback_snapshot: snapshot(), cwd: cwd.clone(), transaction: Some("t1".into()), timer_gen: 0 };
+        let (mut late, mut waiting) = (vec![("a".to_string(), of("t1")), ("b".to_string(), of("t2"))], vec![("c".to_string(), event)]);
+        keep_in_snapshots(&cwd, &mut late, &mut waiting, &transaction, &[json!("named.html"), json!("../other/index.html")]);
+        let texts = |s: &[(String, FileSnapshot)]| s.iter().map(|(_, f)| f.content.as_ref().map(|c| String::from_utf8_lossy(c).into_owned())).collect::<Vec<_>>();
+        let kept = [Some("after"), Some("old"), None, Some("after")].map(|t| t.map(String::from));
+        assert_eq!(texts(&late[0].1.rollback_snapshot), kept);
+        assert!(!late[0].1.rollback_snapshot[2].1.exists);
+        assert_eq!(texts(&waiting[0].1.rollback_snapshot), kept);
+        assert_eq!(texts(&late[1].1.rollback_snapshot), vec![Some("old".to_string()); 4], "its own");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#132: an apply, as the server runs it, whose edits are discarded on the way. An apply of another page, or the user,
+    /// has written in the file by then.
+    #[test]
+    fn a_discarded_apply_takes_back_its_edits_and_nothing_else() {
+        use crate::manual_edits::commit::{commit_manual_edits, CommitOptions};
+        let (tmp, mut env) = project("off-the-list");
+        let (page, list) = (tmp.join("app/index.html"), tmp.join("app/.impeccable/live/pending-manual-edits.json"));
+        let cwd = tmp.join("app").to_str().unwrap().to_string();
+        env.insert("PATH".into(), std::env::var("PATH").unwrap());
+        env.insert("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS".into(), "1".into());
+        let op = json!({ "ref": "h1", "tag": "h1", "originalText": "One", "newText": "Eins", "sourceHint": { "file": "index.html", "line": 1 } });
+        let edits = json!({ "version": 1, "entries": [{ "id": "e1", "pageUrl": "/", "ops": [op] }] }).to_string();
+        let empty = r#"{"version":1,"entries":[]}"#;
+        let apply = |written: &str, files: &[&str], emptied: bool, discarded: &dyn Fn() -> bool| {
+            std::fs::write(&page, "<h1>One</h1>\n").unwrap();
+            std::fs::write(&list, &edits).unwrap();
+            let batch = crate::manual_edits::evidence::build_manual_edit_evidence(&cwd, &env, Some("/"));
+            let transaction = write_manual_apply_transaction(&cwd, &env, &json!("/"), &batch).unwrap();
+            let found = std::cell::RefCell::new(Vec::new());
+            let on_undo = || found.borrow_mut().push(std::fs::read_to_string(&page).unwrap());
+            let mut agent = |_: &Value, _: Option<&Value>| {
+                std::fs::write(&page, written).unwrap();
+                if emptied {
+                    std::fs::write(&list, empty).unwrap();
+                }
+                Ok(json!({ "status": "done", "appliedEntryIds": ["e1"], "failed": [], "files": files, "notes": [] }))
+            };
+            let stop = || discarded().then_some(DISCARD_INCOMPLETE);
+            let result = commit_manual_edits(CommitOptions {
+                cwd: &cwd,
+                env: &env,
+                page_url: Some("/"),
+                provider: Some("chat"),
+                timeout_ms: None,
+                apply_batch_to_source: Some(&mut agent),
+                chat_available: None,
+                repair_only: false,
+                transaction_id: transaction["id"].as_str(),
+                batch: Some(&batch),
+                stop: Some(&stop),
+                transaction: Some(&transaction),
+                on_undo: Some(&on_undo),
+            })
+            .unwrap();
+            clear_manual_apply_transaction(&cwd, &env, None);
+            (result, std::fs::read_to_string(&page).unwrap(), found.into_inner())
+        };
+        let good = "<h1>Eins</h1>\n";
+        let has_run = || std::fs::read_to_string(&page).unwrap().contains("Eins");
+        let (result, text, found) = apply(good, &["index.html"], false, &|| false);
+        assert_eq!((&result["cleared"], text.as_str(), found.len()), (&json!(1), good, 0), "control: {result}");
+        // Off the list is not discarded: an accept takes edits off that its variant has.
+        let (result, text, _) = apply(good, &["index.html"], true, &|| false);
+        assert_eq!((result["applied"].as_array().unwrap().len(), text.as_str()), (1, good), "{result}");
+        // The late answers are told before the file is given back. A file that only the agent named is reported.
+        let others = "<h1>Eins</h1>\n<p>One more</p>\n";
+        let (result, text, found) = apply(others, &["index.html", "data.json"], false, &has_run);
+        assert_eq!((&result["failed"][0]["reason"], text.as_str()), (&json!(DISCARD_INCOMPLETE), "<h1>One</h1>\n<p>One more</p>\n"), "{result}");
+        assert_eq!(result["rollbackFailures"], json!([{ "file": "index.html", "reason": "changed_since" }, { "file": "data.json", "reason": "no_snapshot" }]));
+        assert_eq!(found, [others]);
+        // While the last check of a repair runs, that fails: nobody is asked what to do with discarded edits.
+        let check = "[ -e second ] && touch third; touch second; exit 1";
+        std::fs::write(tmp.join("app/package.json"), json!({ "scripts": { "impeccable:manual-edit-validate": check } }).to_string()).unwrap();
+        let (result, text, _) = apply(good, &["index.html"], false, &|| tmp.join("app/third").exists());
+        assert_eq!((&result["failed"][0]["reason"], text.as_str()), (&json!(DISCARD_INCOMPLETE), "<h1>One</h1>\n"), "{result}");
+        assert!(tmp.join("app/third").exists() && result.get("needsManualDecision").is_none(), "{result}");
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     /// impeccable#103: a checkout can commit a transaction and the pending edit that makes it count. The rollback at server
@@ -2225,7 +2432,7 @@ mod link_tests {
         assert_eq!(result.unwrap()["rolledBackFiles"], json!(files.map(|(file, _)| file)));
         same("transaction");
         put(true);
-        rollback_apply_snapshot(&batch, &snapshot, &[], cwd);
+        rollback_apply_snapshot(&batch, &snapshot, &[], cwd, None);
         same("snapshot");
         // One that cannot be read (a folder), or not even be looked for (its name is too long), is there and has no content.
         std::fs::create_dir(app.join("web")).unwrap();
@@ -2242,7 +2449,7 @@ mod link_tests {
         std::fs::write(app.join("web"), "theirs").unwrap();
         let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test");
         let result = result.unwrap();
-        for (how, result) in [("transaction", &result), ("snapshot", &rollback_apply_snapshot(&batch, &snapshot, &[], cwd))] {
+        for (how, result) in [("transaction", &result), ("snapshot", &rollback_apply_snapshot(&batch, &snapshot, &[], cwd, None))] {
             let failed: Vec<&Value> = arr(result.get("rollbackFailures")).iter().map(|f| &f["file"]).collect();
             assert_eq!(json!(failed), json!(unread[..2]), "{how}: {result}");
             assert_eq!(result["rollbackFailures"][0]["message"], json!(NOT_READ), "{how}");
@@ -2275,7 +2482,7 @@ mod link_tests {
         assert!(kept.contains("src/new.html"), "{kept}");
         assert!(!std::path::Path::new(&manual_apply_transaction_path(cwd, &env)).exists());
         // Of the late answer to an apply, too, each file that is not the project's is named.
-        let late = rollback_apply_snapshot(&json!({}), &[], &names[1..3].iter().map(|n| json!(n)).collect::<Vec<_>>(), cwd);
+        let late = rollback_apply_snapshot(&json!({}), &[], &names[1..3].iter().map(|n| json!(n)).collect::<Vec<_>>(), cwd, Some(&[]));
         assert_eq!(late["rollbackFailures"], json!(refused[..2]));
         assert!(!app.join("web/.git").exists());
         assert_eq!(std::fs::read_to_string(app.join("index.html")).unwrap(), "theirs", "control");
