@@ -4,7 +4,10 @@
 
 use crate::config::{page_files, validate_config, LiveConfig};
 use crate::gitignore::ensure_live_git_ignores;
-use crate::inject::tag_strategy::{insert_tag, patch_csp_meta, remove_tag, revert_csp_meta};
+use crate::inject::tag_strategy::{
+    has_own_tag, holds_only_own_tags, insert_tag, keeps_policy, patch_csp_meta, remove_tag, revert_csp_meta, unpatch_tag_file, CSP_MARKER_ATTR,
+    MARKER_CLOSE_TEXT, MARKER_OPEN_TEXT,
+};
 use crate::inject::{
     adapter_apply, adapter_remove, describe_inject_artifacts, framework_ignore_patterns,
     resolve_framework, resolve_source_traits,
@@ -144,15 +147,21 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
                 results.push(json!({ "file": rel, "error": "file_not_found" }));
                 continue;
             }
-            let content = safe_read(&abs).unwrap_or_default();
+            let content = match read_page(rel, &abs, false) {
+                Ok(content) => content,
+                Err(refusal) => {
+                    results.push(refusal);
+                    continue;
+                }
+            };
             let detagged = remove_tag(&content);
             let updated = revert_csp_meta(&detagged);
-            if updated == content {
-                results.push(json!({ "file": rel, "removed": false, "note": "no tag present" }));
-                continue;
+            let mut result = json!({ "file": rel, "removed": false, "note": "no tag present" });
+            if updated != content {
+                let _ = write_file(&abs, &updated);
+                result = json!({ "file": rel, "removed": detagged != content, "cspReverted": updated != detagged });
             }
-            let _ = write_file(&abs, &updated);
-            results.push(json!({ "file": rel, "removed": detagged != content, "cspReverted": updated != detagged }));
+            results.push(with_csp_note(result, rel, &updated));
         }
         let (healed, unhealed) = heal_inject_journal(&cwd, &[]);
         add_refused(&mut results, &unhealed);
@@ -260,7 +269,13 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
             results.push(json!({ "file": rel, "error": "file_not_found" }));
             continue;
         }
-        let content = safe_read(&abs).unwrap_or_default();
+        let content = match read_page(rel, &abs, true) {
+            Ok(content) => content,
+            Err(refusal) => {
+                results.push(refusal);
+                continue;
+            }
+        };
         let without_old = revert_csp_meta(&remove_tag(&content));
         let script_attrs = resolve_source_traits(rel).inject_script_attrs;
         let with_tag = insert_tag(
@@ -283,9 +298,16 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
             continue;
         }
         let updated = patch_csp_meta(&with_tag, port);
+        // The checkout chose the file and the anchor: what goes in must come out again to the byte (impeccable#121).
+        if !holds_only_own_tags(&updated) || unpatch_tag_file(&updated) != without_old {
+            let why = "would not be the same after live mode has taken its tag out again: a mark of live mode stands alone in it, or the anchor does not fit it. Take the mark out, or choose another anchor in the live config";
+            results.push(refused_page(rel, "tag_not_removable", why));
+            continue;
+        }
         let _ = write_file(&abs, &updated);
         written.push(rel.clone());
-        results.push(json!({ "file": rel, "inserted": true, "cspPatched": updated != with_tag }));
+        let result = json!({ "file": rel, "inserted": true, "cspPatched": updated != with_tag });
+        results.push(with_csp_note(result, rel, &updated));
     }
     let any_inserted = !written.is_empty();
     let mut artifacts: Vec<Value> = planned
@@ -319,6 +341,51 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     } else {
         1
     }
+}
+
+/// impeccable#121: the text of a page that the config lists, or why live mode leaves the file alone. A checkout commits the
+/// list and the anchor, and what is written back is what was read as text: a database lost every byte that is not UTF-8, a
+/// `.env` got a script, and notes lost what was between the marks. An older version may have put its tag into a hidden file,
+/// so the removal reads one.
+fn read_page(rel: &str, abs: &str, insert: bool) -> Result<String, Value> {
+    let hidden = |at: &std::path::Path| at.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'));
+    let is_hidden = || hidden(std::path::Path::new(abs)) || std::fs::canonicalize(abs).is_ok_and(|to| hidden(&to));
+    let left_alone = |error: &str, why: &str| Err(refused_page(rel, error, why));
+    let Ok(bytes) = std::fs::read(abs) else {
+        return left_alone("file_not_readable", "cannot be read as a file. Take it out of the live config, or make it readable");
+    };
+    let content = String::from_utf8_lossy(&bytes);
+    let still = |why: &str| match has_own_tag(&content) {
+        true => format!("{why}. Live mode's tag is still in it: take out the lines from {MARKER_OPEN_TEXT} to {MARKER_CLOSE_TEXT} by hand"),
+        false => why.to_string(),
+    };
+    if insert && is_hidden() {
+        return left_alone("file_is_hidden", &still("is a hidden file, or a link to one, and no page that a browser loads. Take it out of the live config"));
+    }
+    if std::str::from_utf8(&bytes).is_err() {
+        return left_alone("file_not_text", &still("cannot be read as UTF-8 text. Save it as UTF-8, or take it out of the live config"));
+    }
+    if !holds_only_own_tags(&content) {
+        return left_alone("tag_block_changed", &format!(
+            "has something of its own between {MARKER_OPEN_TEXT} and {MARKER_CLOSE_TEXT}. Take out live mode's lines by hand and keep the rest"
+        ));
+    }
+    Ok(content.into_owned())
+}
+
+/// Says so if the page has a policy of live mode's that was changed since, and so stays as it is.
+fn with_csp_note(mut result: Value, rel: &str, content: &str) -> Value {
+    if keeps_policy(content) {
+        let note = format!(
+            "The Content-Security-Policy of {rel} was changed after live mode had added to it, so live mode leaves it alone. Take out by hand what is live mode's, http://localhost:<port>, 'wasm-unsafe-eval', blob: and the attribute {CSP_MARKER_ATTR}; the next start adds it again."
+        );
+        result["cspNote"] = json!(crate::instructions::one_line(&note));
+    }
+    result
+}
+
+fn refused_page(rel: &str, error: &str, why: &str) -> Value {
+    json!({ "file": rel, "error": error, "hint": crate::instructions::one_line(&format!("Not changed: {rel} {why}.")) })
 }
 
 fn outside_project(file: String) -> Value {

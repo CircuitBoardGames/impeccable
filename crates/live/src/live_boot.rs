@@ -247,6 +247,14 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     };
     let (resolved_files, refused_files) = page_files(&active_cwd, &config);
     let drift = scan_for_drift(&active_cwd, &resolved_files, &config);
+    // The inject refuses some of the pages for what they are (impeccable#121).
+    let unfit: Vec<&Value> = inject_result.iter().filter_map(|r| r["results"].as_array()).flatten().filter(|r| r["hint"].is_string()).collect();
+    let (unfit_files, resolved_files): (Vec<String>, Vec<String>) =
+        resolved_files.into_iter().partition(|file| unfit.iter().any(|r| r["file"] == file.as_str()));
+    let refused_files = [refused_files, unfit_files].concat();
+    let refused_notes: Vec<&Value> = unfit.iter().map(|r| &r["hint"]).collect();
+    let csp_notes: Vec<&Value> =
+        inject_result.iter().filter_map(|r| r["results"].as_array()).flatten().filter_map(|r| r.get("cspNote")).collect();
 
     // 5. Surface brief.
     let mut surface_brief: Option<String> = None;
@@ -348,6 +356,12 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         }
         if !refused_files.is_empty() {
             obj.insert("refusedFiles".into(), json!(refused_files));
+        }
+        if !refused_notes.is_empty() {
+            obj.insert("refusedNotes".into(), json!(refused_notes));
+        }
+        if !csp_notes.is_empty() {
+            obj.insert("cspNotes".into(), json!(csp_notes));
         }
         if no_live_bar {
             obj.insert("liveBarHidden".into(), json!(live_bar_hidden));

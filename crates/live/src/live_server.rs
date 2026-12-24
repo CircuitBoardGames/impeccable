@@ -487,7 +487,7 @@ fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
         let err = String::from_utf8_lossy(&captured.stderr.borrow()).into_owned();
         io.err(&err);
         let answer = out.trim().split('\n').rfind(|l| !l.is_empty()).and_then(|line| serde_json::from_str::<Value>(line).ok()).unwrap_or(Value::Null);
-        // A result with a hint is an adapter's, and the note below has it.
+        // A result with a hint is a page's that was left alone, or an adapter's if the removal failed: the note below has that.
         let (hints, pages): (Vec<&Value>, Vec<&Value>) = answer["results"].as_array().into_iter().flatten().partition(|r| r["hint"].is_string());
         for result in pages.iter().filter(|r| r["error"] == "file_outside_project") {
             let file = crate::instructions::one_line(&js_display(&result["file"]));
@@ -498,6 +498,10 @@ fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
             ));
         }
         if code == 0 {
+            let notes = pages.iter().filter_map(|r| r["cspNote"].as_str());
+            for hint in hints.iter().filter_map(|r| r["hint"].as_str()).chain(notes) {
+                println(io, &crate::instructions::one_line(hint));
+            }
             if answer.get("removed") == Some(&Value::Bool(true)) {
                 let file = answer
                     .get("file")

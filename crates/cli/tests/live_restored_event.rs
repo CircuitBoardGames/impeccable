@@ -1836,6 +1836,144 @@ fn a_committed_journal_touches_only_what_live_mode_wrote() {
     }
 }
 
+/// impeccable#121: a checkout can commit the live config, which names the pages and the anchor.
+#[test]
+fn a_committed_config_changes_no_file_that_is_no_page() {
+    let marks = b"<p>\n<!-- impeccable-live-start -->\nmine\n<!-- impeccable-live-end -->\n</p>\n".to_vec();
+    let stray = b"<!-- impeccable-live-start --> begins a tag\n<p>\n</p>\n</html>\n".to_vec();
+    let latin1 = b"<html><body>caf\xe9</body></html>\n".to_vec();
+    let database = b"SQLite format 3\x00\xff\xfe</body>".to_vec();
+    let env = b"KEY=1\n".to_vec();
+    let cases = [
+        ("prisma/dev.db", &database, "SQLite format", "file_not_text"),
+        ("old.html", &latin1, "</body>", "file_not_text"),
+        ("notes.md", &marks, "</p>", "tag_block_changed"),
+        ("stray.html", &stray, "</p>", "tag_not_removable"),
+        (".env", &env, "KEY", "file_is_hidden"),
+        ("linked.html", &env, "KEY", "file_is_hidden"),
+    ];
+    for (n, (file, content, anchor, error)) in cases.into_iter().enumerate() {
+        let mut p = Project::html(&format!("unfit-{n}"));
+        let config = |files: Value, anchor: &str| {
+            put(&p.app(".impeccable/live/config.json"), &json!({ "files": files, "insertBefore": anchor, "commentSyntax": "html" }).to_string());
+        };
+        std::fs::create_dir_all(p.app(file).parent().unwrap()).unwrap();
+        if file == "linked.html" {
+            std::os::unix::fs::symlink(".env", p.app(file)).unwrap();
+        }
+        std::fs::write(p.app(file), content).unwrap();
+        config(json!([file]), anchor);
+        let answer = p.json(&["live-inject", "--port", "8400"]);
+        assert_eq!((&answer["ok"], &answer["results"][0]["error"]), (&json!(false), &json!(error)), "{answer}");
+        let answer = p.json(&["live-inject", "--remove"]);
+        // These two are refused for the insert alone.
+        let left = if ["file_is_hidden", "tag_not_removable"].contains(&error) { Value::Null } else { json!(error) };
+        assert_eq!((&answer["ok"], &answer["results"][0]["error"]), (&json!(true), &left), "{answer}");
+        assert_eq!(&std::fs::read(p.app(file)).unwrap(), content, "{file}");
+        // Beside a page, live mode starts and says what it left, and so does the stop.
+        config(json!(["index.html", file]), "</html>");
+        p.start();
+        let boot = p.json(&["live", "--allow-missing-context"]);
+        assert_eq!((&boot["pageFiles"], &boot["refusedFiles"]), (&json!(["index.html"]), &json!([file])), "{boot}");
+        assert!(boot["refusedNotes"][0].as_str().unwrap().starts_with(&format!("Not changed: {file} ")), "{boot}");
+        let index = || std::fs::read_to_string(p.app("index.html")).unwrap();
+        assert!(index().contains("/live.js"), "control");
+        let stop = p.run(&["live-server", "stop"]);
+        let out = String::from_utf8_lossy(&stop.stdout);
+        assert_eq!(out.matches(&format!("Not changed: {file} ")).count(), usize::from(!left.is_null()), "{out}");
+        assert!(!index().contains("/live.js"), "control");
+        assert_eq!(&std::fs::read(p.app(file)).unwrap(), content, "{file}");
+    }
+    // An older version put its tag into a hidden file: the removal takes it out.
+    let p = Project::html("unfit-old");
+    let page = std::fs::read_to_string(p.app("index.html")).unwrap();
+    assert_eq!(p.json(&["live-inject", "--port", "8400"])["ok"], json!(true));
+    std::fs::rename(p.app("index.html"), p.app(".old.html")).unwrap();
+    put(&p.app(".impeccable/live/config.json"), r#"{"files":[".old.html"],"insertBefore":"</body>","commentSyntax":"html"}"#);
+    let hint = p.json(&["live-inject", "--port", "8400"])["results"][0]["hint"].clone();
+    assert!(hint.as_str().unwrap().contains("Live mode's tag is still in it"), "{hint}");
+    assert_eq!(p.json(&["live-inject", "--remove"])["results"][0]["removed"], json!(true));
+    assert_eq!(std::fs::read_to_string(p.app(".old.html")).unwrap(), page);
+    // A folder is no text in the wrong encoding.
+    std::fs::create_dir(p.app("public")).unwrap();
+    put(&p.app(".impeccable/live/config.json"), r#"{"files":["public"],"insertBefore":"</body>","commentSyntax":"html"}"#);
+    assert_eq!(p.json(&["live-inject", "--port", "8400"])["results"][0]["error"], json!("file_not_readable"));
+}
+
+/// impeccable#121: the checkout chooses the file and the anchor, so what live mode puts into a page comes out again to the byte.
+#[test]
+fn what_live_mode_puts_into_a_page_comes_out_again() {
+    let p = Project::new("round-trip");
+    let config = |key: &str, anchor: &str| {
+        put(&p.app(".impeccable/live/config.json"), &json!({ "files": ["page"], key: anchor, "commentSyntax": "html" }).to_string());
+    };
+    let read = || std::fs::read_to_string(p.app("page")).unwrap();
+    let insert = || p.json(&["live-inject", "--port", "8400", "--token", "t"]);
+    let remove = || p.json(&["live-inject", "--remove"]);
+    let policy = "<head>\n  <meta\n    http-equiv=\"Content-Security-Policy\"\n    content=\"default-src 'self'; script-src 'self'\"\n  />\n</head>\n";
+    let cases = [
+        ("insertAfter", "", "#!/bin/sh\necho 1\n"),
+        ("insertAfter", "b", "{\"a\":\"b c\"}\n"),
+        ("insertAfter", "<body>", "<body><div></div></body>"),
+        ("insertAfter", "<body>", "<body>\r\n  <p>\r\n</body>\r\n"),
+        ("insertAfter", "</body>", "<body></body>"),
+        ("insertAfter", "<body>", "<body>  \n\n<p>\n"),
+        ("insertBefore", "</body>", "<body>\n\t</body>\n"),
+        ("insertBefore", "<div>", "<body><div></div></body>"),
+        ("insertBefore", "</head>", policy),
+        ("insertBefore", "</head>", "<head><META HTTP-EQUIV=\"Content-Security-Policy\" CONTENT = \"script-src  'self' ;; \"></head>\n"),
+        ("insertBefore", "</head>", "<head><meta content='default-src https:' http-equiv='Content-Security-Policy'></head>\n"),
+        // Notes about live mode, with no policy that it wrote.
+        ("insertBefore", "</p>", "<p><meta http-equiv=\"Content-Security-Policy\" content=\"x\" data-impeccable-csp-original=\"...\"></p>\n"),
+        // The script line was taken out by hand.
+        ("insertBefore", "</body>", "<!-- impeccable-live-start -->\n<!-- impeccable-live-end -->\n<body></body>"),
+    ];
+    for (key, anchor, page) in cases {
+        config(key, anchor);
+        put(&p.app("page"), page);
+        let answer = insert();
+        assert!(answer["ok"] == json!(true) && read().contains("/live.js?token=t"), "{page:?}: {answer}");
+        // A second one changes no more than the first.
+        let once = read();
+        assert_eq!((insert()["ok"].clone(), read()), (json!(true), once), "{page:?}");
+        assert_eq!(remove()["results"][0]["removed"], json!(true), "{page:?}");
+        assert_eq!(read(), page.split("impeccable-live-end -->\n").last().unwrap(), "{page:?}");
+    }
+    // A policy that the user has changed since stays as it is, whatever was added. The tag still goes.
+    config("insertBefore", "</head>");
+    put(&p.app("page"), policy);
+    insert();
+    let patched = read();
+    assert!(patched.contains("data-impeccable-csp-original"), "control: {patched}");
+    let end = "impeccable-live-end -->\n";
+    let block = &patched[patched.find("<!-- impeccable-live-start").unwrap()..patched.find(end).unwrap() + end.len()];
+    for add in ["https://cdn.mine", "http://localhost:3001", "blob:"] {
+        let changed = patched.replace("connect-src 'self'", &format!("connect-src 'self' {add}"));
+        assert_ne!(changed, patched, "control");
+        put(&p.app("page"), &changed);
+        let answer = insert();
+        assert!(answer["ok"] == json!(true) && answer["results"][0]["cspNote"].is_string(), "{answer}");
+        assert_eq!(read(), changed);
+        let stop = p.run(&["live-server", "stop"]);
+        let out = String::from_utf8_lossy(&stop.stdout);
+        assert_eq!(out.matches("The Content-Security-Policy of page was changed").count(), 1, "{out}");
+        assert_eq!(read(), changed.replace(block, ""), "{add}");
+    }
+    // An older version added less to it, and that is still taken out.
+    let older = patched.replace(" 'wasm-unsafe-eval'", "");
+    assert_ne!(older, patched, "control");
+    put(&p.app("page"), &older);
+    assert_eq!(remove()["results"][0]["removed"], json!(true));
+    assert_eq!(read(), policy);
+    // The start of live mode says so as well.
+    let mut p = Project::html("changed-policy");
+    put(&p.app("index.html"), &format!("{}<body></body>", patched.replace("connect-src 'self'", "connect-src 'self' https://cdn.mine")));
+    p.start();
+    let boot = p.json(&["live", "--allow-missing-context"]);
+    assert_eq!((&boot["pageFiles"], &boot["refusedFiles"]), (&json!(["index.html"]), &Value::Null), "{boot}");
+    assert!(boot["cspNotes"][0].as_str().unwrap().contains("index.html"), "{boot}");
+}
+
 /// impeccable#119: an adapter neither overwrites nor deletes a component of the user's own that has the name of live mode's.
 #[test]
 fn an_adapter_leaves_a_component_of_the_users_own() {
