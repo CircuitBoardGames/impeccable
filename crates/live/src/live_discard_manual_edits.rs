@@ -5,7 +5,7 @@
 use crate::event_validation::truthy;
 use crate::live_commit_manual_edits::arg_val;
 use crate::manual_edits::buffer::{read_buffer, remove_entries, truncate_buffer};
-use crate::util::{json_compact, println};
+use crate::util::{eprintln, json_compact, println};
 use impeccable_common::Io;
 use serde_json::{json, Map, Value};
 
@@ -26,6 +26,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     let page_url_filter = arg_val(args, "--page-url");
 
     let buffer = read_buffer(&cwd, &env);
+    let failed = |message: String, io: &mut Io| {
+        eprintln(io, &json_compact(&json!({ "error": "discard_failed", "message": message })));
+        1
+    };
     let (entries, discarded) = if truthy(Some(&page_url_filter)) {
         let matches = |entry: &Value| entry.get("pageUrl") == Some(&page_url_filter);
         let entries: Vec<Value> = buffer
@@ -34,11 +38,17 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             .filter(|e| matches(e))
             .cloned()
             .collect();
-        let discarded = remove_entries(&cwd, &env, matches).unwrap_or(0);
+        let discarded = match remove_entries(&cwd, &env, matches) {
+            Ok(n) => n,
+            Err(message) => return failed(message, io),
+        };
         (entries, discarded)
     } else {
         let entries = buffer.entries.clone();
-        let discarded = truncate_buffer(&cwd, &env).unwrap_or(0);
+        let discarded = match truncate_buffer(&cwd, &env) {
+            Ok(n) => n,
+            Err(message) => return failed(message, io),
+        };
         (entries, discarded)
     };
 

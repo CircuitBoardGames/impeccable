@@ -1559,7 +1559,7 @@ Delivered event = the stored browser event (minus nothing; `token` is stripped o
 Body `{token, id, type, message?, file?, data?, sourceEventType?}` (built by `buildPollReplyPayload`, all keys present, undefined ones dropped by JSON).
 Processing:
 1. If `id` has an in-flight manual-apply deferred: validate `data` (see 10.4); invalid → 400 `{error:'invalid_manual_apply_result', reason, hint:'Use live-poll.mjs --reply <id> done --data \'{"status":"done","appliedEntryIds":["ENTRY_ID"],"failed":[],"files":["src/page.html"],"notes":[]}\'', …}`; valid → resolve, ack event, 200 `{"ok":true}`.
-2. If id is a timed-out apply id → roll back files → 409 `{error:'stale_manual_edit_apply_reply', rolledBackFiles, rollbackFailures}`.
+2. If id is a timed-out apply id → roll back files, to what they were when the last apply or rollback ended (impeccable#129) → 409 `{error:'stale_manual_edit_apply_reply', rolledBackFiles, rollbackFailures}`.
 3. `sourceEventType` = given or inferred: `discarded|discard`→`discard`; `complete`→`carbonize_cleanup` if pending else `accept` if pending else `generate`; `steer_done`→`steer`; `agent_done|done`→`variant_mount_failed` if that is pending and no generate, else `generate`; `error`→ type of the leased entry for id, else `generate`; other→undefined (matches any).
 4. `type==='retry'` → release lease; 200 `{"ok":true,"released":true}` or 404 `{error:'unknown_poll_retry_id', id}` / 400 `{error:'missing_poll_retry_id'}`.
 5. `steer_done` for a pending steer without `file` and without non-blank `message` → 400 `{error:'steer_done_requires_file_or_message', hint:'Reply with --file after writing source, or include a message explaining an intentional no-op.'}`.
@@ -1700,7 +1700,7 @@ CSS helpers (pure, `accept-css.mjs`): `parseStylesheet` (rule/at/comment nodes; 
 
 `verifyAcceptedSource(text)` findings (marker→why): `impeccable-variants-start|end` (`variant wrapper comment left in source`), `impeccable-carbonize-start|end` (`carbonize block not rewritten into permanent form`), `impeccable-param-values` (`param-values comment not baked and removed`), `data-impeccable-` (`live-mode plumbing attribute left on markup`), `/\bdata-p-[A-Za-z0-9_-]+\s*(?:=|\])/` label `data-p-*` (`preview parameter attribute left on markup`), `/var\(\s*--p-[A-Za-z0-9_-]+\s*[,)]/` label `var(--p-*)` (`preview parameter variable not baked to a literal`), `--impeccable-variant-ready` (`preview readiness sentinel left in CSS`). Each finding `{marker, line (1-based), excerpt (≤120), why}`.
 
-Source lock: file `<live>/locks/<sha256(abs)[:24]>.lock` created `wx` with `{owner, token, pid, at, file}`; stale if unreadable and older than 60 s, or owner pid dead; retry every 5 ms until `waitMs` (accept: 1000) then throw `source_locked` (`code:'SOURCE_LOCKED'`); release only own token.
+Source lock: file `<live>/locks/<sha256(abs)[:24]>.lock` created `wx` with `{owner, token, pid, at, file}`; stale if unreadable and older than 60 s, or owner pid dead: then one waiter at a time judges and removes it, under a system lock on `<that file>.judge`, which stays (impeccable#65); retry every 5 ms until `waitMs` (accept: 1000) then throw `source_locked` (`code:'SOURCE_LOCKED'`); release only own token, also when the holder panics.
 
 #### 10. Manual edits (staged copy edits)
 
@@ -1819,7 +1819,7 @@ Conventions: every script's "run directly" guard is `process.argv[1]` ending wit
 - Tests: `tests/live-commit-manual-edits.test.mjs`, `tests/live-copy-edit-agent.test.mjs`.
 
 #### `live-discard-manual-edits.mjs` -> `impeccable discard-manual-edits`
-- Args: `--page-url=<url>` (or `--page-url` bare = true → matches nothing meaningful), `--help` (`Usage: node live-discard-manual-edits.mjs [--page-url=<url>]`). Output `{discarded:<opCount>, entries:[…removed], totalCount:<remaining ops>}`. No enterLiveRoot. Tests: `tests/live-discard-manual-edits.test.mjs`.
+- Args: `--page-url=<url>` (or `--page-url` bare = true → matches nothing meaningful), `--help` (`Usage: node live-discard-manual-edits.mjs [--page-url=<url>]`). Output `{discarded:<opCount>, entries:[…removed], totalCount:<remaining ops>}`; if the list cannot be read (with a page) or written, stderr `{error:'discard_failed', message}`, exit 1. No enterLiveRoot. Tests: `tests/live-discard-manual-edits.test.mjs`.
 
 #### `live-manual-edit-evidence.mjs`
 - Library (`buildManualEditEvidence`); no CLI main. Tests: via commit tests.

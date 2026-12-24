@@ -32,31 +32,44 @@ fn read_lock(lock_path: &str) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-/// JS: clearStaleLock(lockPath)
+/// JS: clearStaleLock(lockPath). Between the look at a stale lock and its removal another waiter could remove it and make its own,
+/// which was then removed in its place (impeccable#65). So one waiter at a time does both, under a lock of the system, which
+/// ends with its process: on a file of its own, that stays.
 fn clear_stale_lock(lock_path: &str) {
+    if !is_stale(lock_path) {
+        return;
+    }
+    let judge = format!("{lock_path}.judge");
+    if std::path::Path::new(&judge).is_symlink() {
+        let _ = std::fs::remove_file(&judge); // Of a checkout: it would make a file where it leads.
+    }
+    let judge = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(judge);
+    if let Ok(judge) = &judge {
+        if matches!(judge.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            return;
+        }
+    }
+    if is_stale(lock_path) {
+        let _ = std::fs::remove_file(lock_path);
+    }
+}
+
+fn is_stale(lock_path: &str) -> bool {
     match read_lock(lock_path) {
-        None => {
-            if let Ok(meta) = std::fs::metadata(lock_path) {
+        None => match std::fs::metadata(lock_path) {
+            Ok(meta) => {
                 let mtime = meta
                     .modified()
                     .ok()
                     .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_secs_f64() * 1000.0)
                     .unwrap_or(0.0);
-                if now_ms() - mtime > UNREADABLE_LOCK_STALE_MS {
-                    let _ = std::fs::remove_file(lock_path);
-                }
+                now_ms() - mtime > UNREADABLE_LOCK_STALE_MS
             }
-        }
-        Some(held) => {
-            if let Some(pid) = held.get("pid").and_then(|p| p.as_f64()) {
-                // JS: typeof held.pid === 'number' && isLiveServerPidReachable(pid)
-                if pid_reachable(pid as i64) {
-                    return;
-                }
-            }
-            let _ = std::fs::remove_file(lock_path);
-        }
+            Err(_) => false,
+        },
+        // JS: typeof held.pid === 'number' && isLiveServerPidReachable(pid)
+        Some(held) => !held.get("pid").and_then(|p| p.as_f64()).is_some_and(|pid| pid_reachable(pid as i64)),
     }
 }
 
@@ -68,6 +81,15 @@ fn release_own_lock(lock_path: &str, token: &str) {
         }
     }
     let _ = std::fs::remove_file(lock_path);
+}
+
+/// Also when what it was held for panics: the process lives on, so nobody would take the lock for stale.
+struct Held<'a>(&'a str, &'a str);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        release_own_lock(self.0, self.1);
+    }
 }
 
 fn random_uuid() -> String {
@@ -154,7 +176,60 @@ pub fn with_source_lock<T>(
             }
         }
     }
-    let out = f();
-    release_own_lock(&lock_path, &token);
-    Ok(out)
+    let _held = Held(&lock_path, &token);
+    Ok(f())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn project(name: &str) -> (std::path::PathBuf, String, Env) {
+        let tmp = std::env::temp_dir().join(format!("impeccable-lock-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        let cwd = tmp.to_string_lossy().into_owned();
+        (tmp, cwd, Env::new())
+    }
+
+    /// impeccable#65: after a crash two waiters held the lock at once, and one lost the edit of the other.
+    #[test]
+    fn one_waiter_at_a_time_gets_a_lock_that_a_crash_left() {
+        let (tmp, cwd, env) = project("stale");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        let lock_path = source_lock_path("a.json", &cwd, &env);
+        std::fs::create_dir_all(std::path::Path::new(&lock_path).parent().unwrap()).unwrap();
+        let count = tmp.join("a.json");
+        for round in 0..150 {
+            std::fs::write(&count, "0").unwrap();
+            std::fs::write(&lock_path, json!({ "token": "t", "pid": pid }).to_string()).unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        start.wait();
+                        with_source_lock("a.json", "test", &cwd, &env, 20_000.0, || {
+                            let n: u32 = std::fs::read_to_string(&count).unwrap().parse().unwrap();
+                            std::thread::yield_now();
+                            std::fs::write(&count, (n + 1).to_string()).unwrap();
+                        })
+                        .unwrap();
+                    });
+                }
+            });
+            assert_eq!(std::fs::read_to_string(&count).unwrap(), "8", "round {round}");
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_panic_gives_the_lock_back() {
+        let (tmp, cwd, env) = project("panic");
+        let failed = std::panic::catch_unwind(|| with_source_lock("a.json", "test", &cwd, &env, 0.0, || panic!("in the lock")));
+        assert!(failed.is_err());
+        assert!(with_source_lock("a.json", "test", &cwd, &env, 0.0, || ()).is_ok());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }

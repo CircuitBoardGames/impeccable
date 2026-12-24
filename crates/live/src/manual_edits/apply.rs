@@ -1829,6 +1829,14 @@ fn prune_evidence_except(referenced: &[String], cwd: &str, env: &Env) -> Vec<Str
     removed
 }
 
+/// The answer to a timed-out event brings its files back to what they were when that event was sent, half way through an apply
+/// maybe (impeccable#129). So at the end of each apply and rollback, what they are now is what a later answer brings back.
+pub fn renew_timed_out_snapshots(st: &mut crate::server_state::ServerState) {
+    for (_, late) in &mut st.timed_out_apply_ids {
+        late.rollback_snapshot = snapshot_apply_event_files(&late.batch, &late.cwd);
+    }
+}
+
 /// JS: rollbackTimedOutReply(msg)
 pub fn rollback_timed_out_reply(
     st: &mut crate::server_state::ServerState,
@@ -1945,6 +1953,9 @@ pub fn rollback_transaction(
     let cwd = st.cwd.clone();
     let env = st.env.clone();
     let (result, activity) = rollback_manual_apply_transaction(&cwd, &env, page_url, reason);
+    if result.is_some() {
+        renew_timed_out_snapshots(st);
+    }
     if let Some(a) = activity {
         st.record_manual_edit_activity("manual_edit_transaction_rolled_back", a);
     }

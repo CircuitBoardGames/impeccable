@@ -1120,6 +1120,96 @@ fn a_rollback_gives_back_a_page_that_is_not_utf8() {
     assert_eq!(std::fs::read(p.app("index.html")).unwrap(), before);
 }
 
+/// impeccable#65: a buffer that cannot be read was "0 discarded", and applied edits stayed on the list with no word.
+#[test]
+fn a_list_of_edits_that_cannot_be_read_is_an_error() {
+    let mut p = Project::html("torn");
+    let list = p.app(".impeccable/live/pending-manual-edits.json");
+    put(&list, "{ nope");
+    let out = p.run(&["live-discard-manual-edits", "--page-url=/"]);
+    assert!(out.status.code() == Some(1) && String::from_utf8_lossy(&out.stderr).contains("discard_failed"), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "{ nope");
+    let edit = json!({ "id": "e1", "pageUrl": "/", "ops": [{ "ref": "h1", "tag": "h1", "originalText": "Hi", "newText": "Ho", "sourceHint": { "file": "index.html", "line": 3 } }] });
+    put(&list, &json!({ "version": 1, "entries": [edit] }).to_string());
+    let writes = json!({ "index.html": std::fs::read_to_string(p.app("index.html")).unwrap().replace("Hi", "Ho"), ".impeccable/live/pending-manual-edits.json": "{ nope" });
+    p.start_with(&[
+        ("IMPECCABLE_LIVE_COPY_AGENT", "mock"),
+        ("IMPECCABLE_LIVE_COPY_AGENT_MOCK_WRITES", &writes.to_string()),
+        ("IMPECCABLE_LIVE_COPY_AGENT_MOCK_RESULT", r#"{"status":"done","appliedEntryIds":["e1"],"files":["index.html"]}"#),
+    ]);
+    let answer = p.request("POST", "/manual-edit-commit", &json!({}));
+    assert!(answer.contains("applied_edits_still_staged") && answer.contains("\"cleared\":0"), "{answer}");
+}
+
+/// impeccable#129: the answer to a chunk that timed out put the edits of the chunk before it back, after the apply was undone.
+#[test]
+fn a_late_answer_does_not_bring_half_an_apply_back() {
+    for after in ["commit", "rollback"] {
+        late_answer(after);
+    }
+}
+
+fn late_answer(after: &str) {
+    let mut p = Project::html(&format!("late-{after}"));
+    let page = "<h1>One</h1>\n<p>Two</p>\n";
+    std::fs::write(p.app("index.html"), page).unwrap();
+    let op = |tag: &str, from: &str, to: &str| json!({ "ref": tag, "tag": tag, "originalText": from, "newText": to, "sourceHint": { "file": "index.html" } });
+    let edit = json!({ "id": "e1", "pageUrl": "/", "ops": [op("h1", "One", "Eins"), op("p", "Two", "Zwei")] });
+    put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [edit] }).to_string());
+    p.start_with(&[
+        ("IMPECCABLE_LIVE_COPY_AGENT", "chat"),
+        ("IMPECCABLE_LIVE_MANUAL_EDIT_CHUNK_SIZE", "1"),
+        ("IMPECCABLE_LIVE_APPLY_EVENT_HARD_TIMEOUT_MS", "3000"),
+        ("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS", "0"),
+    ]);
+    let answer = p.request("POST", "/manual-edit-commit?async=1", &json!({}));
+    assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+    let reply = |id: &Value| {
+        let data = json!({ "status": "done", "appliedEntryIds": ["e1"], "files": ["index.html"] });
+        p.request("POST", "/poll", &json!({ "id": id, "type": "done", "data": data }))
+    };
+    let first = p.poll();
+    assert_eq!((&first["type"], &first["chunk"]["total"]), (&json!("manual_edit_apply"), &json!(2)), "{first}");
+    std::fs::write(p.app("index.html"), page.replace("One", "Eins")).unwrap();
+    let answer = reply(&first["id"]);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let mut second = p.poll();
+    for _ in 0..5 {
+        if second["type"] == "manual_edit_apply" && second["id"] != first["id"] {
+            break;
+        }
+        second = p.poll();
+    }
+    assert_eq!(second["chunk"]["index"], json!(2), "{second}");
+    // The agent is slow. The apply ends, and is undone.
+    let transaction = p.app(".impeccable/live/manual-edit-apply-transaction.json");
+    for _ in 0..200 {
+        if !transaction.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!transaction.exists());
+    let undone = std::fs::read_to_string(p.app("index.html")).unwrap();
+    assert_eq!(undone, page, "control");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut expected = page.to_string();
+    if after == "rollback" {
+        // Of a transaction that waited for its user. What it brings back counts from then on.
+        expected = "<h1>One</h1>\n<p>Two</p>\n<p>Three</p>\n".into();
+        let mut t = json!({ "version": 1, "id": "t1", "pageUrl": "/", "entryIds": ["e1"], "files": [{ "file": "index.html", "exists": true, "content": expected }] });
+        t["mac"] = json!(p.signer(&p.app(""), &p.home()).sign("transaction", "", &t.to_string()));
+        put(&transaction, &t.to_string());
+        let answer = p.request("POST", "/manual-edit-repair-decision", &json!({ "action": "rollback", "pageUrl": "/" }));
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), expected, "control");
+    }
+    std::fs::write(p.app("index.html"), page.replace("One", "Eins").replace("Two", "Zwei")).unwrap();
+    let answer = reply(&second["id"]);
+    assert!(answer.starts_with("HTTP/1.1 409") && answer.contains("\"rolledBackFiles\":[\"index.html\"]"), "{answer}");
+    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), expected, "after a {after}");
+}
+
 /// Where no folder can hold a key, the server says that nothing will be restored: at its start, and to `live` and
 /// `live-status`, since the log of one in the background is read by nobody.
 #[test]

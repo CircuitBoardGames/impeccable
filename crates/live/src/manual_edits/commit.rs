@@ -1200,10 +1200,10 @@ fn verification_failures_for_entries(
 }
 
 /// JS: clearAppliedEntries(cwd, appliedEntryIds)
-fn clear_applied_entries(cwd: &str, env: &Env, applied_entry_ids: &[Value]) -> usize {
+fn clear_applied_entries(cwd: &str, env: &Env, applied_entry_ids: &[Value]) -> Result<usize, String> {
     let ids: HashSet<String> = applied_entry_ids.iter().map(|v| key_of(Some(v))).collect();
     if ids.is_empty() {
-        return 0;
+        return Ok(0);
     }
     // Under the buffer lock, from a fresh read: the commit gave up its
     // turnstile turn before the agent ran, so stashes landed meanwhile and
@@ -1220,7 +1220,11 @@ fn clear_applied_entries(cwd: &str, env: &Env, applied_entry_ids: &[Value]) -> u
         });
         cleared
     })
-    .unwrap_or(0)
+}
+
+/// The edits are in the source and still staged: whoever applies again must be told (impeccable#65).
+fn still_staged(message: String) -> Value {
+    json!({ "reason": "applied_edits_still_staged", "message": format!("The edits are in the source, but they could not be taken off the list: {message}. Discard them before the next Apply.") })
 }
 
 /// JS: snapshotRollbackFiles(cwd, files)
@@ -1695,7 +1699,10 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Value {
             continue;
         }
 
-        let cleared = clear_applied_entries(cwd, env, &verified.verified_ids);
+        let cleared = clear_applied_entries(cwd, env, &verified.verified_ids).unwrap_or_else(|e| {
+            current_warnings.push(still_staged(e));
+            0
+        });
         let counts = count_by_page_value(cwd, env);
         let verified_id_set: HashSet<String> = verified
             .verified_ids
@@ -2281,7 +2288,12 @@ fn run_commit(
         ));
     }
 
-    let cleared = clear_applied_entries(cwd, env, &verified_applied_ids);
+    let mut warnings = result_warnings;
+    warnings.extend(arr(post_checks.get("warnings")));
+    let cleared = clear_applied_entries(cwd, env, &verified_applied_ids).unwrap_or_else(|e| {
+        warnings.push(still_staged(e));
+        0
+    });
     let counts = count_by_page_value(cwd, env);
     let mut m = base_result(
         summarize_applied_entries(&get_arr(&batch, "entries"), &verified_applied_ids),
@@ -2291,8 +2303,6 @@ fn run_commit(
         count,
         &page_url,
     );
-    let mut warnings = result_warnings;
-    warnings.extend(arr(post_checks.get("warnings")));
     m.insert("warnings".into(), Value::Array(warnings));
     m.insert("notes".into(), Value::Array(result_notes));
     for (k, v) in counts {
@@ -2357,7 +2367,7 @@ mod tests {
         };
         let mut clears = 0usize;
         while !stasher.is_finished() {
-            clear_applied_entries(&cwd, &env, &[json!("applied")]);
+            clear_applied_entries(&cwd, &env, &[json!("applied")]).unwrap();
             clears += 1;
         }
         let failed = stasher.join().unwrap();
@@ -2390,7 +2400,7 @@ mod tests {
         let torn = "{\n  \"version\": 1,\n  \"entries\": [\n    {\n      \"id\": \"keep\",";
         let file = buffer_path(&cwd, &env);
         std::fs::write(&file, torn).unwrap();
-        assert_eq!(clear_applied_entries(&cwd, &env, &[json!("applied")]), 0);
+        assert!(clear_applied_entries(&cwd, &env, &[json!("applied")]).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), torn);
         let _ = std::fs::remove_dir_all(&cwd);
     }

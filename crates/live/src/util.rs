@@ -357,7 +357,15 @@ pub fn write_file_no_mkdir(path: &str, content: &str) -> std::io::Result<()> {
 /// and an existing file keeps its permissions.
 pub fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
     let path = std::path::Path::new(path);
-    replace_file(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), content)
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let replaced = replace_file(&target, content);
+    // No second file can be made beside it, its name has no room for a longer one, or it is a mount of its own: it can still be
+    // written. Not so with a full disk, where that would leave half of it.
+    use std::io::ErrorKind::{InvalidFilename, PermissionDenied, ResourceBusy};
+    match replaced {
+        Err(e) if matches!(e.kind(), PermissionDenied | InvalidFilename | ResourceBusy) && target.is_file() => std::fs::write(&target, content),
+        other => other,
+    }
 }
 
 /// impeccable#116: write `<root>/<rel>`, a file of the live state. A checkout can commit a link there, or on a folder of
@@ -459,6 +467,28 @@ pub fn js_number(v: Option<&Value>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// impeccable#65: a file that can be written, but not replaced. For the superuser a read-only folder is none.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_replaced_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("impeccable-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("shut")).unwrap();
+        let mode = |bits: u32| std::fs::set_permissions(tmp.join("shut"), std::fs::Permissions::from_mode(bits)).unwrap();
+        for file in [tmp.join("a".repeat(250)), tmp.join("shut/a.html")] {
+            std::fs::write(&file, "before").unwrap();
+            mode(0o555);
+            write_file_atomic(file.to_str().unwrap(), "after").unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+            mode(0o755);
+        }
+        // One that is not there is not made in another way.
+        assert!(write_file_atomic(tmp.join("b".repeat(250)).to_str().unwrap(), "new").is_err());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
     /// impeccable#116: a committed link at a file of the live state is replaced, and one on a folder above it is not followed.
     #[cfg(unix)]
     #[test]

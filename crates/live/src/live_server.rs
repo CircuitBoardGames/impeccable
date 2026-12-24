@@ -2699,6 +2699,7 @@ fn handle_manual_edit_commit(
         .map(|s| json!(s))
         .unwrap_or(Value::Null);
     let mut st = lock(shared);
+    manual_apply::renew_timed_out_snapshots(&mut st);
     if result.get("needsManualDecision") == Some(&Value::Bool(true)) {
         let mut details = Map::new();
         details.insert("pageUrl".into(), page_url_val.clone());

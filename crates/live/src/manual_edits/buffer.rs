@@ -305,3 +305,24 @@ pub fn count_by_page_value(cwd: &str, env: &Env) -> Map<String, Value> {
     m.insert("perPage".into(), Value::Object(per_page));
     m
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A reader sees the old buffer or the new one: it is another file, not the same one written again (impeccable#65).
+    #[test]
+    fn the_buffer_is_replaced_and_not_written_over() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = std::env::temp_dir().join(format!("impeccable-buffer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        let (cwd, env) = (tmp.to_string_lossy().into_owned(), Env::new());
+        let stage = |id: &str| stage_entry(&cwd, &env, &json!({ "id": id, "pageUrl": "/", "ops": [{ "ref": id }] })).unwrap();
+        stage("a");
+        let first = std::fs::File::open(buffer_path(&cwd, &env)).unwrap();
+        stage("b");
+        assert_ne!(first.metadata().unwrap().ino(), std::fs::metadata(buffer_path(&cwd, &env)).unwrap().ino());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+}
