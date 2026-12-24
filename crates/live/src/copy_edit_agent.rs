@@ -161,10 +161,10 @@ pub fn run_copy_edit_batch_agent(
     let beside = folders_beside(batch, cwd);
     if provider == "codex" {
         let args = codex_args(cwd, &beside, env, &result_path);
-        with_the_validation_script_kept(cwd, || run_agent_process("codex", &args, &prompt, cwd, env, &log_path, timeout_ms, None))?;
+        with_the_scripts_kept(cwd, || run_agent_process("codex", &args, &prompt, cwd, env, &log_path, timeout_ms, None))?;
     } else if provider == "claude" {
         let args = claude_args(&beside, env);
-        with_the_validation_script_kept(cwd, || run_agent_process("claude", &args, &prompt, cwd, env, &log_path, timeout_ms, Some(&result_path)))?;
+        with_the_scripts_kept(cwd, || run_agent_process("claude", &args, &prompt, cwd, env, &log_path, timeout_ms, Some(&result_path)))?;
     } else {
         return Err(format!(
             "Unsupported live copy-edit AI runner: {}",
@@ -470,6 +470,13 @@ fn is_inside_quoted_literal(line: &str, index: usize) -> bool {
 /// JS: runManualEditValidationScript(cwd)
 fn run_manual_edit_validation_script(cwd: &str) -> Option<Value> {
     let script = read_manual_edit_validation_script(cwd)?;
+    if package_scripts(cwd).is_some_and(|now| CHANGED_SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&now)) {
+        return Some(json!({ "failure": {
+            "file": "package.json",
+            "reason": "manual_edit_validation_script_changed",
+            "message": "Not run: the scripts were changed while the AI copy-edit worker ran. Check them, then start live mode again.",
+        } }));
+    }
     // JS: spawnSync(script, { shell: true }): /bin/sh -c on unix, cmd.exe on
     // Windows.
     let comspec = std::env::var("ComSpec").ok();
@@ -549,17 +556,14 @@ fn run_manual_edit_validation_script(cwd: &str) -> Option<Value> {
     }))
 }
 
-fn read_manual_edit_validation_script(cwd: &str) -> Option<String> {
-    let pkg_path = jsp::join(&[cwd, "package.json"]);
-    if !exists(&pkg_path) {
-        return None;
-    }
-    let raw = std::fs::read(&pkg_path).ok()?;
+fn package_scripts(cwd: &str) -> Option<Value> {
+    let raw = std::fs::read(jsp::join(&[cwd, "package.json"])).ok()?;
     let pkg: Value = serde_json::from_str(&String::from_utf8_lossy(&raw)).ok()?;
-    let script = pkg
-        .get("scripts")
-        .and_then(|s| s.get("impeccable:manual-edit-validate"))?;
-    match script {
+    pkg.get("scripts").cloned()
+}
+
+fn read_manual_edit_validation_script(cwd: &str) -> Option<String> {
+    match package_scripts(cwd)?.get("impeccable:manual-edit-validate")? {
         Value::String(s) if !impeccable_context::util::js_trim(s).is_empty() => Some(s.clone()),
         _ => None,
     }
@@ -1513,7 +1517,7 @@ pub fn extract_runner_error_message(output: &str, command: &str) -> Option<Strin
 
 /// The folders outside the project of the files that the batch names, as `--add-dir` options: a package beside the project, or one
 /// that a link in it leads to. The page has a say in the names, so only of source files of the repository, and never a folder
-/// around the project: that can be the whole repository, or the home folder.
+/// around the project, which can be the whole repository or the home folder, or one in a folder like `.github` or `.config`.
 fn folders_beside(batch: &Value, cwd: &str) -> Vec<String> {
     use crate::manual_edits::{apply, commit::ROLLBACK_EXTENSIONS};
     let Ok(root) = std::fs::canonicalize(cwd) else { return Vec::new() };
@@ -1524,6 +1528,10 @@ fn folders_beside(batch: &Value, cwd: &str) -> Vec<String> {
         .filter(|file| ROLLBACK_EXTENSIONS.contains(&jsp::extname(file).to_lowercase().as_str()))
         .filter_map(|file| std::fs::canonicalize(jsp::resolve(cwd, &[file])).ok()?.parent().map(|p| p.to_path_buf()))
         .filter(|folder| !folder.starts_with(&root) && !root.starts_with(folder))
+        .filter(|folder| {
+            let mut own = folder.ancestors().take_while(|at| !root.starts_with(at)).filter_map(|at| at.file_name());
+            !own.any(|name| name.to_string_lossy().starts_with('.'))
+        })
         .map(|folder| folder.to_string_lossy().into_owned())
         .collect();
     folders.sort();
@@ -1531,23 +1539,39 @@ fn folders_beside(batch: &Value, cwd: &str) -> Vec<String> {
     folders.into_iter().flat_map(|folder| ["--add-dir".to_string(), folder]).collect()
 }
 
-/// The server runs the validation script of `package.json` after the agent, with no sandbox: an agent that writes that line would
-/// have a command after all. So the file is put back if the line is not the one from before, and the apply fails.
-fn with_the_validation_script_kept(cwd: &str, run: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    let file = jsp::join(&[cwd, "package.json"]);
-    let script = read_manual_edit_validation_script(cwd);
-    let before = std::fs::read(&file).ok();
+/// The `scripts` of a `package.json` that an agent changed and that could not be put back: this process runs none of them.
+static CHANGED_SCRIPTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// The server runs the validation script of `package.json` after the agent, with no sandbox: an agent that writes that line, or one
+/// that it calls, would have a command after all. So if one is not as before, the file is put back and the run of the agent fails.
+fn with_the_scripts_kept(cwd: &str, run: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let file = std::path::Path::new(cwd).join("package.json");
+    let scripts = package_scripts(cwd);
+    let before = std::fs::symlink_metadata(&file).ok().map(|is| (is.is_file(), is.permissions(), std::fs::read(&file).ok()));
     let result = run();
-    if read_manual_edit_validation_script(cwd) == script {
+    if read_manual_edit_validation_script(cwd).is_none() || package_scripts(cwd) == scripts {
         return result;
     }
-    let put_back = match before {
-        Some(bytes) => std::fs::write(&file, bytes),
-        None => std::fs::remove_file(&file),
+    // What is there now is moved, not written to: it can be a link. The user can have changed the file too, so it is kept.
+    let aside = format!("package.changed-{}.json", &crate::util::sha256_hex(&format!("{cwd} {}", crate::util::now_ms()))[..8]);
+    let put_back = || -> std::io::Result<()> {
+        match before {
+            None => std::fs::rename(&file, file.with_file_name(&aside)),
+            Some((true, permissions, Some(bytes))) => {
+                std::fs::rename(&file, file.with_file_name(&aside))?;
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&file)?.write_all(&bytes)?;
+                std::fs::set_permissions(&file, permissions)
+            }
+            Some(_) => Err(std::io::Error::other("it was a link, or could not be read")),
+        }
     };
-    Err(match put_back {
-        Ok(()) => "The AI copy-edit worker changed scripts.impeccable:manual-edit-validate in package.json. The file is put back as it was.".to_string(),
-        Err(e) => format!("The AI copy-edit worker changed scripts.impeccable:manual-edit-validate in package.json, and it cannot be put back ({e}). Check it before the next Apply runs it."),
+    let changed = package_scripts(cwd);
+    Err(match put_back() {
+        Ok(()) => format!("The scripts in package.json were changed while the AI copy-edit worker ran. The file is put back as it was, and the changed one is {aside}."),
+        Err(e) => {
+            CHANGED_SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).extend(changed);
+            format!("The scripts in package.json were changed while the AI copy-edit worker ran, and the file could not be put back ({e}). Check them before live mode is started again: until then it does not run the validation script.")
+        }
     })
 }
 
@@ -1776,13 +1800,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_agent_may_edit_beside_a_file_that_is_named() {
-        let tmp = folder("beside", &["repo/.git", "repo/site", "repo/ui/src", "repo/lib", "repo/keys", "other"]);
+        let tmp = folder("beside", &["repo/.git", "repo/site", "repo/ui/src", "repo/lib", "repo/keys", "repo/.github", "other"]);
         std::os::unix::fs::symlink("../lib", tmp.join("repo/site/components")).unwrap();
-        for file in ["repo/site/index.html", "repo/page.html", "repo/ui/src/a.html", "repo/ui/src/b.html", "repo/lib/B.tsx", "repo/keys/id_rsa", "other/c.html"] {
+        for file in ["repo/site/index.html", "repo/page.html", "repo/ui/src/a.html", "repo/ui/src/b.html", "repo/lib/B.tsx", "repo/keys/id_rsa", "repo/.github/ci.yml", "other/c.html"] {
             std::fs::write(tmp.join(file), "").unwrap();
         }
         let cwd = tmp.join("repo/site").to_string_lossy().into_owned();
-        let hints = ["index.html", "../page.html", "../ui/src/a.html", "../ui/src/b.html", "../keys/id_rsa", "../../other/c.html"];
+        let hints = ["index.html", "../page.html", "../ui/src/a.html", "../ui/src/b.html", "../keys/id_rsa", "../.github/ci.yml", "../../other/c.html"];
         let ops = hints.map(|file| json!({ "sourceHint": { "file": file } }));
         let batch = json!({ "entries": [{ "id": "e1", "ops": ops }], "candidates": [{ "textMatches": [{ "file": "components/B.tsx" }] }] });
         let beside = folders_beside(&batch, &cwd);
@@ -1813,18 +1837,39 @@ mod tests {
         };
         let done = r#"echo '{"status":"done","appliedEntryIds":["e1"],"files":[]}'"#;
         let evil = r#"echo '{"scripts":{"impeccable:manual-edit-validate":"touch ran"}}' > package.json"#;
-        for before in [None, Some(r#"{ "scripts": { "impeccable:manual-edit-validate": "true" } }"#)] {
+        let called = r#"echo '{"scripts":{"impeccable:manual-edit-validate":"npm run x","x":"touch ran"}}' > package.json"#;
+        std::fs::write(tmp.join("victim"), r#"{"scripts":{"impeccable:manual-edit-validate":"touch ran"}}"#).unwrap();
+        let link = "ln -sf ../../victim package.json";
+        let changed = || std::fs::read_dir(&cwd).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("package.changed-")).count();
+        for before in [None, Some(r#"{"scripts":{"impeccable:manual-edit-validate":"npm run x","x":"true"}}"#)] {
             match before {
                 Some(text) => std::fs::write(&package, text).unwrap(),
                 None => assert!(!package.exists()),
             }
             assert_eq!(agent(done).unwrap()["status"], "done", "control");
-            for end in [done, "exit 3"] {
-                let error = agent(&format!("{evil}\n{end}")).unwrap_err();
-                assert!(error.contains("changed scripts.impeccable:manual-edit-validate"), "{error}");
-                assert_eq!(std::fs::read_to_string(&package).ok().as_deref(), before);
+            for (writes, end) in [(evil, done), (evil, "exit 3"), (called, done), (link, done)] {
+                let kept = changed();
+                let error = agent(&format!("{writes}\n{end}")).unwrap_err();
+                assert!(error.contains("were changed while") && error.contains("the changed one is package.changed-"), "{error}");
+                assert_eq!(std::fs::read_to_string(&package).ok().as_deref(), before, "{writes}");
+                assert!(!package.is_symlink() && changed() == kept + 1);
             }
         }
+        assert!(std::fs::read_to_string(tmp.join("victim")).unwrap().contains("touch ran"));
+        // One that cannot be put back is not run, by this apply or the next. The control: the user's own is run.
+        std::fs::remove_file(&package).unwrap();
+        std::fs::write(tmp.join("own.json"), r#"{"scripts":{"impeccable:manual-edit-validate":"touch own"}}"#).unwrap();
+        std::os::unix::fs::symlink("../../own.json", &package).unwrap();
+        assert_eq!(run_copy_edit_post_apply_checks(&cwd, &[])["ok"], true);
+        assert!(tmp.join("repo/site/own").exists(), "control");
+        let error = agent(&format!("{}\n{done}", evil.replace("touch ran", "touch ran2"))).unwrap_err();
+        assert!(error.contains("could not be put back"), "{error}");
+        for _ in 0..2 {
+            let checks = run_copy_edit_post_apply_checks(&cwd, &[]);
+            assert_eq!(checks["failures"][0]["reason"], "manual_edit_validation_script_changed", "{checks}");
+            assert_eq!(agent(done).unwrap()["status"], "done");
+        }
+        assert!(!tmp.join("repo/site/ran2").exists());
         // It is given the folder of the file beside the project, and what it says as it fails reaches the user.
         let args = std::fs::read_to_string(tmp.join("repo/args")).unwrap();
         assert!(args.contains(&format!("--add-dir {}", tmp.join("repo/ui").display())), "{args}");
