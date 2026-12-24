@@ -1720,14 +1720,14 @@ fn the_ignore_block_is_not_written_out_of_the_project() {
 #[test]
 fn a_committed_journal_touches_only_what_live_mode_wrote() {
     let tag = "<!-- impeccable-live-start -->\n<script src=\"http://localhost:8400/live.js\"></script>\n<!-- impeccable-live-end -->\n";
-    let env = b"KEY=1\n\n\n\nimport ImpeccableLiveRoot from 'x';\n".to_vec();
+    let env = b"KEY=1\n\n\n\nimport ImpeccableLiveRoot from '../impeccable/ImpeccableLiveRoot';\n".to_vec();
     let database = [b"SQLite\xff\xfe\x00".to_vec(), tag.as_bytes().to_vec()].concat();
     let own = b"<p>impeccable, by hand</p>\n".to_vec();
     // Notes about live mode have its marks.
     let notes = b"<!-- impeccable-live-start -->\nmine\n<!-- impeccable-live-end -->\n\n\n\n<!-- impeccable-live-svelte-start -->\n".to_vec();
     let around = [tag.as_bytes(), b"<!-- impeccable-live-start --> mine ", tag.as_bytes()].concat();
     let layout = b"<!-- impeccable-live-svelte-start -->\n<ImpeccableLiveRoot />\n<!-- impeccable-live-svelte-end -->\n".to_vec();
-    let root = b"{/* impeccable-live-tanstack-start */}\nimport ImpeccableLiveRoot from 'x';\n".to_vec();
+    let root = b"{/* impeccable-live-tanstack-start */}\nimport ImpeccableLiveRoot from '../impeccable/ImpeccableLiveRoot';\n".to_vec();
     let created = |path: &str, marker: &str| json!({ "kind": "created", "path": path, "marker": marker, "pruneTo": "." });
     let patched = |path: &str, patch: &str| json!({ "kind": "patched", "path": path, "patch": patch });
     let marked = |path: &str, patch: &str, marker: &str| json!({ "kind": "patched", "path": path, "patch": patch, "markers": [marker] });
@@ -1891,6 +1891,12 @@ fn an_adapter_leaves_a_component_of_the_users_own() {
                 assert_eq!(read(patched).matches("import ImpeccableLiveRoot").count(), 1, "{}", read(patched));
                 assert_eq!(p.json(remove)["ok"], json!(true));
                 assert!(!read(patched).contains("mpeccable"), "{}", read(patched));
+            }
+            // One of the user's own, from elsewhere, is not live mode's.
+            for own in ["import ImpeccableLiveRoot from \"@/mine/ImpeccableLiveRoot\";\n", "import ImpeccableLiveRoot from '@/mine/ImpeccableLiveRoot'\n"] {
+                put(&p.app(patched), own);
+                assert_eq!(p.json(remove)["results"][0]["removed"], json!(false));
+                assert_eq!(read(patched), own);
             }
             continue;
         }
