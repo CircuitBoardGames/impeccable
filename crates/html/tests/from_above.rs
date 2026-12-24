@@ -11,7 +11,14 @@ use std::time::{Duration, Instant};
 
 /// `<body>` and the elements in it by their `id`, each with the styles that are given for it.
 fn page(html: &str, styles: &[(&str, &[(&str, &str)])]) -> StaticDocument {
-    let mut doc = StaticDocument::parse(&format!("<!doctype html><html><body id=body>{html}</body></html>"));
+    styled(StaticDocument::parse(&source(html)), styles)
+}
+
+fn source(html: &str) -> String {
+    format!("<!doctype html><html><body id=body>{html}</body></html>")
+}
+
+fn styled(mut doc: StaticDocument, styles: &[(&str, &[(&str, &str)])]) -> StaticDocument {
     for (id, own) in styles {
         let node = at(&doc, id).id();
         restyle(&mut doc, node, own);
@@ -129,7 +136,9 @@ fn only_the_innermost_card_in_a_card_is_reported() {
 /// The time that `ask` takes for all elements of a page of `tag`s nested `depth` deep.
 fn time(depth: usize, tag: &str, class: &str, ask: impl Fn(&StaticDocument, &[StaticElement<'_>])) -> Duration {
     let html = format!("<{tag} class='{class}'>").repeat(depth) + "text that is long enough";
-    let doc = page(&html, &[("body", &[("backgroundImage", "linear-gradient(#000000, #ffffff)")])]);
+    // Not by `parse`, which limits the depth: then a walk to the top for each element is not slow enough to be seen.
+    let doc = StaticDocument::new(scraper::Html::parse_document(&source(&html)));
+    let doc = styled(doc, &[("body", &[("backgroundImage", "linear-gradient(#000000, #ffffff)")])]);
     let mut all = doc.query_selector_all("*");
     // The deepest one first, as that is the longest walk, then the others from the top.
     all.rotate_right(1);
@@ -148,7 +157,7 @@ fn a_deep_page_does_not_take_the_square_of_its_depth() {
     let each = |ask: fn(&StaticElement<'_>)| time(DEPTH, "span", "", |_, all| all.iter().for_each(ask));
     let times = [
         ("background", each(|el| assert!(!resolve_background_info(el, None).unresolved))),
-        ("gradient", each(|el| assert_eq!(resolve_gradient_stops(el, None).is_some(), el.tag_lower() != "html"))),
+        ("gradient", each(|el| assert_eq!(resolve_gradient_stops(el, None).is_some(), !matches!(el.tag_lower().as_str(), "html" | "head")))),
         ("font size", each(|el| assert_eq!(resolve_font_size_px(el), 16.0))),
         ("color above", each(|el| assert!(colored_ancestor(el).is_none()))),
         ("opacity", each(|el| assert!(faded_from(el).is_none()))),

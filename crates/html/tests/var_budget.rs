@@ -69,10 +69,10 @@ fn a_page_cannot_ask_for_any_amount_of_text() {
 fn a_step_to_an_ancestor_is_paid_for() {
     // Each level has a property, so a name that nobody declares is looked for in each. A long name costs more at each step.
     let css = format!("*{{--y:0}} b{{color:var(--{})}}", "n".repeat(6_400));
-    let (doc, refused) = styled(&css, &format!("<html><body>{}{}", "<div>".repeat(1_500), "<b>x</b>".repeat(200)));
+    let (doc, refused) = styled(&css, &format!("<html><body>{}{}", "<div>".repeat(500), "<b>x</b>".repeat(600)));
     assert!(refused > 0);
-    assert_eq!(doc.query_selector_all("b").len(), 200);
-    let (_, refused) = styled("*{--y:0} b{color:var(--n)}", &format!("<html><body>{}{}", "<div>".repeat(1_500), "<b>x</b>".repeat(200)));
+    assert_eq!(doc.query_selector_all("b").len(), 600);
+    let (_, refused) = styled("*{--y:0} b{color:var(--n)}", &format!("<html><body>{}{}", "<div>".repeat(500), "<b>x</b>".repeat(600)));
     assert_eq!(refused, 0);
 }
 

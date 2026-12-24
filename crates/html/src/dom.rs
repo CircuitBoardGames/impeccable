@@ -93,7 +93,33 @@ pub fn parse_html(source: &str) -> Html {
     let mut html = html5ever::parse_document(sink, opts).one(source);
     flatten_fragments(&mut html);
     unwrap_synthesized_wrappers(&mut html, source);
+    limit_depth(&mut html);
     html
+}
+
+/// The deepest level that an element can be on, where `<html>` is on level 1. It is the one of Chrome's HTML parser: 512 below `<html>`
+/// (`kMaximumHTMLParserDOMTreeDepth`), measured in Chromium 156.
+const MAX_DEPTH: usize = 513;
+
+/// Put each element that would be deeper than [`MAX_DEPTH`] beside its parent, after it, as Chrome's parser does. All elements stay, in
+/// the same order, and a text stays in its element. Many rules walk up from each element, and `:has` in the page's own CSS recurses once for each level: a file nested
+/// tens of thousands deep ended the process (impeccable#153).
+fn limit_depth(html: &mut Html) {
+    let mut next = vec![(html.tree.root().id(), 0)];
+    while let Some((id, depth)) = next.pop() {
+        let Some(node) = html.tree.get(id) else { continue };
+        let children: Vec<NodeId> = node.children().filter(|n| n.value().is_element()).map(|n| n.id()).collect();
+        if depth == MAX_DEPTH {
+            let mut last = id;
+            for &child in &children {
+                if let Some(mut last) = html.tree.get_mut(last) {
+                    last.insert_id_after(child);
+                }
+                last = child;
+            }
+        }
+        next.extend(children.into_iter().rev().map(|child| (child, MAX_DEPTH.min(depth + 1))));
+    }
 }
 
 static HTML_TAG_RE: Lazy<Regex> =
@@ -621,5 +647,43 @@ mod tests {
         let full = StaticDocument::parse("<!-- <html> --><html><body><p>x</p></body></html>");
         let tags: Vec<String> = full.all_elements().iter().map(|e| e.tag_lower()).collect();
         assert_eq!(tags, vec!["html", "body", "p"]);
+    }
+
+    /// impeccable#153. `<html>`, `<body>` and the `<span>`s are the first levels. Chromium 156 builds the same trees from these pages.
+    #[test]
+    fn what_is_too_deep_goes_beside_its_parent() {
+        let parse = |spans: usize| {
+            let open = "<span>".repeat(spans);
+            StaticDocument::parse(&format!("<!doctype html><html><body>{open}before<b>one<i>two<u>three</u></i></b>after<s>four</s></body></html>"))
+        };
+        let level = |el: &StaticElement<'_>| std::iter::successors(Some(*el), |el| el.parent_element()).count();
+        let last = |doc: &StaticDocument| -> Vec<(String, usize, String)> {
+            let all = doc.query_selector_all("*");
+            all[all.len() - 5..].iter().map(|el| (el.tag_lower(), level(el), el.direct_text())).collect()
+        };
+        let row = |tag: &str, level: usize, text: &str| (tag.to_string(), level, text.to_string());
+        let max = MAX_DEPTH;
+        // Just deep enough: `<u>` is on the last level.
+        assert_eq!(
+            last(&parse(max - 5)),
+            [row("span", max - 3, "beforeafter"), row("b", max - 2, "one"), row("i", max - 1, "two"), row("u", max, "three"), row("s", max - 2, "four")]
+        );
+        // `<i>` stays in `<b>`, and `<u>` goes beside it.
+        assert_eq!(
+            last(&parse(max - 4)),
+            [row("span", max - 2, "beforeafter"), row("b", max - 1, "one"), row("i", max, "two"), row("u", max, "three"), row("s", max - 1, "four")]
+        );
+        // The last `<span>` is on the last level: all go beside it, in the order they had. Its text stays.
+        let doc = parse(max - 2);
+        assert_eq!(
+            last(&doc),
+            [row("span", max, "beforeafter"), row("b", max, "one"), row("i", max, "two"), row("u", max, "three"), row("s", max, "four")]
+        );
+        assert_eq!(doc.query_selector_all("*").len(), max + 4);
+        // More of them than levels are left.
+        let doc = parse(3 * max);
+        assert_eq!(doc.query_selector_all("*").len(), 3 * max + 6);
+        assert_eq!(doc.query_selector_all("*").iter().map(level).max(), Some(max));
+        assert_eq!(doc.body().unwrap().text_content(), "beforeafteronetwothreefour");
     }
 }
