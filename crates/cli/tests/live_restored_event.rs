@@ -1570,6 +1570,8 @@ fn live_mode_does_not_start_in_a_linked_state_folder() {
     };
     let commands = [
         "live-inject --port 8400", "live-inject --remove", "live-status", "live-status --help", "live-resume", "live-server stop",
+        "live-accept --id ab12cd34 --discard", "live-complete --id ab12cd34", "live-wrap --id ab12cd34 --count 3 --query Hi",
+        "live-insert --id ab12cd34 --count 3 --query Hi --position after", "live-generate --selector h1 --action bolder",
         "live-poll --timeout=100", "live-discard-manual-edits", "live-commit-manual-edits",
     ];
     let refused = |p: &Project, what: &str| {
@@ -1650,15 +1652,34 @@ fn a_running_server_leaves_a_folder_that_became_a_link_alone() {
     }
 }
 
-/// impeccable#116: a missing config is one the agent is told to create at that path.
+/// impeccable#116: the agent writes a config that is missing or bad at the path it is told, and so through a link.
 #[test]
-fn a_config_that_is_a_link_to_nothing_is_not_missing() {
+fn a_config_that_is_a_link_is_not_called_missing_or_bad() {
     let p = Project::html("config-link");
     let config = p.app(".impeccable/live/config.json");
+    let error = |args: &[&str]| p.json(args)["error"].as_str().unwrap_or("none").to_string();
+    let boot = ["live", "--allow-missing-context"];
+    let good = std::fs::read_to_string(&config).unwrap();
+    put(&config, "bad");
+    assert_eq!(error(&boot), "config_invalid", "control");
     std::fs::remove_file(&config).unwrap();
-    assert_eq!(p.json(&["live-inject", "--check"])["error"], json!("config_missing"), "control");
-    std::os::unix::fs::symlink(p.tmp.join("victim/new.json"), &config).unwrap();
-    assert_eq!(p.json(&["live-inject", "--check"])["error"], json!("config_link_broken"));
+    assert_eq!(error(&boot), "config_missing", "control");
+    put(&p.tmp.join("other/bad.json"), "{}");
+    for target in ["victim/new.json", "victim/notes.txt", "other/bad.json"] {
+        std::os::unix::fs::symlink(p.tmp.join(target), &config).unwrap();
+        assert_eq!(error(&boot), "config_is_a_link", "{target}");
+        let inject = p.run(&["live-inject", "--port", "8400"]);
+        let said = String::from_utf8_lossy(&inject.stderr).into_owned();
+        assert!(inject.status.code() == Some(1) && !said.contains("config_missing"), "{target}: {said}");
+        let generate = p.json(&["live-generate", "--boot", "--selector", "h1", "--action", "bolder"]);
+        assert!(generate["_instructions"].as_str().unwrap().contains("ask before you remove anything"), "{generate}");
+        std::fs::remove_file(&config).unwrap();
+    }
+    p.victim_untouched();
+    // A link to a good one is read as before.
+    put(&p.tmp.join("other/good.json"), &good);
+    std::os::unix::fs::symlink(p.tmp.join("other/good.json"), &config).unwrap();
+    assert_eq!(p.json(&["live-inject", "--check"])["ok"], json!(true));
 }
 
 /// impeccable#116: without a `.git`, the ignore block goes to `.gitignore`.
@@ -1674,7 +1695,8 @@ fn the_ignore_block_is_not_written_out_of_the_project() {
         assert_eq!((&answer["changed"], &answer["error"]), (&json!(false), &json!("file_outside_project")), "{answer}");
         // `live` says so too.
         p.start();
-        assert_eq!(p.json(&["live", "--allow-missing-context"])["gitIgnoreError"], json!("file_outside_project"));
+        let boot = p.json(&["live", "--allow-missing-context"]);
+        assert!(boot["gitIgnoreNote"].as_str().is_some_and(|note| note.contains(".gitignore is a link")), "{boot}");
         p.kill();
         p.victim_untouched();
         std::fs::remove_file(&at).unwrap();

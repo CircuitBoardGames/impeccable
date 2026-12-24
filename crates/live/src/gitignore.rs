@@ -50,7 +50,7 @@ pub struct GitIgnoreResult {
     pub file: String,
     pub mode: &'static str,
     pub changed: bool,
-    /// impeccable#116: `.gitignore` is a link that leads out of the project and its repository, or to nothing, and was left alone.
+    /// impeccable#116: `.gitignore` is a link that leads out of the project and its repository, to nothing or to a folder that is no source, and was left alone.
     pub outside: bool,
     pub patterns: Vec<String>,
 }

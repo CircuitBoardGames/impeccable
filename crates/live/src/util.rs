@@ -500,6 +500,15 @@ mod tests {
             std::fs::create_dir_all(&live).unwrap();
         }
         write_state_file(&app, ".impeccable/live/x.json", "ours").unwrap();
+        // Nor is an evidence file deleted through one.
+        let evidence = serde_json::json!(".impeccable/live/manual-edit-evidence/e9.json");
+        let remove = || crate::manual_edits::apply::remove_manual_apply_evidence(Some(&evidence), &app, &env);
+        std::fs::write(tmp.join("other/e9.json"), "theirs").unwrap();
+        symlink(tmp.join("other"), live.join("manual-edit-evidence")).unwrap();
+        assert!(!remove() && tmp.join("other/e9.json").exists());
+        std::fs::remove_file(live.join("manual-edit-evidence")).unwrap();
+        std::fs::rename(tmp.join("other"), live.join("manual-edit-evidence")).unwrap();
+        assert!(remove(), "control");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

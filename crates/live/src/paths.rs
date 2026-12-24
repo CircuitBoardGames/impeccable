@@ -147,7 +147,7 @@ pub fn remove_live_server_info(cwd: &str, env: &Env) {
     }
 }
 
-/// impeccable#116: a record behind a link is another project's.
+/// impeccable#116: a record behind a link is another project's. With any folder of the state linked, none is deleted.
 fn remove_own_record(file: &str, cwd: &str, env: &Env) {
     if crate::roots::linked_state(cwd, env).is_none() {
         let _ = std::fs::remove_file(file);

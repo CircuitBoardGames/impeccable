@@ -40,6 +40,18 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     inject_cli(&argv, io)
 }
 
+/// The answer for a config that is missing or bad. The agent then writes one at `path`. impeccable#116: a checkout can commit
+/// a link there, and that write would go to what it leads to, so a link has an answer of its own.
+fn no_config(error: &str, message: Option<String>, path: &str) -> Value {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return json!({ "ok": false, "error": "config_is_a_link", "message": "The live config is a link, and what it leads to is missing or no live config. Write nothing at this path: it would go to where the link leads. Tell the user; if they agree, remove the link itself and then set live mode up.", "path": path });
+    }
+    match message {
+        Some(message) => json!({ "ok": false, "error": error, "message": message, "path": path }),
+        None => json!({ "ok": false, "error": error, "path": path }),
+    }
+}
+
 /// JS: injectCli() against an already-entered cwd.
 pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     let has = |flag: &str| args.iter().any(|a| a == flag);
@@ -52,19 +64,8 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     let config_path = resolve_live_config_path(&cwd, &env);
 
     if has("--check") {
-        // impeccable#116: a link to nothing is not a missing or bad file: for these the agent writes the config at that path, through the link.
-        if !exists(&config_path) && !crate::session::nothing_at(&config_path) {
-            let answer = json!({ "ok": false, "error": "config_link_broken", "message": "The config is a link that leads to no file. Do not create that file: tell the user, and remove the link first.", "path": config_path });
-            println(io, &json_compact(&answer));
-            return 0;
-        }
         if !exists(&config_path) {
-            println(
-                io,
-                &json_compact(
-                    &json!({ "ok": false, "error": "config_missing", "path": config_path }),
-                ),
-            );
+            println(io, &json_compact(&no_config("config_missing", None, &config_path)));
             return 0;
         }
         let text = safe_read(&config_path).unwrap_or_default();
@@ -73,22 +74,12 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
             Err(_) => {
                 let msg = crate::json_error::json_parse_error(&text)
                     .unwrap_or_else(|| "Unexpected end of JSON input".to_string());
-                println(
-                    io,
-                    &json_compact(
-                        &json!({ "ok": false, "error": "config_invalid", "message": msg, "path": config_path }),
-                    ),
-                );
+                println(io, &json_compact(&no_config("config_invalid", Some(msg), &config_path)));
                 return 0;
             }
         };
         if let Err(msg) = validate_config(&cfg) {
-            println(
-                io,
-                &json_compact(
-                    &json!({ "ok": false, "error": "config_invalid", "message": msg, "path": config_path }),
-                ),
-            );
+            println(io, &json_compact(&no_config("config_invalid", Some(msg), &config_path)));
             return 0;
         }
         println(
@@ -99,10 +90,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     }
 
     if !exists(&config_path) {
-        eprintln(
-            io,
-            &json_compact(&json!({ "ok": false, "error": "config_missing", "path": config_path })),
-        );
+        eprintln(io, &json_compact(&no_config("config_missing", None, &config_path)));
         return 1;
     }
     let text = safe_read(&config_path).unwrap_or_default();

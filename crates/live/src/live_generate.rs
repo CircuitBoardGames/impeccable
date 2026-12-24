@@ -347,6 +347,7 @@ fn run_boot(args: &[String], original_cwd: &std::path::Path, io: &Io, dev_url_hi
             "config_missing" | "config_invalid" => "The live config is missing or invalid: follow reference/live-setup.md to create .impeccable/live/config.json, then rerun this command.",
             "target_selection_required" => "Several apps live here: ask the user which one, then rerun this command with --target <a file inside that app>.",
             "context_missing" => "The boot refused for missing context even though this verb asks it to proceed; rerun with the boot's own flags to see why.",
+            "state_folder_not_real" | "config_is_a_link" => "Live mode does not follow the link at `path`. Tell the user what `hint` or `message` says and ask before you remove anything; rerun this command after that.",
             _ => "The boot refused; its fields say why. Fix that, then rerun this command.",
         };
         payload.insert("ok".into(), json!(false));
@@ -362,7 +363,7 @@ fn run_boot(args: &[String], original_cwd: &std::path::Path, io: &Io, dev_url_hi
 fn boot_summary(boot: &Map<String, Value>) -> Value {
     let mut m = Map::new();
     for key in [
-        "devUrl", "pageFiles", "refusedFiles", "projectRoot", "targetPath", "liveBarHidden", "contextMissing", "contextNote",
+        "devUrl", "pageFiles", "refusedFiles", "gitIgnoreNote", "projectRoot", "targetPath", "liveBarHidden", "contextMissing", "contextNote",
         "hasProduct", "product", "productPath", "hasDesign", "design", "designPath", "hasSurfaceBrief",
         "surfaceBrief", "surfaceBriefPath",
     ] {

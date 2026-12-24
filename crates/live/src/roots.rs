@@ -516,7 +516,7 @@ pub fn linked_state_folder(root: &str) -> Option<String> {
         .find(|rel| !crate::svelte_component::session_root_inside(root, rel))
 }
 
-pub const LINKED_STATE_HINT: &str = "Live mode keeps its own files there and follows no link. Ask the user whether it is theirs. If it is a link and is to go, remove only the link, never what it leads to. A live server that was started before still runs, and its script tag is still in the page.";
+pub const LINKED_STATE_HINT: &str = "Live mode keeps its own files there and follows no link. Ask the user whether it is theirs. If it is a link and is to go, remove only the link, never what it leads to. If a live server was started here before, it may still run: end its process, and take the lines from impeccable-live-start to impeccable-live-end out of the page.";
 
 /// The first such folder of the state that a command run in `cwd` uses: that of `cwd`, or of its project where that is another.
 /// What a server does later asks again: a checkout can put a link there while it runs.

@@ -17,6 +17,8 @@ use impeccable_context::context::resolve_target_selection;
 use impeccable_context::surface_briefs::resolve_surface_brief;
 use serde_json::{json, Map, Value};
 
+const GIT_IGNORE_NOTE: &str = "This project's .gitignore is a link that leads out of it, or to nothing, so nothing was written to it: git does not ignore live mode's own files here, server.json with its token among them. Tell the user not to commit .impeccable/live.";
+
 const HELP: &str = "Usage: impeccable live
 
 Prepare everything for live variant mode in a single command:
@@ -341,8 +343,8 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         if let Some(warning) = status.as_ref().and_then(|s| s.get("sessionWarning")) {
             obj.insert("sessionWarning".into(), warning.clone());
         }
-        if let Some(error) = inject_result.as_ref().and_then(|r| r.get("gitIgnore")?.get("error")) {
-            obj.insert("gitIgnoreError".into(), error.clone());
+        if inject_result.as_ref().is_some_and(|r| r.pointer("/gitIgnore/error").is_some()) {
+            obj.insert("gitIgnoreNote".into(), json!(GIT_IGNORE_NOTE));
         }
         if !refused_files.is_empty() {
             obj.insert("refusedFiles".into(), json!(refused_files));
