@@ -1195,6 +1195,12 @@ fn a_discard_that_gives_nothing_back_ends_the_apply() {
     late_answer("discard of a moved apply");
 }
 
+/// The same where the user wrote in the file since: that stays, and so does the copy, as nobody can tell whether all the edits are out.
+#[test]
+fn a_discard_of_a_moved_apply_keeps_the_copy_if_the_user_wrote() {
+    late_answer("discard of a moved apply, and the user wrote");
+}
+
 /// The same where a file cannot be written. The only copy of the text from before stays.
 #[test]
 fn a_discard_that_cannot_write_leaves_the_copy() {
@@ -1321,7 +1327,7 @@ fn late_answer(case: &str) {
         after(&first)
     });
     // Not the text of the edit in some cases, so that the apply needs a repair.
-    let half = page.replace("One", if ["decision", "later repair", "discard in repair", "discard of a moved apply", "discard that cannot write"].contains(&case) { "Einz" } else { "Eins" });
+    let half = page.replace("One", if ["decision", "later repair", "discard in repair", "discard of a moved apply", "discard of a moved apply, and the user wrote", "discard that cannot write"].contains(&case) { "Einz" } else { "Eins" });
     write(&half);
     // Only now: a file that was there when the apply began would be in its transaction.
     if ["discard", "undone, and the user wrote"].contains(&case) {
@@ -1370,7 +1376,7 @@ fn late_answer(case: &str) {
             assert_eq!(on_disk(), half);
             return;
         }
-        "discard of a moved apply" | "discard that cannot write" => {
+        "discard of a moved apply" | "discard of a moved apply, and the user wrote" | "discard that cannot write" => {
             let copies = || {
                 let names = std::fs::read_dir(p.app(".impeccable/live/cache")).into_iter().flatten().map(|e| e.unwrap().path());
                 names.filter(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("<h1>One</h1>"))).count()
@@ -1398,10 +1404,15 @@ fn late_answer(case: &str) {
                 assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
                 ended("manual_edit_commit_done");
             }
+            let the_users = if case.ends_with("and the user wrote") { "<p>Mine</p>\n" } else { "" };
+            if !the_users.is_empty() {
+                write(&format!("{half}{the_users}"));
+            }
             let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
             assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"canceledApplyEvents\":[{"), "{answer}");
             ended("manual_edit_commit_done");
-            let left = if case == "discard of a moved apply" { (0, page.to_string()) } else { (1, half) };
+            // Where not all is as it was, the only copy of the text from before stays.
+            let left = if case == "discard that cannot write" { (1, half) } else { (usize::from(!the_users.is_empty()), format!("{page}{the_users}")) };
             assert_eq!((copies(), on_disk()), left);
             return;
         }

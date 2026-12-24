@@ -490,6 +490,33 @@ mod tests {
         assert_eq!(undone(&ops, "<p>Two</p>\n<p>Three</p>\n<hr>\n", "<hr>\n"), ("<p>Two</p>\n<hr>\n".to_string(), true));
     }
 
+    /// Of a text that is there twice the hint says which one: on its line, or the first one below it, where it is the line of the tag.
+    #[test]
+    fn the_hint_says_which_of_two() {
+        let before = "<b>3</b>\n<p\n  class=\"x\">\n  3\n</p>\n";
+        for (line, now) in [(1, before.replacen('3', "4", 1)), (2, before.replace("  3", "  4"))] {
+            assert_eq!(undone(&[op("3", "4", "a.html", line)], before, &now), (before.to_string(), false), "{line}");
+        }
+        // A hint of another file says nothing of this one.
+        assert_eq!(undone(&[op("3", "4", "b.html", 1)], "<b>3</b>\n", "<b>4</b>\n"), ("<b>4</b>\n".to_string(), true));
+    }
+
+    #[test]
+    fn what_is_not_the_edit_alone_stays() {
+        // One line for two, of which one only is the place of an edit.
+        let now = "<p>Mine</p>\n<hr>\n";
+        assert_eq!(undone(&[op("Two", "Zwei", "a.html", 1)], "<p>Two</p>\n<p>Three</p>\n<hr>\n", now), (now.to_string(), true));
+        // The same letters in a longer word.
+        let ops = [json!({ "originalText": "Read", "newText": "Learn" })];
+        let before = "<b>Read</b>\n<hr>\n<p>Readers</p>\n";
+        assert_eq!(undone(&ops, before, "<b>Learn</b>\n<hr>\n<p>Learners</p>\n"), ("<b>Read</b>\n<hr>\n<p>Learners</p>\n".to_string(), true));
+        // A line that the user added right below an edit that is only in a tag.
+        let ops = [json!({ "originalText": "Read more", "newText": "Learn more" })];
+        let before = "<img alt=\"Read more\">\n<hr>\n<b>Read more</b>\n";
+        let now = "<img alt=\"Learn more\">\n<p>Mine</p>\n<hr>\n<b>Learn more</b>\n";
+        assert_eq!(undone(&ops, before, now), (before.replace("<hr>", "<p>Mine</p>\n<hr>"), true));
+    }
+
     #[test]
     fn a_short_text_is_not_found_in_a_word_or_a_tag() {
         let ops = [json!({ "originalText": "a", "newText": "b" })];
