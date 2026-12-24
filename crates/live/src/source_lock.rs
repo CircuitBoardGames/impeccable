@@ -240,6 +240,19 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
+    /// impeccable#92: a checkout can commit a link at the file that the waiters lock.
+    #[test]
+    fn a_link_at_the_judge_makes_no_file_outside() {
+        let (tmp, cwd, env) = project("judge");
+        let lock_path = source_lock_path("a.json", &cwd, &env);
+        std::fs::create_dir_all(std::path::Path::new(&lock_path).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(tmp.join("outside"), format!("{lock_path}.judge")).unwrap();
+        std::fs::write(&lock_path, json!({ "token": "t" }).to_string()).unwrap();
+        assert!(with_source_lock("a.json", "test", &cwd, &env, 1_000.0, || ()).is_ok());
+        assert!(!tmp.join("outside").exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
     #[test]
     fn a_panic_gives_the_lock_back() {
         let (tmp, cwd, env) = project("panic");

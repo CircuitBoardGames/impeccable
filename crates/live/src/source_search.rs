@@ -256,6 +256,18 @@ fn place_in_repo(dir: &str, cwd: &str) -> Option<std::path::PathBuf> {
     real.strip_prefix(&base).ok().map(|rel| rel.to_path_buf())
 }
 
+/// Whether `file` is named in the project or its repository and a link leads it out of there: a checkout can commit one to any file of
+/// the user (impeccable#92). A file that is named outside, by the user's own settings, is not judged. Also true for one that is missing.
+pub fn leads_out(file: &str, cwd: &str) -> bool {
+    let named = jsp::resolve(cwd, &[file]);
+    let root = std::path::PathBuf::from(cwd);
+    let inside = [std::fs::canonicalize(&root).ok(), Some(root)]
+        .into_iter()
+        .flatten()
+        .any(|root| std::path::Path::new(&named).starts_with(repo_of(&root).unwrap_or(root)));
+    inside && place_in_repo(&named, cwd).is_none()
+}
+
 /// Whether a path component names one of `NEVER_SOURCE_DIRS`, on a filesystem that ignores case or trailing dots too.
 fn is_never_source(name: &str) -> bool {
     let name = name.trim_end_matches(['.', ' ']);

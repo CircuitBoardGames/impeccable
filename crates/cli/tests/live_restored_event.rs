@@ -1432,6 +1432,42 @@ fn a_knob_value_puts_no_markup_into_the_source() {
     assert!(page.contains(&format!("impeccable-param-values {ID}: {{\"x\":0.5}} -->")), "control: {out:?} {page}");
 }
 
+/// impeccable#92: a committed link gave the page, or the agent, a file of the user's.
+#[cfg(unix)]
+#[test]
+fn a_committed_link_shows_no_file_of_the_users() {
+    use std::os::unix::fs::symlink;
+    let mut p = Project::html("read-links");
+    let (design, sidecar, list) = (p.app("DESIGN.md"), p.app(".impeccable/design.json"), p.app(".impeccable/live/pending-manual-edits.json"));
+    put(&p.tmp.join("victim/keys.json"), r#"{"secret":"hidden","entries":[{"id":"hidden","pageUrl":"/","ops":[{"ref":"a"}]}]}"#);
+    symlink(p.tmp.join("victim/notes.txt"), &design).unwrap();
+    symlink(p.tmp.join("victim/keys.json"), &sidecar).unwrap();
+    p.start();
+    let get = |target: &str| p.request("GET", target, &json!({}));
+    let raw = get("/design-system/raw");
+    assert!(raw.starts_with("HTTP/1.1 404") && !raw.contains("mine"), "{raw}");
+    let both = get("/design-system.json");
+    assert!(both.starts_with("HTTP/1.1 404") && !both.contains("hidden"), "{both}");
+    // A link inside the project is followed as before.
+    for (link, to, text) in [(&design, "docs/d.md", "# Ours\n"), (&sidecar, "docs/d.json", r#"{"ours":1}"#)] {
+        std::fs::remove_file(link).unwrap();
+        put(&p.app(to), text);
+        symlink(p.app(to), link).unwrap();
+    }
+    assert!(get("/design-system/raw").ends_with("# Ours\n"));
+    assert!(get("/design-system.json").contains(r#""sidecar":{"ours":1}"#));
+    for target in ["victim/notes.txt", "victim/keys.json"] {
+        symlink(p.tmp.join(target), &list).unwrap();
+        for args in [&["live-discard-manual-edits", "--page-url=/"][..], &["live-commit-manual-edits"], &["live-discard-manual-edits"]] {
+            let out = p.run(args);
+            let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+            assert!(!said.contains("mine") && !said.contains("hidden"), "{target} {args:?}: {said}");
+        }
+        let _ = std::fs::remove_file(&list);
+    }
+    assert!(std::fs::read_to_string(p.tmp.join("victim/keys.json")).unwrap().contains("hidden"));
+}
+
 /// Where no folder can hold a key, the server says that nothing will be restored: at its start, and to `live` and
 /// `live-status`, since the log of one in the background is read by nobody.
 #[test]
@@ -2002,6 +2038,8 @@ fn a_config_that_is_a_link_is_not_called_missing_or_bad() {
         assert_eq!(error(&boot), "config_is_a_link", "{target}");
         let inject = p.run(&["live-inject", "--port", "8400"]);
         let said = String::from_utf8_lossy(&inject.stderr).into_owned();
+        // The user's file is not quoted.
+        assert!(!said.contains("mine") && !p.json(&boot)["message"].as_str().unwrap().contains("mine"), "{target}: {said}");
         assert!(inject.status.code() == Some(1) && !said.contains("config_missing"), "{target}: {said}");
         let why = p.json(&boot)["message"].as_str().unwrap().contains("there is no such file");
         assert_eq!(why, target == "victim/new.json", "it says what is wrong");

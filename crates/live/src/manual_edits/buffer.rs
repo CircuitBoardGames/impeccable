@@ -32,6 +32,10 @@ impl Buffer {
 
 fn read_internal(cwd: &str, env: &Env, strict: bool) -> Result<Buffer, String> {
     let file = buffer_path(cwd, env);
+    // Live mode writes no link: this one is of the checkout, and what it leads to holds no staged edits (impeccable#92).
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_symlink()) {
+        return Ok(Buffer { entries: vec![] });
+    }
     let raw = match std::fs::read(&file) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => {

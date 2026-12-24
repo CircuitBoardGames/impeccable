@@ -58,6 +58,15 @@ fn no_config(error: &str, message: Option<String>, path: &str) -> Value {
     }
 }
 
+/// What is wrong with the text of the config. Of a link it quotes nothing: that is a file of the user's, and the agent reads this
+/// (impeccable#92).
+fn not_json(text: &str, path: &str) -> String {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return "it is not JSON".to_string();
+    }
+    crate::json_error::json_parse_error(text).unwrap_or_else(|| "Unexpected end of JSON input".to_string())
+}
+
 /// JS: injectCli() against an already-entered cwd.
 pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     let has = |flag: &str| args.iter().any(|a| a == flag);
@@ -78,8 +87,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
         let cfg: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(_) => {
-                let msg = crate::json_error::json_parse_error(&text)
-                    .unwrap_or_else(|| "Unexpected end of JSON input".to_string());
+                let msg = not_json(&text, &config_path);
                 println(io, &json_compact(&no_config("config_invalid", Some(msg), &config_path)));
                 return 0;
             }
@@ -104,9 +112,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
         Ok(v) => v,
         Err(_) => {
             // JS: JSON.parse throws out of injectCli (uncaught): stack on stderr, exit 1.
-            let msg = crate::json_error::json_parse_error(&text)
-                .unwrap_or_else(|| "Unexpected end of JSON input".to_string());
-            eprintln(io, &format!("SyntaxError: {}", msg));
+            eprintln(io, &format!("SyntaxError: {}", not_json(&text, &config_path)));
             return 1;
         }
     };
@@ -197,7 +203,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
         .cloned()
         .filter(|t| !t.is_empty());
     if token.is_none() {
-        if let Some(info) = read_json(&jsp::join(&[&cwd, ".impeccable", "live", "server.json"])) {
+        if let Some(info) = crate::paths::own_server_info(&cwd, &env) {
             let t = info
                 .get("token")
                 .filter(|v| crate::inject::detect_utils::truthy(v));
