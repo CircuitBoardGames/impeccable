@@ -1467,6 +1467,7 @@ pub fn push_apply_event_and_wait(
     page_url: &Value,
     chunk: Option<&Value>,
     repair: Option<&Value>,
+    transaction: Option<&str>,
 ) -> Result<Value, String> {
     let (rx, event_id, cwd, env, hard_timeout) = {
         let mut st = lock(shared);
@@ -1517,6 +1518,7 @@ pub fn push_apply_event_and_wait(
                 page_url: page_url.clone(),
                 rollback_snapshot,
                 cwd: cwd.clone(),
+                transaction: transaction.map(String::from),
                 timer_gen,
             },
         ));
@@ -1559,6 +1561,7 @@ pub fn push_apply_event_and_wait(
                     batch: deferred.batch.clone(),
                     rollback_snapshot: deferred.rollback_snapshot.clone(),
                     cwd: deferred.cwd.clone(),
+                    transaction: deferred.transaction.clone(),
                 },
             );
             st.acknowledge_pending_event(Some(&eid), None);
@@ -1601,13 +1604,14 @@ pub fn push_batch_in_chunks_and_wait(
     batch: &Value,
     page_url: &Value,
     repair: Option<&Value>,
+    transaction: Option<&str>,
 ) -> Result<Value, String> {
     let repair = repair
         .filter(|r| truthy(Some(r)))
         .cloned()
         .or_else(|| batch.get("repair").filter(|r| truthy(Some(r))).cloned());
     if let Some(r) = repair {
-        return push_apply_event_and_wait(shared, batch, page_url, None, Some(&r));
+        return push_apply_event_and_wait(shared, batch, page_url, None, Some(&r), transaction);
     }
     let chunk_size = {
         let st = lock(shared);
@@ -1615,7 +1619,7 @@ pub fn push_batch_in_chunks_and_wait(
     };
     let chunks = split_manual_apply_batch(batch, chunk_size as usize);
     if chunks.len() <= 1 {
-        return push_apply_event_and_wait(shared, batch, page_url, None, None);
+        return push_apply_event_and_wait(shared, batch, page_url, None, None, transaction);
     }
     let expected_ops_by_entry: Vec<(Value, usize)> = entries_of(batch)
         .iter()
@@ -1642,6 +1646,7 @@ pub fn push_batch_in_chunks_and_wait(
             page_url,
             chunk.meta.as_ref(),
             None,
+            transaction,
         ) {
             Ok(r) => normalize_apply_chunk_result(&r),
             Err(e) => {
@@ -1829,11 +1834,22 @@ fn prune_evidence_except(referenced: &[String], cwd: &str, env: &Env) -> Vec<Str
     removed
 }
 
-/// The answer to a timed-out event brings its files back to what they were when that event was sent, half way through an apply
-/// maybe (impeccable#129). So at the end of each apply and rollback, what they are now is what a later answer brings back.
-pub fn renew_timed_out_snapshots(st: &mut crate::server_state::ServerState) {
-    for (_, late) in &mut st.timed_out_apply_ids {
-        late.rollback_snapshot = snapshot_apply_event_files(&late.batch, &late.cwd);
+/// For an apply that was undone. The snapshot of an event is from when it was sent, after other chunks of its apply maybe, and a
+/// late answer or a discard then brought their edits back (impeccable#129). So its events get what the files were before all of it.
+/// Not what is on the disk now: a slow agent can have written there since.
+pub fn snapshots_from_before(st: &mut crate::server_state::ServerState, transaction: &Value) {
+    let Some(id) = transaction.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let files = arr(transaction.get("files"));
+    let waiting = st.pending_apply_deferreds.iter_mut().map(|(_, e)| (&e.transaction, &mut e.rollback_snapshot));
+    let late = st.timed_out_apply_ids.iter_mut().map(|(_, e)| (&e.transaction, &mut e.rollback_snapshot));
+    for (_, snapshot) in waiting.chain(late).filter(|(of, _)| of.as_deref() == Some(id)) {
+        for (rel, before) in snapshot {
+            if let Some(item) = files.iter().find(|item| item["file"] == rel.as_str()) {
+                *before = FileSnapshot { exists: truthy(item.get("exists")), content: super::content_to_restore(item) };
+            }
+        }
     }
 }
 
@@ -1924,6 +1940,7 @@ pub fn cancel_pending_events(
                 batch: deferred.batch.clone(),
                 rollback_snapshot: deferred.rollback_snapshot.clone(),
                 cwd: deferred.cwd.clone(),
+                transaction: deferred.transaction.clone(),
             },
         );
         remove_manual_apply_evidence(deferred.event.get("evidencePath"), &deferred.cwd, &env);
@@ -1952,11 +1969,12 @@ pub fn rollback_transaction(
 ) -> Option<Value> {
     let cwd = st.cwd.clone();
     let env = st.env.clone();
+    let transaction = read_manual_apply_transaction(&cwd, &env);
     let (result, activity) = rollback_manual_apply_transaction(&cwd, &env, page_url, reason);
-    if result.is_some() {
-        renew_timed_out_snapshots(st);
-    }
     if let Some(a) = activity {
+        if let Some(t) = &transaction {
+            snapshots_from_before(st, t);
+        }
         st.record_manual_edit_activity("manual_edit_transaction_rolled_back", a);
     }
     result

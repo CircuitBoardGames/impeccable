@@ -360,12 +360,28 @@ pub fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let replaced = replace_file(&target, content);
     // No second file can be made beside it, its name has no room for a longer one, or it is a mount of its own: it can still be
-    // written. Not so with a full disk, where that would leave half of it.
-    use std::io::ErrorKind::{InvalidFilename, PermissionDenied, ResourceBusy};
+    // written.
+    use std::io::ErrorKind::{InvalidFilename, PermissionDenied, ReadOnlyFilesystem, ResourceBusy};
     match replaced {
-        Err(e) if matches!(e.kind(), PermissionDenied | InvalidFilename | ResourceBusy) && target.is_file() => std::fs::write(&target, content),
+        Err(e) if matches!(e.kind(), PermissionDenied | InvalidFilename | ReadOnlyFilesystem | ResourceBusy) && target.is_file() => {
+            write_over(&target, content.as_bytes())
+        }
         other => other,
     }
+}
+
+/// Writes a file in its place, and puts the old text back if that fails: the disk can be full. So nothing is cut off before the new
+/// text is there, and the old one still has its room. A crash half way still leaves half of it.
+fn write_over(target: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+    let before = std::fs::read(target)?;
+    let mut file = std::fs::OpenOptions::new().write(true).open(target)?;
+    let written = file.write_all(content).and_then(|()| file.set_len(content.len() as u64)).and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = file.rewind().and_then(|()| file.write_all(&before));
+        let _ = file.set_len(before.len() as u64);
+    }
+    written
 }
 
 /// impeccable#116: write `<root>/<rel>`, a file of the live state. A checkout can commit a link there, or on a folder of
@@ -486,6 +502,33 @@ mod tests {
         }
         // One that is not there is not made in another way.
         assert!(write_file_atomic(tmp.join("b".repeat(250)).to_str().unwrap(), "new").is_err());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// As with a full disk: no file may grow past a limit, in a process of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_in_place_that_fails_leaves_the_text_from_before() {
+        const NAME: &str = "util::tests::a_write_in_place_that_fails_leaves_the_text_from_before";
+        if let Ok(file) = std::env::var("IMPECCABLE_TEST_NO_ROOM") {
+            assert!(write_file_atomic(&file, &"new ".repeat(50_000)).is_err());
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("impeccable-no-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("a".repeat(250));
+        for before in ["old ".repeat(40_000), "old".into()] {
+            std::fs::write(&file, &before).unwrap();
+            let out = std::process::Command::new("sh")
+                .args(["-c", "trap '' 25; ulimit -f 40; exec \"$0\" --exact \"$1\""])
+                .args([std::env::current_exe().unwrap().as_os_str(), NAME.as_ref()])
+                .env("IMPECCABLE_TEST_NO_ROOM", &file)
+                .output()
+                .unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{out:?}");
+            assert!(std::fs::read_to_string(&file).unwrap() == before, "{} bytes before", before.len());
+        }
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

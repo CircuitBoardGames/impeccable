@@ -4392,9 +4392,13 @@
         const failedCount = numberOrNull(msg.failedCount) || 0;
         const appliedCount = numberOrNull(msg.appliedCount) || numberOrNull(msg.cleared) || 0;
         const left = notRolledBackText(msg);
+        const staged = (msg.warnings || []).find((warning) => warning.reason === 'applied_edits_still_staged');
+        if (staged) console.warn('[impeccable] copy edits still staged:', msg);
         if (failedCount > 0 || left) console.warn('[impeccable] copy edits failed:', msg);
         if (left) {
           showToast('Applied ' + appliedCount + ', ' + failedCount + ' failed. ' + left, 12000);
+        } else if (staged) {
+          showToast('Applied ' + appliedCount + ', ' + failedCount + ' failed. ' + staged.message, 12000);
         } else if (failedCount > 0) {
           showToast('Applied ' + appliedCount + ', ' + failedCount + ' failed - see console', 5000);
         } else if (appliedCount > 0) {

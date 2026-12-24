@@ -2585,8 +2585,9 @@ fn handle_manual_edit_commit(
         routed_provider = "chat";
         let shared_c = shared.clone();
         let page_url_c = page_url_val.clone();
+        let apply_id = transaction.as_ref().and_then(|t| t["id"].as_str()).map(String::from);
         let mut apply_cb = move |batch: &Value, repair: Option<&Value>| -> Result<Value, String> {
-            manual_apply::push_batch_in_chunks_and_wait(&shared_c, batch, &page_url_c, repair)
+            manual_apply::push_batch_in_chunks_and_wait(&shared_c, batch, &page_url_c, repair, apply_id.as_deref())
         };
         crate::manual_edits::commit::commit_manual_edits(
             crate::manual_edits::commit::CommitOptions {
@@ -2667,6 +2668,10 @@ fn handle_manual_edit_commit(
     if let Some(t) = &transaction {
         let id = t.get("id").and_then(|v| v.as_str());
         let keep = result.get("needsManualDecision") == Some(&Value::Bool(true));
+        // It is there wherever the commit undid the whole apply.
+        if result.get("rolledBackFiles").is_some() {
+            manual_apply::snapshots_from_before(&mut lock(shared), t);
+        }
         let some = |key: &str| result[key].as_array().is_some_and(|a| !a.is_empty());
         if some("failed") && !some("applied") && !keep {
             let mut left = result["rollbackFailures"].as_array().cloned().unwrap_or_default();
@@ -2699,7 +2704,6 @@ fn handle_manual_edit_commit(
         .map(|s| json!(s))
         .unwrap_or(Value::Null);
     let mut st = lock(shared);
-    manual_apply::renew_timed_out_snapshots(&mut st);
     if result.get("needsManualDecision") == Some(&Value::Bool(true)) {
         let mut details = Map::new();
         details.insert("pageUrl".into(), page_url_val.clone());

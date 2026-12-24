@@ -36,7 +36,7 @@ fn read_lock(lock_path: &str) -> Option<Value> {
 /// which was then removed in its place (impeccable#65). So one waiter at a time does both, under a lock of the system, which
 /// ends with its process: on a file of its own, that stays.
 fn clear_stale_lock(lock_path: &str) {
-    if !is_stale(lock_path) {
+    if !is_stale(lock_path, pid_reachable) {
         return;
     }
     let judge = format!("{lock_path}.judge");
@@ -49,13 +49,15 @@ fn clear_stale_lock(lock_path: &str) {
             return;
         }
     }
-    if is_stale(lock_path) {
+    if is_stale(lock_path, pid_reachable) {
         let _ = std::fs::remove_file(lock_path);
     }
 }
 
-fn is_stale(lock_path: &str) -> bool {
-    match read_lock(lock_path) {
+fn is_stale(lock_path: &str, reachable: impl Fn(i64) -> bool) -> bool {
+    let read = || std::fs::read_to_string(lock_path).ok();
+    let text = read();
+    match text.as_ref().and_then(|t| serde_json::from_str::<Value>(t).ok()) {
         None => match std::fs::metadata(lock_path) {
             Ok(meta) => {
                 let mtime = meta
@@ -69,7 +71,8 @@ fn is_stale(lock_path: &str) -> bool {
             Err(_) => false,
         },
         // JS: typeof held.pid === 'number' && isLiveServerPidReachable(pid)
-        Some(held) => !held.get("pid").and_then(|p| p.as_f64()).is_some_and(|pid| pid_reachable(pid as i64)),
+        // Its holder can also have given it back and ended since the read. Then what is there now is of somebody else.
+        Some(held) => !held.get("pid").and_then(|p| p.as_f64()).is_some_and(|pid| reachable(pid as i64)) && read() == text,
     }
 }
 
@@ -221,6 +224,19 @@ mod tests {
             });
             assert_eq!(std::fs::read_to_string(&count).unwrap(), "8", "round {round}");
         }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// Between the read of the lock and the look for its process, the holder gives it back and ends, and another one takes it.
+    #[test]
+    fn a_lock_that_changed_hands_is_not_stale() {
+        let (tmp, _, _) = project("hands");
+        let lock = tmp.join("a.lock");
+        let of = |token: &str| json!({ "token": token, "pid": 1 }).to_string();
+        std::fs::write(&lock, of("first")).unwrap();
+        let next = |_| std::fs::write(&lock, of("second")).is_err();
+        assert!(!is_stale(lock.to_str().unwrap(), next));
+        assert!(is_stale(lock.to_str().unwrap(), |_| false), "control");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

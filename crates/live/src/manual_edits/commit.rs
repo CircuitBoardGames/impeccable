@@ -1224,7 +1224,7 @@ fn clear_applied_entries(cwd: &str, env: &Env, applied_entry_ids: &[Value]) -> R
 
 /// The edits are in the source and still staged: whoever applies again must be told (impeccable#65).
 fn still_staged(message: String) -> Value {
-    json!({ "reason": "applied_edits_still_staged", "message": format!("The edits are in the source, but they could not be taken off the list: {message}. Discard them before the next Apply.") })
+    json!({ "reason": "applied_edits_still_staged", "message": format!("The edits are in the source, but they could not be taken off the list: {message}. Discard them before the next Apply; if the page cannot, `impeccable live-discard-manual-edits` can.") })
 }
 
 /// JS: snapshotRollbackFiles(cwd, files)

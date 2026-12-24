@@ -102,6 +102,8 @@ pub struct ApplyDeferred {
     pub page_url: Value,
     pub rollback_snapshot: Vec<(String, FileSnapshot)>,
     pub cwd: String,
+    /// The id of the transaction of the apply that it is a part of.
+    pub transaction: Option<String>,
     pub timer_gen: u64,
 }
 
@@ -109,6 +111,7 @@ pub struct TimedOutApply {
     pub batch: Value,
     pub rollback_snapshot: Vec<(String, FileSnapshot)>,
     pub cwd: String,
+    pub transaction: Option<String>,
 }
 
 pub struct ServerState {
