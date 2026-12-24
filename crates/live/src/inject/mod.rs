@@ -273,7 +273,7 @@ pub fn adapter_remove(
     resolved: &ResolvedFramework,
     cwd: &str,
 ) -> Value {
-    if let Some(refusal) = adapter_refusal(resolved, cwd, "The adapter took nothing out. Live mode's code may still be in these files, and is to be taken out by hand") {
+    if let Some(refusal) = adapter_refusal(resolved, cwd, "The adapter took nothing out. Live mode's code may still be in these files; tell the user, and ask before you edit one that is not in the project") {
         return refusal;
     }
     match &resolved.project {

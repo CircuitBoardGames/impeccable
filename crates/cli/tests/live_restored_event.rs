@@ -1802,7 +1802,8 @@ fn an_adapter_touches_no_file_outside_the_project() {
     std::os::unix::fs::symlink("src", p.app("alias")).unwrap();
     let record = json!({ "kind": "created", "path": "alias/routes/+layout.svelte", "marker": "<slot" });
     put(&p.app(".impeccable/live/inject-journal.json"), &json!({ "version": 1, "artifacts": [record] }).to_string());
-    p.json(&["live-inject", "--port", "8400"]);
+    let answer = p.json(&["live-inject", "--port", "8400"]);
+    assert_eq!(answer["healed"][0]["action"], json!("removed"), "without this the case shows nothing (impeccable#119): {answer}");
     assert_eq!(std::fs::read_to_string(p.tmp.join("other/layout.svelte")).unwrap(), "<slot />\n");
     // A file that is patched is read as text and written back: no database, by a link or not, and no file of another kind.
     let blob = b"SQLite\xff\xfe\x00".to_vec();
