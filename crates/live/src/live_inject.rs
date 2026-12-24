@@ -15,6 +15,7 @@ use crate::inject::{
 use crate::journal::{
     clear_inject_journal, heal_inject_journal, healed_to_value, record_injection,
 };
+use crate::manifests::read_manifest_at;
 use crate::paths::resolve_live_config_path;
 use crate::roots::enter_live_root;
 use crate::util::{eprintln, exists, json_compact, jsp, println, read_json, safe_read, write_file};
@@ -220,15 +221,9 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     let (healed, unhealed) = heal_inject_journal(&cwd, &keep);
 
     let git_ignore = ensure_live_git_ignores(&cwd, &framework_ignore_patterns(resolved.as_ref()));
-    if let Some(m) = read_json(&jsp::join(&[&cwd, ".impeccable", "live", "roots.json"])) {
-        if let Some(repo_root) = m
-            .get("repoRoot")
-            .and_then(|r| r.as_str())
-            .filter(|r| !r.is_empty())
-        {
-            if jsp::resolve(repo_root, &[]) != jsp::resolve(&cwd, &[]) {
-                ensure_live_git_ignores(repo_root, &[]);
-            }
+    if let Some(m) = read_manifest_at(&cwd, &env) {
+        if jsp::resolve(&m.repo_root, &[]) != jsp::resolve(&cwd, &[]) {
+            ensure_live_git_ignores(&m.repo_root, &[]);
         }
     }
 

@@ -363,7 +363,7 @@ pub fn resolve_live_roots(
     let env = io.env.clone();
     if target_path.is_none() {
         let bound = find_git_root(&abs_cwd, &env).unwrap_or_else(|| abs_cwd.clone());
-        if let Some(persisted) = walk_up(&abs_cwd, &bound, &env, read_manifest_at) {
+        if let Some(persisted) = walk_up(&abs_cwd, &bound, &env, |dir| read_manifest_at(dir, &env)) {
             return LiveRootsResolution {
                 manifest: Some(persisted),
                 selection: None,
@@ -373,7 +373,7 @@ pub fn resolve_live_roots(
         if let Some(git_root) = find_git_root(&abs_cwd, &env) {
             let candidates: Vec<RootsManifest> = read_pointer_entries(&git_root)
                 .iter()
-                .filter_map(|e| read_manifest_at(&e.app_root))
+                .filter_map(|e| read_manifest_at(&e.app_root, &env))
                 .collect();
             if !candidates.is_empty() {
                 let live_apps: Vec<RootsManifest> = candidates

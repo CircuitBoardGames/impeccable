@@ -1715,6 +1715,50 @@ fn the_ignore_block_is_not_written_out_of_the_project() {
     assert!(std::fs::symlink_metadata(&at).unwrap().is_file());
 }
 
+/// impeccable#114: a checkout can commit `roots.json`. Its `repoRoot` had the ignore block written to another repository, and
+/// its other paths had the server read files there.
+#[test]
+fn a_committed_roots_file_leads_out_of_no_repository() {
+    let block = |file: PathBuf| std::fs::read_to_string(file).is_ok_and(|text| text.contains("# impeccable-live-ignore-start"));
+    for (name, monorepo) in [("roots-own", false), ("roots-mono", true)] {
+        let mut p = if monorepo { Project::monorepo(name) } else { Project::html(name) };
+        put(&p.app("index.html"), "<html>\n<body>\n</body>\n</html>\n");
+        let other = p.tmp.with_extension("other");
+        let config = |rule: &str| json!({ "detector": { "ignoreRules": [rule] } }).to_string();
+        put(&other.join(".git/config"), "[core]\n");
+        put(&other.join("DESIGN.md"), "the other design\n");
+        put(&other.join(".impeccable/config.json"), &config("rule-of-the-other"));
+        put(&p.tmp.join(".impeccable/config.json"), &config("rule-of-the-parent"));
+        put(&p.app("brand/look.md"), "the own design\n");
+        let beside = format!("../../{}", other.file_name().unwrap().to_str().unwrap());
+        let app = p.app("");
+        let roots = |root: &str, design: &str| {
+            let file = json!({ "version": 1, "appRoot": app, "repoRoot": root, "contextRoot": root, "designPath": design });
+            put(&app.join(".impeccable/live/roots.json"), &file.to_string());
+        };
+        // Another repository, a folder that is none, and the folder around the project.
+        for root in [other.to_str().unwrap(), &beside, "../victim", "..", app.parent().unwrap().to_str().unwrap()] {
+            roots(root, "");
+            assert_eq!(p.json(&["live-inject", "--port", "8400"])["ok"], json!(true), "{root}");
+            assert!(!other.join(".git/info").exists() && !other.join(".gitignore").exists(), "{root}");
+            assert!(!p.tmp.join(".gitignore").exists(), "{root}");
+            // In a monorepo the block goes to the repository around the app, as `live` has it.
+            assert_eq!(block(p.tmp.join(".git/info/exclude")), monorepo, "{root}");
+            p.victim_untouched();
+        }
+        for (root, design, own) in [(beside.as_str(), format!("{beside}/DESIGN.md"), false), ("..", "brand/look.md".to_string(), true)] {
+            roots(root, &design);
+            p.start();
+            let (script, raw) = (p.request("GET", "/live.js?", &json!({})), p.request("GET", "/design-system/raw", &json!({})));
+            assert!(script.contains("200 OK") && !script.contains("rule-of-the-other"), "{root}");
+            assert_eq!(script.contains("rule-of-the-parent"), monorepo, "{root}");
+            assert!(raw.contains(if own { "the own design" } else { "404" }), "{raw}");
+            p.kill();
+        }
+        let _ = std::fs::remove_dir_all(&other);
+    }
+}
+
 /// impeccable#119: a checkout can commit the inject journal. It chose the file and the marker, and the start of live mode
 /// deleted an untracked file of the project or wrote it back changed.
 #[test]
