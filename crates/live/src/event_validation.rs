@@ -475,7 +475,7 @@ mod tests {
         for good in [json!({}), json!({ "lead": 1.8, "italic": false, "none": null, "density": "snug", "ease": "cubic-bezier(.2, 0, 0, 1)", "hue": "#fff", "ratio": "16/9", "size": "calc(100% - 2 * 1rem)" })] {
             assert_eq!(param_values_fault(&good), None, "{good}");
         }
-        for text in ["a--><script>x</script>", "a*/b", "a*/}", "/*", "red}", "{x", "red;top:0", "</style", "a\nb", "url(", "a)(", "\"a", "it's", "`", "a\\", "[a", "a]", "@php", "url(//host/x)", "URL(a)", "1px/", "/1", "2*", "*2", "a".repeat(201).as_str()] {
+        for text in ["a--><script>x</script>", "a*/b", "a*/}", "/*", "red}", "{x", "red;top:0", "</style", "a\nb", "calc(1", "a)(", "a//b", "url(a)", "\"a", "it's", "`", "a\\", "[a", "a]", "@php", "url(//host/x)", "URL(a)", "1px/", "/1", "2*", "*2", "a".repeat(201).as_str()] {
             assert!(param_values_fault(&json!({ "x": text })).is_some(), "{text}");
             assert!(param_values_fault(&json!({ text: 1 })).is_some(), "{text} as a name");
         }
