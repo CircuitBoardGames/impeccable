@@ -3,7 +3,8 @@
 use crate::artifact_schema::*;
 use crate::context::{BriefSummary, Ctx, TargetCandidate};
 use crate::jsp;
-use crate::util::{exists, js_trim, mtime_ms, read_json};
+use crate::links::{leads, quoted, ContextLink};
+use crate::util::{exists, is_there, js_trim, mtime_ms, read_json};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -227,8 +228,20 @@ pub fn js_truthy(v: &Value) -> bool {
 }
 
 /// JS: checkDesignSidecar
-pub fn check_design_sidecar(design_path: Option<&str>, sidecar_candidates: &[String], project_root: &str) -> Vec<Finding> {
+pub fn check_design_sidecar(design_path: Option<&str>, sidecar_candidates: &[String], project_root: &str, linked: Linked) -> Vec<Finding> {
     let mut out = Vec::new();
+    // Not read, and nobody is told to write it: `document` would write through the link (impeccable#146).
+    if let Some(link) = sidecar_candidates.iter().find(|c| is_there(c)).and_then(|c| linked(c)) {
+        out.push(finding(
+            "design-sidecar-is-a-link",
+            "design.json",
+            Some(quoted(&link.path)),
+            "mention",
+            format!("The design sidecar is reached through a link that leads out of the project, to a file that is not JSON, or to nothing: {}. It was not read.", leads(&[link])),
+            "Tell the user which link it is and where it leads. Do not open the file, and do not run `document` before the link is gone: it would write to where the link leads.".to_string(),
+        ));
+        return out;
+    }
     let canonical = sidecar_candidates.first();
     let Some(present) = sidecar_candidates.iter().find(|c| exists(c)) else { return out };
     let rel_present = to_relative(Some(present), project_root).unwrap();
@@ -301,12 +314,20 @@ pub fn unique_roots(a: &str, b: Option<&str>) -> Vec<String> {
     roots
 }
 
+/// `links::state_link` for the folders of one report.
+pub type Linked<'a> = &'a dyn Fn(&str) -> Option<ContextLink>;
+
 /// JS: checkConfig
-pub fn check_config(project_root: &str, repo_root: Option<&str>) -> Vec<Finding> {
+pub fn check_config(project_root: &str, repo_root: Option<&str>, linked: Linked) -> Vec<Finding> {
     let mut out = Vec::new();
+    let mut links: Vec<ContextLink> = Vec::new();
     for root in unique_roots(project_root, repo_root) {
         for name in ["config.json", "config.local.json"] {
             let fp = jsp::join(&[&root, ".impeccable", name]);
+            if let Some(link) = is_there(&fp).then(|| linked(&fp)).flatten() {
+                links.push(link);
+                continue;
+            }
             let Some(raw) = read_json(&fp) else { continue };
             let Some(obj) = raw.as_object() else { continue };
             let rel = to_relative(Some(&fp), if project_root.is_empty() { &root } else { project_root }).unwrap();
@@ -364,6 +385,21 @@ pub fn check_config(project_root: &str, repo_root: Option<&str>) -> Vec<Finding>
             }
         }
     }
+    if !links.is_empty() {
+        let mut paths: Vec<String> = links.iter().map(|l| quoted(&l.path)).collect();
+        paths.dedup();
+        out.push(finding(
+            "config-is-a-link",
+            "config.json",
+            Some(paths.join(", ")),
+            "mention",
+            format!(
+                "The Impeccable config is reached through a link that leads out of the project, to a file that is not JSON, or to nothing: {}. A checkout can hold such a link to any file of the user. Settings that are there apply, but they were not checked, and nothing of the file is quoted.",
+                leads(&links)
+            ),
+            "Tell the user which link it is and where it leads, and ask whether it is theirs. Do not open the file, and write nothing at this path: it would go to where the link leads.".to_string(),
+        ));
+    }
     out
 }
 
@@ -373,7 +409,7 @@ pub fn js_json_stringify(v: &Value) -> String {
 }
 
 /// JS: checkBuildPathUnset
-pub fn check_build_path_unset(project_root: &str, repo_root: Option<&str>, product: Option<&str>) -> Vec<Finding> {
+pub fn check_build_path_unset(project_root: &str, repo_root: Option<&str>, product: Option<&str>, linked: Linked) -> Vec<Finding> {
     if project_root.is_empty() || !product.map(|p| !p.is_empty()).unwrap_or(false) {
         return vec![];
     }
@@ -387,7 +423,8 @@ pub fn check_build_path_unset(project_root: &str, repo_root: Option<&str>, produ
         }
     }
     let evidence: Vec<&str> = DIRECTION_WORK_PATHS.iter().copied().filter(|rel| exists(&jsp::join(&[project_root, rel]))).collect();
-    if evidence.is_empty() {
+    // It says to write the config, also where there is none yet.
+    if evidence.is_empty() || linked(&jsp::join(&[project_root, ".impeccable/config.json"])).is_some() {
         return vec![];
     }
     vec![finding(
@@ -442,11 +479,18 @@ pub fn check_surface_briefs(candidates: &[BriefSummary], project_root: &str) -> 
 }
 
 /// JS: checkProjectRoots
-pub fn check_project_roots(patterns: &[String], candidates_len: usize) -> Vec<Finding> {
+/// The patterns are those of both config files of `repo_root` together, so one that is a link is enough to quote none.
+pub fn check_project_roots(patterns: &[String], candidates_len: usize, repo_root: &str, linked: Linked) -> Vec<Finding> {
     let positive: Vec<&String> = patterns.iter().filter(|p| !p.is_empty() && !js_trim(p).starts_with('!')).collect();
     if positive.is_empty() || candidates_len > 0 {
         return vec![];
     }
+    let is_linked = ["config.json", "config.local.json"].iter().any(|name| linked(&jsp::join(&[repo_root, ".impeccable", name])).is_some());
+    let declared = if is_linked {
+        "patterns that are not quoted, as the config is reached through a link that leads out of the project".to_string()
+    } else {
+        positive.iter().map(|p| format!("`{}`", p)).collect::<Vec<_>>().join(", ")
+    };
     vec![finding(
         "config-project-roots-match-nothing",
         "config.json",
@@ -454,9 +498,13 @@ pub fn check_project_roots(patterns: &[String], candidates_len: usize) -> Vec<Fi
         "mention",
         format!(
             "`projectRoots` declares {}, but no directory matches any of them, so the repo root is being treated as the active project.",
-            positive.iter().map(|p| format!("`{}`", p)).collect::<Vec<_>>().join(", ")
+            declared
         ),
-        "Report the patterns and ask which directories they should name. A renamed workspace folder is the usual cause.".to_string(),
+        if is_linked {
+            "Tell the user, and ask which directories the patterns should name. Do not open the file.".to_string()
+        } else {
+            "Report the patterns and ask which directories they should name. A renamed workspace folder is the usual cause.".to_string()
+        },
     )]
 }
 
@@ -480,7 +528,7 @@ pub struct BootFindingGroups {
     pub project_roots: Vec<Finding>,
 }
 
-pub fn collect_boot_finding_groups(ctx: &Ctx, cwd: &str, extras: &BootExtras) -> BootFindingGroups {
+pub fn collect_boot_finding_groups(ctx: &Ctx, cwd: &str, extras: &BootExtras, linked: Linked) -> BootFindingGroups {
     let project_root = if ctx.project_root.is_empty() { cwd.to_string() } else { ctx.project_root.clone() };
     BootFindingGroups {
         product: check_product(ctx.product.as_deref(), ctx.product_path.as_deref().unwrap_or("PRODUCT.md")),
@@ -497,20 +545,20 @@ pub fn collect_boot_finding_groups(ctx: &Ctx, cwd: &str, extras: &BootExtras) ->
         } else {
             Vec::new()
         },
-        design_sidecar: check_design_sidecar(extras.abs_design_path.as_deref(), &extras.sidecar_candidates, &project_root),
-        config: check_config(&project_root, Some(&ctx.repo_root)),
-        build_path: check_build_path_unset(&project_root, Some(&ctx.repo_root), ctx.product.as_deref()),
+        design_sidecar: check_design_sidecar(extras.abs_design_path.as_deref(), &extras.sidecar_candidates, &project_root, linked),
+        config: check_config(&project_root, Some(&ctx.repo_root), linked),
+        build_path: check_build_path_unset(&project_root, Some(&ctx.repo_root), ctx.product.as_deref(), linked),
         surface_briefs: check_surface_briefs(&ctx.surface_brief_candidates, &project_root),
         project_roots: match &extras.project_root_patterns {
-            Some(patterns) => check_project_roots(patterns, extras.target_candidates.len()),
+            Some(patterns) => check_project_roots(patterns, extras.target_candidates.len(), &ctx.repo_root, linked),
             None => Vec::new(),
         },
     }
 }
 
 /// JS: collectBootFindings(ctx, extras)
-pub fn collect_boot_findings(ctx: &Ctx, cwd: &str, extras: &BootExtras) -> Vec<Finding> {
-    let groups = collect_boot_finding_groups(ctx, cwd, extras);
+pub fn collect_boot_findings(ctx: &Ctx, cwd: &str, extras: &BootExtras, linked: Linked) -> Vec<Finding> {
+    let groups = collect_boot_finding_groups(ctx, cwd, extras, linked);
     let mut out = Vec::new();
     out.extend(groups.product);
     out.extend(groups.native_platform);

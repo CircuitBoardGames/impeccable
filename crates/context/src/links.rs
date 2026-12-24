@@ -1,5 +1,5 @@
 //! Where a link that a checkout holds may lead: the one rule for the files that `context`, `live` and the live server read
-//! (impeccable#92, impeccable#135).
+//! (impeccable#92, impeccable#135, impeccable#146).
 
 use crate::jsp;
 use crate::util::{homedir, Env};
@@ -62,7 +62,7 @@ fn named_parts(root: &Path, path: &Path) -> impl Iterator<Item = PathBuf> {
     parts.into_iter()
 }
 
-fn is_link(path: &Path) -> bool {
+pub fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
 }
 
@@ -123,13 +123,38 @@ pub fn refused_link(path: &str, cwds: &[&str], env: &Env) -> Option<ContextLink>
     link_out(path, cwds, env).or_else(|| unfit.then(|| file.to_path_buf())).map(|link| ContextLink::at(&link))
 }
 
-/// What the agent is told about them. It quotes nothing of what they lead to.
-pub fn links_message(links: &[ContextLink]) -> String {
+/// The link on the way to a config, a hook manifest or a sidecar that leads out of the project (impeccable#146), or the file itself
+/// if it leads to one that is not named as JSON: `ignores` would write `config.json -> ../.env` anew. Not a file outside of `cwds`,
+/// which the user named (`IMPECCABLE_LIVE_CONFIG`). What it leads to is read as
+/// before, as a team can share such a file by a link; but nothing of it is quoted, and nothing is written through the link.
+pub fn state_link(path: &str, cwds: &[&str], env: &Env) -> Option<ContextLink> {
+    let file = Path::new(path);
+    let is_json = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let ours = cwds.iter().any(|c| file.starts_with(jsp::resolve(c, &[])));
+    let unfit = ours && is_link(file) && std::fs::canonicalize(file).is_ok_and(|real| !is_json(&real));
+    link_out(path, cwds, env).or_else(|| unfit.then(|| file.to_path_buf())).map(|link| ContextLink::at(&link))
+}
+
+/// Each link once, and where it leads.
+pub fn leads(links: &[ContextLink]) -> String {
     let mut each: Vec<String> = links.iter().map(|l| format!("{} leads to {}", quoted(&l.path), quoted(&l.leads_to))).collect();
     each.dedup();
+    each.join("; ")
+}
+
+/// What the agent is told of a link in the place of the critique snapshots, or of one of them (impeccable#146).
+pub fn critique_links_message(links: &[ContextLink]) -> String {
+    format!(
+        "Impeccable does not follow a link to its critique snapshots that leads out of the project, into its .git folder, to a file that is not Markdown, or to nothing: {}. A checkout can hold such a link to any file or folder of the user. No snapshot was read, written or closed. Do not open what is there, and write nothing at that path or below it. Tell the user which link it is and where it leads, and ask what they want. If the link is not theirs, they can remove it: only the link itself, and nothing below it. Go on without the snapshots.",
+        leads(links)
+    )
+}
+
+/// What the agent is told about them. It quotes nothing of what they lead to.
+pub fn links_message(links: &[ContextLink]) -> String {
     format!(
         "Impeccable does not follow a link to a context file, or to a folder of them, that leads out of the project, into its .git folder, to a file that is not Markdown, or to nothing: {}. A checkout can hold such a link to any file of the user. Do not open what is there, and write nothing at that path or below it, as that would go to where the link leads: so do not run init or document. Tell the user which link it is and where it leads, and ask what they want. To use what it leads to, they can replace the link by a copy; if the link is not theirs, they can remove the link. Remove only the link itself, and nothing below it. Go on after that.",
-        each.join("; ")
+        leads(links)
     )
 }
 

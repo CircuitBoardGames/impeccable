@@ -554,6 +554,9 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
     let shared = read_raw_config_file(cwd, &get_config_path(cwd));
     let local = read_raw_config_file(cwd, &get_local_config_path(cwd));
     let cfg = read_config(cwd);
+    // impeccable#146: what a link out of the project leads to applies, and is not shown: it can be any file of the user.
+    let is_linked = |path: &str| impeccable_context::links::state_link(path, &[cwd], &rt.env).is_some();
+    let shown = merge_configs(&[get_config_path(cwd), get_local_config_path(cwd)].into_iter().filter(|p| !is_linked(p)).collect::<Vec<_>>());
     let env_state = match rt.env("IMPECCABLE_HOOK_DISABLED").filter(|v| !v.is_empty()) {
         Some(v) => format!("IMPECCABLE_HOOK_DISABLED={v}"),
         None => "unset".to_string(),
@@ -569,8 +572,10 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
     let cfg_path = rel(&get_config_path(cwd), ".impeccable/config.json");
     let local_path = rel(&get_local_config_path(cwd), ".impeccable/config.local.json");
     let cache_path = rel(&get_cache_path(cwd), ".impeccable/hook.cache.json");
-    let file_state = |info: &RawFile, rel_path: &str, absent: &str| -> String {
-        if info.malformed {
+    let file_state = |info: &RawFile, path: &str, rel_path: &str, absent: &str| -> String {
+        if info.exists && is_linked(path) {
+            format!("{rel_path} (reached through a link that leads out of the project, to a file that is not JSON, or to nothing; settings that are there apply, and its ignores are not shown here)")
+        } else if info.malformed {
             format!("{rel_path} (malformed; ignored)")
         } else if info.exists {
             rel_path.to_string()
@@ -578,7 +583,7 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
             format!("{rel_path} ({absent})")
         }
     };
-    let ignore_values: Vec<String> = cfg
+    let ignore_values: Vec<String> = shown
         .ignore_values
         .iter()
         .map(|e| {
@@ -604,14 +609,14 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
         ),
         format!(
             "  shared file:  {}",
-            file_state(&shared, &cfg_path, "using defaults; file not present")
+            file_state(&shared, &get_config_path(cwd), &cfg_path, "using defaults; file not present")
         ),
         format!(
             "  local file:   {}",
-            file_state(&local, &local_path, "not present")
+            file_state(&local, &get_local_config_path(cwd), &local_path, "not present")
         ),
-        format!("  ignoreRules:  {}", list(&cfg.ignore_rules)),
-        format!("  ignoreFiles:  {}", list(&cfg.ignore_files)),
+        format!("  ignoreRules:  {}", list(&shown.ignore_rules)),
+        format!("  ignoreFiles:  {}", list(&shown.ignore_files)),
         format!("  ignoreValues: {}", list(&ignore_values)),
         format!(
             "  maxFindings:  {}",

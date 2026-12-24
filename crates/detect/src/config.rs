@@ -145,9 +145,14 @@ fn unique_strings(values: Vec<String>) -> Vec<String> {
 
 /// JS: impeccable-config.mjs#readDetectionConfig
 pub fn read_detection_config(root: &str) -> DetectionConfig {
+    merge_detection_configs(&[get_config_path(root), get_local_config_path(root)])
+}
+
+/// The defaults, and what `files` set, the later over the earlier.
+pub fn merge_detection_configs(files: &[String]) -> DetectionConfig {
     let mut config = DetectionConfig::with_defaults();
-    for file_path in [get_config_path(root), get_local_config_path(root)] {
-        let raw = safe_read_json(&file_path);
+    for file_path in files {
+        let raw = safe_read_json(file_path);
         apply_detection_config_source(&mut config, hook_section(raw.as_ref()));
         apply_detection_config_source(&mut config, detector_section(raw.as_ref()));
     }

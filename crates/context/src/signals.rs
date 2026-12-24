@@ -1,7 +1,7 @@
 //! JS: context-signals.mjs -> `impeccable signals` (alias: context-signals)
 
 use crate::context::{extract_platform, load_context};
-use crate::critique_storage::{js_number, read_latest_snapshot_across_targets};
+use crate::critique_storage::{critique_links, js_number, read_latest_snapshot_across_targets};
 use crate::jsp;
 use crate::target_args::TargetOptions;
 use crate::util::{exists, homedir, js_num, js_trim, json_pretty, opt_string, Env};
@@ -341,7 +341,12 @@ pub fn gather_signals(cwd: &str, env: &Env) -> Value {
         setup.insert("contextLinksNote".into(), Value::String(crate::links::links_message(&ctx.links)));
     }
     let mut critique = Map::new();
-    critique.insert("latest".into(), latest_critique(cwd, env));
+    let links = critique_links(&[".md".to_string()], cwd, env);
+    critique.insert("latest".into(), if links.is_empty() { latest_critique(cwd, env) } else { Value::Null });
+    if !links.is_empty() {
+        critique.insert("links".into(), serde_json::to_value(&links).unwrap());
+        critique.insert("linksNote".into(), Value::String(crate::links::critique_links_message(&links)));
+    }
     let dev = dev_server_signals();
     let home = std::fs::canonicalize(homedir(env)).ok();
     let scan = scan_targets(cwd, &git, home.as_deref());

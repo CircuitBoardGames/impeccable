@@ -3,9 +3,9 @@
 use crate::context::{extract_platform, TargetCandidate};
 use crate::design_parser::parse_design_md;
 use crate::jsp;
-use crate::links::{links_message, quoted, refused_link};
+use crate::links::{leads, links_message, quoted, refused_link};
 use crate::signals::git_run;
-use crate::staleness::{check_native_platform_evidence, finding, js_truthy, to_relative, unique_roots, Finding};
+use crate::staleness::{check_native_platform_evidence, finding, js_truthy, to_relative, unique_roots, Finding, Linked};
 use crate::util::{exists, js_trim, read_json, safe_read, Env};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -129,13 +129,17 @@ fn js_string(v: &Value) -> String {
 }
 
 /// JS: checkDetectorIgnores
-pub fn check_detector_ignores(project_root: &str, known_rule_ids: Option<&[String]>) -> Vec<Finding> {
+pub fn check_detector_ignores(project_root: &str, known_rule_ids: Option<&[String]>, linked: Linked) -> Vec<Finding> {
     let mut out = Vec::new();
     if project_root.is_empty() {
         return out;
     }
     for name in ["config.json", "config.local.json"] {
         let fp = jsp::join(&[project_root, ".impeccable", name]);
+        // `check_config` names it.
+        if linked(&fp).is_some() {
+            continue;
+        }
         let Some(raw) = read_json(&fp) else { continue };
         let Some(detector) = raw.get("detector") else { continue };
         if !js_truthy(detector) || !(detector.is_object() || detector.is_array()) {
@@ -237,7 +241,7 @@ fn resolve_hook_script_path(token: &str, root: &str) -> Option<String> {
 }
 
 /// JS: checkHookInstallation
-pub fn check_hook_installation(project_root: &str, repo_root: Option<&str>, provider_id: &str) -> Vec<Finding> {
+pub fn check_hook_installation(project_root: &str, repo_root: Option<&str>, provider_id: &str, linked: Linked) -> Vec<Finding> {
     let mut out = Vec::new();
     let manifests = crate::context_cli::hook_manifests_for(provider_id);
     if manifests.is_empty() {
@@ -270,6 +274,21 @@ pub fn check_hook_installation(project_root: &str, repo_root: Option<&str>, prov
                 .collect();
             if !broken.is_empty() {
                 let ia = installed_at.clone().unwrap();
+                if let Some(link) = linked(&mp) {
+                    out.push(finding(
+                        "hook-script-missing",
+                        "hook manifest",
+                        Some(ia.clone()),
+                        "mention",
+                        format!(
+                            "{} installs the design hook, but its script path does not exist. The manifest is reached through a link that leads out of the project, so its commands are not quoted: {}. The hook runs as a no-op, so UI edits have been going unscanned while the project looks covered.",
+                            ia,
+                            leads(&[link])
+                        ),
+                        "Tell the user which link it is and where it leads, and ask whether it is theirs. Do not open the file, and write nothing at this path. `impeccable hooks on` does not write through a link.".to_string(),
+                    ));
+                    continue;
+                }
                 out.push(finding(
                     "hook-script-missing",
                     "hook manifest",
@@ -485,7 +504,7 @@ mod tests {
             ".claude/settings.local.json",
             r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"\"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/impeccable\" hook"}]}]}}"#,
         );
-        assert!(check_hook_installation(&root, None, "claude-code").is_empty());
+        assert!(check_hook_installation(&root, None, "claude-code", &|_| None).is_empty());
 
         // Launcher form pointing at a missing launcher: reported.
         write(
@@ -493,7 +512,7 @@ mod tests {
             ".claude/settings.local.json",
             r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"\"${CLAUDE_PROJECT_DIR}/.other/skills/impeccable/scripts/impeccable\" hook"}]}]}}"#,
         );
-        let f = check_hook_installation(&root, None, "claude-code");
+        let f = check_hook_installation(&root, None, "claude-code", &|_| None);
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].id, "hook-script-missing");
 
@@ -503,10 +522,10 @@ mod tests {
             ".claude/settings.local.json",
             r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"node \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/hook.mjs\""}]}]}}"#,
         );
-        let f = check_hook_installation(&root, None, "claude-code");
+        let f = check_hook_installation(&root, None, "claude-code", &|_| None);
         assert_eq!(f.len(), 1, "{f:?}");
         write(&root, ".claude/skills/impeccable/scripts/hook.mjs", "");
-        assert!(check_hook_installation(&root, None, "claude-code").is_empty());
+        assert!(check_hook_installation(&root, None, "claude-code", &|_| None).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -365,7 +365,7 @@ fn run_boot(args: &[String], original_cwd: &std::path::Path, io: &Io, dev_url_hi
 fn boot_summary(boot: &Map<String, Value>) -> Value {
     let mut m = Map::new();
     for key in [
-        "devUrl", "pageFiles", "refusedFiles", "refusedNotes", "cspNotes", "gitIgnoreNote", "projectRoot", "targetPath", "liveBarHidden", "contextMissing", "contextNote",
+        "devUrl", "pageFiles", "refusedFiles", "refusedNotes", "cspNotes", "gitIgnoreNote", "liveConfigNote", "projectRoot", "targetPath", "liveBarHidden", "contextMissing", "contextNote",
         "hasProduct", "product", "productPath", "hasDesign", "design", "designPath", "hasSurfaceBrief",
         "surfaceBrief", "surfaceBriefPath",
     ] {

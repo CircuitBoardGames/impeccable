@@ -267,7 +267,8 @@ fn append_staleness_directive(parts: &mut Vec<String>, ctx: &Ctx, options: &Targ
         project_root_patterns: patterns,
         target_candidates: cands,
     };
-    let findings = collect_boot_findings(ctx, cwd, &extras);
+    let cwds = [project_root.as_str(), ctx.repo_root.as_str(), abs_cwd.as_str()];
+    let findings = collect_boot_findings(ctx, cwd, &extras, &|p| crate::links::state_link(p, &cwds, env));
     let fresh = filter_fresh_findings(env, findings, &project_root, now_ms());
     if let Some(d) = build_staleness_directive(&fresh) {
         parts.push(d);

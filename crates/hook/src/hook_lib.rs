@@ -422,9 +422,14 @@ pub fn detector_section(raw: Option<&Value>) -> Option<&Map<String, Value>> {
 
 /// JS: readConfig(cwd)
 pub fn read_config(cwd: &str) -> HookConfig {
+    merge_configs(&[get_config_path(cwd), get_local_config_path(cwd)])
+}
+
+/// The defaults, and what `files` set, the later over the earlier.
+pub fn merge_configs(files: &[String]) -> HookConfig {
     let mut config = HookConfig::default();
-    for file_path in [get_config_path(cwd), get_local_config_path(cwd)] {
-        let raw = safe_read_json(&file_path);
+    for file_path in files {
+        let raw = safe_read_json(file_path);
         apply_config_source(&mut config, hook_section(raw.as_ref()));
         apply_detector_config_source(&mut config, detector_section(raw.as_ref()));
     }

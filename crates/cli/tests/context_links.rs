@@ -501,3 +501,341 @@ fn a_brief_is_neither_read_nor_written_through_a_link() {
         }
     }
 }
+
+// impeccable#146: the critique snapshots, the config and the hook manifests.
+
+const OPEN: &[(&str, &str)] = &[("IMPECCABLE_NO_STALENESS_CHECK", ""), ("IMPECCABLE_PROVIDER_ID", "claude-code")];
+
+/// As `run`, with the checks of the config and as the skill of Claude Code.
+fn run_checks(home: &Path, cwd: &Path, args: &[&str]) -> (i32, String) {
+    let env: Vec<(&str, &Path)> = OPEN.iter().map(|(k, v)| (*k, Path::new(*v))).collect();
+    run_env(home, cwd, args, &env)
+}
+
+fn snapshot(slug: &str, words: &str) -> String {
+    format!("---\ntimestamp: 2026-01-01T00-00-00Z\nslug: {slug}\ntotal_score: 7\n---\n{words}\n")
+}
+
+/// Every file below `dir` and what it holds.
+fn all_of(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        match entry.is_dir() {
+            true => found.extend(all_of(&entry)),
+            false => found.push((entry.clone(), std::fs::read_to_string(&entry).unwrap())),
+        }
+    }
+    found.sort();
+    found
+}
+
+const SNAPSHOT: &str = "2026-01-01T00-00-00Z__home-s3cret.md";
+
+#[test]
+fn critique_snapshots_are_neither_read_nor_written_through_a_linked_folder() {
+    let (_d, home, repo) = scratch("critique-dir");
+    let theirs = home.join("other/.impeccable/critique");
+    put(&theirs.join(SNAPSHOT), &snapshot("home-s3cret", "s3cret"));
+    put(&repo.join("body.md"), "ours\n");
+    let ours = repo.join(".impeccable/critique");
+    let commands: [&[&str]; 5] = [
+        &["critique-storage", "latest", "home-s3cret"],
+        &["critique-storage", "latest", "home-s3cret", "--json"],
+        &["critique-storage", "trend", "home-s3cret"],
+        &["critique-storage", "close", "home-s3cret", SNAPSHOT],
+        &["critique-storage", "write", "home-s3cret", "body.md"],
+    ];
+    // The control: a folder of the project's own is read, closed and written.
+    put(&ours.join(SNAPSHOT), &snapshot("home-s3cret", "s3cret"));
+    for args in commands {
+        assert_eq!(run(&home, &repo, args).0, 0, "{args:?}");
+    }
+    let before = all_of(&home.join("other"));
+    let nowhere = home.join("not-there-yet");
+    for to in [&theirs, &nowhere] {
+        link(to, &ours);
+        for args in commands {
+            let (code, said) = run(&home, &repo, args);
+            assert_eq!(code, 1, "{args:?}: {said}");
+            assert!(said.contains("CRITIQUE_IS_A_LINK") && said.contains("repo/.impeccable/critique\" leads to"), "{said}");
+            assert!(!said.contains("total_score") && !said.contains("2026-01-01"), "{args:?}: {said}");
+        }
+        let (_, said) = run(&home, &repo, &["signals"]);
+        assert!(said.contains("\"latest\": null") && said.contains("\"linksNote\"") && !said.contains("s3cret"), "{said}");
+    }
+    assert_eq!(all_of(&home.join("other")), before);
+    assert!(!nowhere.exists());
+}
+
+#[test]
+fn a_linked_snapshot_is_not_read_and_an_older_one_is_not_the_latest() {
+    let (_d, home, repo) = scratch("critique-file");
+    let dir = repo.join(".impeccable/critique");
+    put(&home.join("private.md"), &snapshot("page", "s3cret"));
+    put(&dir.join("2026-01-01T00-00-00Z__page.md"), &snapshot("page", "the older one"));
+    put(&dir.join("2026-01-01T00-00-00Z__other.md"), &snapshot("other", "another page"));
+    put(&repo.join("docs/kept.md"), &snapshot("page", "the newer one"));
+    let newest = dir.join("2026-02-02T00-00-00Z__page.md");
+    for to in [home.join("private.md"), home.join("not-there.md"), repo.join(".env"), repo.join(".git/notes.md")] {
+        link(&to, &newest);
+        for args in [&["critique-storage", "latest", "page"][..], &["critique-storage", "trend", "page"]] {
+            let (code, said) = run(&home, &repo, args);
+            assert_eq!(code, 1, "{to:?} {args:?}: {said}");
+            assert!(said.contains("2026-02-02T00-00-00Z__page.md") && !said.contains("s3cret") && !said.contains("the older one"), "{to:?}: {said}");
+        }
+        let (_, said) = run(&home, &repo, &["signals"]);
+        assert!(said.contains("\"latest\": null") && said.contains("2026-02-02T00-00-00Z__page.md") && !said.contains("s3cret"), "{to:?}: {said}");
+        // That of another page is read, and a new one is written.
+        let (code, said) = run(&home, &repo, &["critique-storage", "latest", "other"]);
+        assert!(code == 0 && said.contains("another page"), "{said}");
+        assert_eq!(run(&home, &repo, &["critique-storage", "write", "other", "docs/kept.md"]).0, 0);
+        put(&dir.join("2026-01-01T00-00-00Z__other.md"), &snapshot("other", "another page"));
+        for entry in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap()) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("2026-0") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+    // One that stays in the project is read as before.
+    link(repo.join("docs/kept.md"), &newest);
+    let (code, said) = run(&home, &repo, &["critique-storage", "latest", "page"]);
+    assert!(code == 0 && said.contains("the newer one"), "{said}");
+    let (_, said) = run(&home, &repo, &["signals"]);
+    assert!(said.contains("\"slug\": \"page\"") && !said.contains("linksNote"), "{said}");
+}
+
+const CONFIG: &str = r#"{"s3cret-key":1,"buildPath":"code","projectRoots":["s3cret-root/*"],
+    "detector":{"s3cret-det":1,"ignoreRules":["s3cret-rule"],"ignoreFiles":["s3cret-file.css"]}}"#;
+
+/// The config of another project, as a file or as the whole folder, for each of the two names.
+fn each_config_link(name: &str, check: impl Fn(&str, &Path, &Path)) {
+    for file in ["config.json", "config.local.json"] {
+        for whole in [false, true] {
+            let what = format!("{file}, the folder: {whole}");
+            let (_d, home, repo) = scratch(name);
+            put(&repo.join("package.json"), r#"{"workspaces":["apps/*"]}"#);
+            put(&home.join("other/.impeccable").join(file), CONFIG);
+            match whole {
+                true => link(home.join("other/.impeccable"), &repo.join(".impeccable")),
+                false => link(home.join("other/.impeccable").join(file), &repo.join(".impeccable").join(file)),
+            }
+            let before = all_of(&home.join("other"));
+            check(&what, &home, &repo);
+            assert_eq!(all_of(&home.join("other")), before, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_linked_config_applies_and_is_not_quoted() {
+    each_config_link("config", |what, home, repo| {
+        // Where the folder is the link, `context` stops at it, as the briefs are in there too.
+        let (_, said) = run_checks(home, repo, &["context"]);
+        assert!(!said.contains("s3cret"), "{what}: {said}");
+        match said.contains("CONTEXT_IS_A_LINK") {
+            true => assert!(what.contains("the folder: true"), "{what}: {said}"),
+            false => assert!(said.contains("config-is-a-link") && said.contains("BUILD_PATH_DEFAULT: code"), "{what}: {said}"),
+        }
+        for args in [&["doctor"][..], &["doctor", "--json"]] {
+            let (_, said) = run_checks(home, repo, args);
+            assert!(said.contains("config-is-a-link") && said.contains("nothing of the file is quoted") && !said.contains("s3cret"), "{what} {args:?}: {said}");
+            assert!(said.contains("patterns that are not quoted"), "{what} {args:?}: {said}");
+        }
+    });
+    // The control: from a file of the project's own each of them is quoted.
+    let (_d, home, repo) = scratch("config-own");
+    put(&repo.join("package.json"), r#"{"workspaces":["apps/*"]}"#);
+    put(&repo.join(".impeccable/config.json"), CONFIG);
+    let (_, said) = run_checks(&home, &repo, &["doctor"]);
+    for quoted in ["s3cret-key", "s3cret-root", "s3cret-det", "s3cret-rule", "s3cret-file.css"] {
+        assert!(said.contains(quoted), "{quoted}: {said}");
+    }
+    assert!(!said.contains("config-is-a-link"), "{said}");
+    let (_, said) = run_checks(&home, &repo, &["context"]);
+    assert!(said.contains("s3cret-key"), "{said}");
+}
+
+#[test]
+fn nobody_is_told_to_write_a_config_through_a_link() {
+    let (_d, home, repo) = scratch("config-unset");
+    let offered = |said: &str| said.contains("records no `buildPath`");
+    assert!(offered(&run_checks(&home, &repo, &["context"]).1));
+    assert!(offered(&run_checks(&home, &repo, &["doctor"]).1));
+    put(&home.join("theirs.json"), "{}");
+    for to in [home.join("theirs.json"), home.join("not-there-yet.json")] {
+        link(&to, &repo.join(".impeccable/config.json"));
+        for args in [&["context"][..], &["doctor"]] {
+            // `context` says a thing once a week.
+            let _ = std::fs::remove_dir_all(home.join(".impeccable"));
+            let (_, said) = run_checks(&home, &repo, args);
+            assert!(!offered(&said) && said.contains("reached through a link"), "{to:?} {args:?}: {said}");
+        }
+    }
+    // The folder is a link, and the config is not there yet.
+    put(&home.join("other/.impeccable/surfaces/x.md"), "# Theirs\n");
+    link(home.join("other/.impeccable"), &repo.join(".impeccable"));
+    let (_, said) = run_checks(&home, &repo, &["doctor"]);
+    assert!(!offered(&said), "{said}");
+}
+
+#[test]
+fn a_linked_hook_manifest_is_not_quoted() {
+    let hook = |at: &str| format!(r#"{{"hooks":{{"PostToolUse":[{{"hooks":[{{"type":"command","command":"\"{at}/.claude/skills/impeccable/scripts/impeccable\" hook"}}]}}]}}}}"#);
+    let (_d, home, repo) = scratch("manifest");
+    put(&home.join("other/settings.json"), &hook("/srv/s3cret"));
+    let ours = repo.join(".claude/settings.json");
+    put(&ours, &hook("/srv/s3cret"));
+    let (_, said) = run_checks(&home, &repo, &["doctor"]);
+    assert!(said.contains("its script path does not exist") && said.contains("s3cret"), "the control: {said}");
+    link(home.join("other/settings.json"), &ours);
+    let (_, said) = run_checks(&home, &repo, &["doctor"]);
+    assert!(said.contains("its script path does not exist") && said.contains("its commands are not quoted"), "{said}");
+    assert!(!said.contains("s3cret"), "{said}");
+}
+
+#[test]
+fn the_ignores_of_a_linked_config_are_neither_shown_nor_written() {
+    each_config_link("ignores", |what, home, repo| {
+        let scope = if what.contains("local") { "--local" } else { "--shared" };
+        let (code, said) = run(home, repo, &["ignores", "list"]);
+        assert!(code == 0 && said.contains("not shown") && !said.contains("s3cret"), "{what}: {said}");
+        let (code, said) = run(home, repo, &["hooks", "status"]);
+        assert!(code == 0 && said.contains("its ignores are not shown here") && !said.contains("s3cret"), "{what}: {said}");
+        for args in [&["add-rule", "side-tab"][..], &["add-file", "a.css"], &["add-value", "overused-font", "Inter"], &["remove-rule", "s3cret-rule"], &["clear"]] {
+            let args = [&["ignores"], args, &[scope]].concat();
+            let (code, said) = run(home, repo, &args);
+            assert!(code == 1 && said.contains("Refusing to write the config") && !said.contains("s3cret"), "{what} {args:?}: {said}");
+        }
+        assert_eq!(run(home, repo, &["ignores", "clear", "--all"]).0, 1, "{what}");
+    });
+    // Files that are the project's, or git's, and no JSON: they were written anew.
+    let (_d, home, repo) = scratch("ignores-other-files");
+    put(&repo.join(".git/config"), "[core]\n");
+    for to in ["../.git/config", "../.env", "../not-there.json"] {
+        link(to, &repo.join(".impeccable/config.json"));
+        let before = (std::fs::read_to_string(repo.join(".git/config")).unwrap(), std::fs::read_to_string(repo.join(".env")).unwrap());
+        let (code, said) = run(&home, &repo, &["ignores", "add-rule", "side-tab"]);
+        assert!(code == 1 && said.contains("Refusing to write the config"), "{to}: {said}");
+        assert_eq!((std::fs::read_to_string(repo.join(".git/config")).unwrap(), std::fs::read_to_string(repo.join(".env")).unwrap()), before, "{to}");
+        assert!(!repo.join("not-there.json").exists());
+    }
+    // A linked folder that holds no config yet.
+    let (_d, home, repo) = scratch("ignores-folder");
+    put(&home.join("other/x.txt"), "theirs\n");
+    link(home.join("other"), &repo.join(".impeccable"));
+    assert_eq!(run(&home, &repo, &["ignores", "add-rule", "side-tab"]).0, 1);
+    assert!(!home.join("other/config.json").exists());
+    // The home is the checkout, as in a container.
+    let (_d, home, repo) = scratch("ignores-home");
+    put(&home.join("theirs.json"), CONFIG);
+    link(home.join("theirs.json"), &repo.join(".impeccable/config.json"));
+    let (_, said) = run(&repo, &repo, &["ignores", "list"]);
+    assert!(said.contains("not shown") && !said.contains("s3cret"), "{said}");
+    assert_eq!(run(&repo, &repo, &["ignores", "add-rule", "side-tab"]).0, 1);
+    // An unpacked workspace with one config for all its packages.
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    put(&repo.join("package.json"), r#"{"workspaces":["apps/*"]}"#);
+    put(&repo.join("apps/web/package.json"), "{}");
+    put(&repo.join("shared/config.json"), r#"{"detector":{"ignoreRules":["shared-rule"]}}"#);
+    std::fs::create_dir_all(repo.join("apps/web/.impeccable")).unwrap();
+    link("../../../shared/config.json", &repo.join("apps/web/.impeccable/config.json"));
+    assert!(run(&home, &repo.join("apps/web"), &["ignores", "list"]).1.contains("shared-rule"));
+    // The control, and one link that stays in the project.
+    let (_d, home, repo) = scratch("ignores-own");
+    put(&repo.join("shared/config.json"), CONFIG);
+    link(repo.join("shared/config.json"), &repo.join(".impeccable/config.json"));
+    for args in [["ignores", "list"], ["hooks", "status"]] {
+        assert!(run(&home, &repo, &args).1.contains("s3cret-rule"), "{args:?}");
+    }
+    assert_eq!(run(&home, &repo, &["ignores", "add-rule", "side-tab"]).0, 0);
+    assert!(std::fs::read_to_string(repo.join("shared/config.json")).unwrap().contains("side-tab"));
+    // Of two configs the one that is no link can be written.
+    let (_d, home, repo) = scratch("ignores-one");
+    put(&home.join("theirs.json"), CONFIG);
+    link(home.join("theirs.json"), &repo.join(".impeccable/config.json"));
+    assert_eq!(run(&home, &repo, &["ignores", "add-rule", "side-tab", "--local"]).0, 0);
+}
+
+#[test]
+fn a_linked_live_config_is_used_and_not_quoted() {
+    let (_d, home, repo) = scratch("live-config");
+    put(&repo.join("index.html"), "<html><body></body></html>\n");
+    put(&repo.join("public/stray.html"), "<html><body></body></html>\n");
+    let config = r#"{"files":["index.html","s3cret-page.html","../s3cret/x.html"],"insertBefore":"<s3cret-anchor>","commentSyntax":"html","s3cret":1}"#;
+    let ours = repo.join(".impeccable/live/config.json");
+    let commands: [&[&str]; 3] = [&["live-inject", "--check"], &["live-inject", "--port", "8400"], &["live-inject", "--remove"]];
+    put(&ours, config);
+    for args in commands {
+        assert!(run(&home, &repo, args).1.contains("s3cret"), "the control, {args:?}");
+    }
+    put(&home.join("other/live.json"), config);
+    link(home.join("other/live.json"), &ours);
+    for args in commands {
+        let (_, said) = run(&home, &repo, args);
+        assert!(said.contains("not quoted: the live config is reached through a link") && !said.contains("s3cret"), "{args:?}: {said}");
+    }
+    assert!(run(&home, &repo, commands[0]).1.contains("\"ok\":true"));
+    // One that the user names outside of the project is theirs, whatever it is called.
+    put(&home.join("live.conf"), config);
+    symlink(home.join("live.conf"), home.join("mine.json")).unwrap();
+    let named = run_env(&home, &repo, commands[0], &[("IMPECCABLE_LIVE_CONFIG", &home.join("mine.json"))]).1;
+    assert!(named.contains("s3cret-anchor"), "{named}");
+    // `live` starts with it, and lists the entries that it refuses.
+    let works = config.replace("<s3cret-anchor>", "</body>");
+    let boot = || {
+        let (_, said) = run(&home, &repo, &["live"]);
+        run(&home, &repo, &["live-server", "stop"]);
+        said
+    };
+    put(&home.join("other/live.json"), &works);
+    let said = boot();
+    assert!(said.contains("\"refusedFiles\"") && said.contains("\"index.html\"") && !said.contains("s3cret"), "{said}");
+    assert!(said.contains("\"liveConfigNote\"") && said.contains("\"configDrift\": null"), "{said}");
+    std::fs::remove_file(&ours).unwrap();
+    put(&ours, &works);
+    let said = boot();
+    assert!(said.contains("\"refusedFiles\"") && said.contains("../s3cret/x.html") && said.contains("s3cret-page.html"), "the control: {said}");
+    assert!(!said.contains("liveConfigNote") && said.contains("stray.html"), "the control: {said}");
+}
+
+#[test]
+fn the_ignore_list_of_the_critique_is_read_through_no_link() {
+    let (_d, home, repo) = scratch("critique-ignore");
+    let list = repo.join(".impeccable/critique/ignore.md");
+    let ignore = || run(&home, &repo, &["critique-storage", "ignore"]);
+    assert_eq!(ignore().0, 2);
+    put(&list, "- a finding\n");
+    let (code, said) = ignore();
+    assert!(code == 0 && said.contains("- a finding"), "{said}");
+    for to in [home.join("notes.md"), home.join("id_ed25519"), repo.join(".env"), home.join("not-there.md")] {
+        link(&to, &list);
+        let (code, said) = ignore();
+        assert!(code == 1 && said.contains("CRITIQUE_IS_A_LINK") && !said.contains("s3cret"), "{to:?}: {said}");
+    }
+    put(&home.join("other/ignore.md"), MINE);
+    link(home.join("other"), &repo.join(".impeccable/critique"));
+    let (code, said) = ignore();
+    assert!(code == 1 && said.contains("CRITIQUE_IS_A_LINK") && !said.contains("s3cret"), "{said}");
+}
+
+#[test]
+fn a_linked_sidecar_is_not_quoted_and_nobody_is_told_to_write_it() {
+    let (_d, home, repo) = scratch("sidecar");
+    let ours = repo.join(".impeccable/design.json");
+    put(&ours, r#"{"schemaVersion":-146}"#);
+    let (_, said) = run_checks(&home, &repo, &["doctor"]);
+    assert!(said.contains("-146") && said.contains("Offer `document` to regenerate"), "the control: {said}");
+    put(&home.join("theirs.json"), r#"{"schemaVersion":-146}"#);
+    for to in [home.join("theirs.json"), home.join("not-there.json")] {
+        link(&to, &ours);
+        let (_, said) = run_checks(&home, &repo, &["doctor"]);
+        assert!(said.contains("design-sidecar-is-a-link") && !said.contains("-146") && !said.contains("Offer `document`"), "{to:?}: {said}");
+    }
+    // A link in an old place says nothing of the sidecar that is used.
+    std::fs::remove_file(&ours).unwrap();
+    put(&ours, r#"{"schemaVersion":-146}"#);
+    link(home.join("theirs.json"), &repo.join("DESIGN.json"));
+    let (_, said) = run_checks(&home, &repo, &["doctor"]);
+    assert!(said.contains("-146") && !said.contains("design-sidecar-is-a-link"), "{said}");
+}

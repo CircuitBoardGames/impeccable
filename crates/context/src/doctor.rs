@@ -3,7 +3,7 @@
 use crate::artifact_schema::{read_product_schema_version, stamp_product_schema, PRODUCT_SCHEMA_VERSION};
 use crate::context::*;
 use crate::jsp;
-use crate::links::{link_out, links_message, one_line, quoted};
+use crate::links::{link_out, links_message, one_line, quoted, state_link};
 use crate::staleness::*;
 use crate::staleness_deep::*;
 use crate::target_args::{parse_target_options, TargetOptions};
@@ -78,6 +78,9 @@ fn collect(cwd: &str, target: &TargetOptions, env: &Env, provider_id: &str) -> R
     // JS: doctor builds on collectBootFindingGroups, interleaving only its
     // deep checks while preserving the established finding order (upstream
     // 80997663).
+    let abs_cwd = jsp::resolve(cwd, &[]);
+    let cwds = [project_root.as_str(), ctx.repo_root.as_str(), abs_cwd.as_str()];
+    let linked = |p: &str| state_link(p, &cwds, env);
     let boot = collect_boot_finding_groups(
         &ctx,
         cwd,
@@ -87,6 +90,7 @@ fn collect(cwd: &str, target: &TargetOptions, env: &Env, provider_id: &str) -> R
             project_root_patterns: Some(read_project_root_patterns(&ctx.repo_root)),
             target_candidates: workspace_candidates,
         },
+        &linked,
     );
     let mut findings: Vec<Finding> = Vec::new();
     if !ctx.links.is_empty() {
@@ -110,9 +114,9 @@ fn collect(cwd: &str, target: &TargetOptions, env: &Env, provider_id: &str) -> R
     findings.extend(check_design_coverage(ctx.design.as_deref(), ctx.design_path.as_deref()));
     findings.extend(boot.config);
     findings.extend(boot.build_path);
-    findings.extend(check_detector_ignores(&project_root, known.as_deref()));
+    findings.extend(check_detector_ignores(&project_root, known.as_deref(), &linked));
     findings.extend(boot.surface_briefs);
-    findings.extend(check_hook_installation(&project_root, Some(&ctx.repo_root), provider_id));
+    findings.extend(check_hook_installation(&project_root, Some(&ctx.repo_root), provider_id, &linked));
     findings.extend(check_legacy_live_state(&project_root));
     findings.extend(boot.project_roots);
     findings.extend(ws_findings);

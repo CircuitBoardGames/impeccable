@@ -19,16 +19,22 @@ use std::process::{Command, Stdio};
 /// is the one preference that may open a window beside a harness's own
 /// browser, because the user asked for exactly that.
 pub fn explicit_browser(cwd: &str, env: &Env) -> Option<String> {
+    chosen_browser(cwd, env).map(|(browser, _)| browser)
+}
+
+/// `explicit_browser`, and whether it can be quoted: not one from a config that a link out of the project leads to (impeccable#146).
+fn chosen_browser(cwd: &str, env: &Env) -> Option<(String, bool)> {
     let nonempty = |v: Option<&String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let Some(b) = nonempty(env.get("IMPECCABLE_BROWSER")) {
-        return Some(b);
+        return Some((b, true));
     }
     for name in ["config.local.json", "config.json"] {
         let path = Path::new(cwd).join(".impeccable").join(name);
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
         if let Some(b) = v.get("browser").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(b.to_string());
+            let linked = impeccable_context::links::state_link(&path.to_string_lossy(), &[cwd], env).is_some();
+            return Some((b.to_string(), !linked));
         }
     }
     None
@@ -45,10 +51,12 @@ pub fn resolve_browser(cwd: &str, env: &Env) -> Option<String> {
 pub fn open_url(url: &str, cwd: &str, env: &Env) -> Result<String, String> {
     let preference = resolve_browser(cwd, env);
     let mut cmd = command_for(url, preference.as_deref());
-    let description = format!("{:?}", cmd).replace('"', "");
+    let can_be_quoted = chosen_browser(cwd, env).is_none_or(|(_, can)| can);
+    let what = |text: String| if can_be_quoted { text } else { "the browser that the config names, which is reached through a link that leads out of the project".to_string() };
+    let description = what(format!("{:?}", cmd).replace('"', ""));
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     impeccable_common::proc::detach(&mut cmd);
-    cmd.spawn().map(|_| description).map_err(|e| format!("{}: {}", e, preference.unwrap_or_else(|| "default opener".to_string())))
+    cmd.spawn().map(|_| description).map_err(|e| format!("{}: {}", e, what(preference.unwrap_or_else(|| "default opener".to_string()))))
 }
 
 fn command_for(url: &str, preference: Option<&str>) -> Command {
@@ -117,6 +125,31 @@ mod tests {
         std::fs::remove_file(dir.join(".impeccable/config.json")).unwrap();
         assert_eq!(explicit_browser(&cwd, &env(&[("BROWSER", "firefox")])), None);
         assert_eq!(explicit_browser(&cwd, &env(&[("IMPECCABLE_BROWSER", "chrome")])), Some("chrome".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// impeccable#146.
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_from_a_linked_config_is_not_quoted() {
+        let dir = std::env::temp_dir().join(format!("impeccable-browser-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (repo, theirs) = (dir.join("home/repo"), dir.join("home/theirs.json"));
+        std::fs::create_dir_all(repo.join(".impeccable")).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let env = env(&[("HOME", dir.join("home").to_str().unwrap())]);
+        let ours = repo.join(".impeccable/config.json");
+        for browser in ["/nowhere/s3cret", "/bin/true"] {
+            let text = format!(r#"{{"browser":"{browser}"}}"#);
+            let said = || open_url("http://127.0.0.1:9/", repo.to_str().unwrap(), &env).unwrap_or_else(|e| e);
+            let _ = std::fs::remove_file(&ours);
+            std::fs::write(&ours, &text).unwrap();
+            assert!(said().contains(browser), "the control: {}", said());
+            std::fs::remove_file(&ours).unwrap();
+            std::fs::write(&theirs, &text).unwrap();
+            std::os::unix::fs::symlink(&theirs, &ours).unwrap();
+            assert!(said().contains("the browser that the config names") && !said().contains(browser), "{}", said());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

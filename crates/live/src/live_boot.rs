@@ -283,12 +283,19 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 1;
     }
 
-    // 4. Drift scan.
+    // 4. Drift scan. The answer of the check does not hold a config that is a link out of the project (impeccable#146).
+    let config_path = crate::paths::resolve_live_config_path(&active_cwd, &env);
     let config = LiveConfig {
-        raw: check_result.get("config").cloned().unwrap_or(Value::Null),
+        raw: impeccable_context::util::read_json(&config_path).unwrap_or(Value::Null),
     };
     let (resolved_files, refused_files) = page_files(&active_cwd, &config);
-    let drift = scan_for_drift(&active_cwd, &resolved_files, &config);
+    let elsewhere = crate::live_inject::config_is_elsewhere(&config_path, &active_cwd, &env);
+    // A name that is not there is known from the config alone.
+    let (resolved_files, not_there): (Vec<String>, Vec<String>) =
+        resolved_files.into_iter().partition(|file| !elsewhere || exists(&jsp::resolve(&active_cwd, &[file])));
+    let refused_files = crate::live_inject::entries_to_show([refused_files, not_there].concat(), elsewhere);
+    // Its hint says to change the config.
+    let drift = if elsewhere { Value::Null } else { scan_for_drift(&active_cwd, &resolved_files, &config) };
     // The inject refuses some of the pages for what they are (impeccable#121).
     let unfit: Vec<&Value> = inject_result.iter().filter_map(|r| r["results"].as_array()).flatten().filter(|r| r["hint"].is_string()).collect();
     let (unfit_files, resolved_files): (Vec<String>, Vec<String>) =
@@ -382,6 +389,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         if inject_result.as_ref().is_some_and(|r| r.pointer("/gitIgnore/error").is_some()) {
             obj.insert("gitIgnoreNote".into(), json!(GIT_IGNORE_NOTE));
         }
+        if elsewhere {
+            obj.insert("liveConfigNote".into(), json!(LINKED_CONFIG_NOTE));
+        }
         if !refused_files.is_empty() {
             obj.insert("refusedFiles".into(), json!(refused_files));
         }
@@ -445,6 +455,8 @@ fn ensure_server_running(cwd: &str, io: &Io) -> Option<Value> {
     }
     server::spawn_detached(cwd, &io.env)
 }
+
+const LINKED_CONFIG_NOTE: &str = "The live config is reached through a link that leads out of the project. It is used, and not quoted. Do not open it or write to it, also where a reference says to change it: the change would go to where the link leads. Tell the user; they can replace the link by a copy.";
 
 /// JS: scanForDrift(rootDir, resolvedFiles, config)
 fn scan_for_drift(root_dir: &str, resolved_files: &[String], config: &LiveConfig) -> Value {

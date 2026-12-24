@@ -20,6 +20,7 @@ use crate::paths::resolve_live_config_path;
 use crate::roots::enter_live_root;
 use crate::util::{eprintln, exists, json_compact, jsp, println, safe_read, write_file};
 use impeccable_common::Io;
+use impeccable_context::links::state_link;
 use serde_json::{json, Map, Value};
 
 const HELP: &str = "Usage: impeccable live-inject [options]
@@ -57,6 +58,22 @@ fn no_config(error: &str, message: Option<String>, path: &str) -> Value {
         None => json!({ "ok": false, "error": error, "path": path }),
     }
 }
+
+/// impeccable#146: whether the live config is reached through a link that leads out of the project. It is used, as a link can be on
+/// purpose, but nothing of it is quoted, as it can be the file of another project.
+pub fn config_is_elsewhere(config_path: &str, cwd: &str, env: &crate::util::Env) -> bool {
+    state_link(config_path, &[cwd], env).is_some()
+}
+
+/// The entries of the config that name no file of the project, for a result.
+pub fn entries_to_show(entries: Vec<String>, elsewhere: bool) -> Vec<String> {
+    match entries.is_empty() || !elsewhere {
+        true => entries,
+        false => vec![NOT_QUOTED.to_string()],
+    }
+}
+
+const NOT_QUOTED: &str = "(not quoted: the live config is reached through a link that leads out of the project)";
 
 /// What is wrong with the text of the config. Of a link it quotes nothing: that is a file of the user's, and the agent reads this
 /// (impeccable#92).
@@ -96,10 +113,11 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
             println(io, &json_compact(&no_config("config_invalid", Some(msg), &config_path)));
             return 0;
         }
-        println(
-            io,
-            &json_compact(&json!({ "ok": true, "config": cfg, "path": config_path })),
-        );
+        let answer = match config_is_elsewhere(&config_path, &cwd, &env) {
+            true => json!({ "ok": true, "config": NOT_QUOTED, "path": config_path }),
+            false => json!({ "ok": true, "config": cfg, "path": config_path }),
+        };
+        println(io, &json_compact(&answer));
         return 0;
     }
 
@@ -122,7 +140,8 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     }
     let config = LiveConfig { raw: cfg };
     let (resolved_files, outside) = page_files(&cwd, &config);
-    let refused = outside.into_iter().map(outside_project);
+    let elsewhere = config_is_elsewhere(&config_path, &cwd, &env);
+    let refused = entries_to_show(outside, elsewhere).into_iter().map(outside_project);
     let resolved = resolve_framework(&cwd, Some(&config));
     let is_adapter = resolved.as_ref().map(|r| r.is_adapter()).unwrap_or(false);
 
@@ -151,7 +170,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
         for rel in &resolved_files {
             let abs = jsp::resolve(&cwd, &[rel]);
             if !exists(&abs) {
-                results.push(json!({ "file": rel, "error": "file_not_found" }));
+                results.push(json!({ "file": if elsewhere { NOT_QUOTED } else { rel }, "error": "file_not_found" }));
                 continue;
             }
             let content = match read_page(rel, &abs, false) {
@@ -267,7 +286,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     for rel in &resolved_files {
         let abs = jsp::resolve(&cwd, &[rel]);
         if !exists(&abs) {
-            results.push(json!({ "file": rel, "error": "file_not_found" }));
+            results.push(json!({ "file": if elsewhere { NOT_QUOTED } else { rel }, "error": "file_not_found" }));
             continue;
         }
         let content = match read_page(rel, &abs, true) {
@@ -292,7 +311,8 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
             let anchor = config
                 .insert_before()
                 .filter(|a| !a.is_empty())
-                .or(config.insert_after());
+                .or(config.insert_after())
+                .map(|anchor| if elsewhere { NOT_QUOTED } else { anchor });
             results.push(
                 json!({ "file": rel, "error": "insertion_point_not_found", "anchor": anchor }),
             );

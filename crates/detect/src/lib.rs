@@ -35,8 +35,8 @@ pub fn run_detect(args: &[String], io: &mut Io, engines: &Engines) -> i32 {
 }
 
 /// `impeccable ignores [args]`.
-pub fn run_ignores(args: &[String], io: &mut Io) -> i32 {
-    ignores::run(args, io)
+pub fn run_ignores(args: &[String], io: &mut Io, is_linked: ignores::IsLinked) -> i32 {
+    ignores::run(args, io, is_linked)
 }
 
 /// `impeccable skills [args]` and the top-level `help|install|link|update|check`.

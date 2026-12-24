@@ -50,7 +50,10 @@ fn run(args: &[String], io: &mut Io) -> i32 {
             0
         }
         "detect" => impeccable_detect::run_detect(rest, io, &engines()),
-        "ignores" | "ignore" => impeccable_detect::run_ignores(rest, io),
+        "ignores" | "ignore" => {
+            let (cwd, env) = (io.cwd.to_string_lossy().into_owned(), io.env.clone());
+            impeccable_detect::run_ignores(rest, io, &|p| impeccable_context::links::state_link(p, &[&cwd], &env).is_some())
+        }
         "skills" => impeccable_skills::run(rest, io),
         "help" | "install" | "link" | "update" | "check" => impeccable_skills::run(args, io),
         // skill scripts
