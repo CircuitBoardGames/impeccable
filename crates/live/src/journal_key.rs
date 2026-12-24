@@ -129,13 +129,18 @@ fn born(path: &Path) -> Option<i128> {
 /// What only this file has: `<inode>.<when it was made>`, or `<inode>` alone. A link and a rename keep it, and a copy has
 /// another one. The inode alone can be known before: on a new tmpfs they count from 1.
 #[cfg(unix)]
-fn number(path: &Path) -> Option<String> {
+pub(crate) fn number(path: &Path) -> Option<String> {
     let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::symlink_metadata(path).ok()?);
     Some(born(path).map_or_else(|| inode.to_string(), |time| format!("{inode}.{time}")))
 }
 #[cfg(not(unix))]
-fn number(_: &Path) -> Option<String> {
+pub(crate) fn number(_: &Path) -> Option<String> {
     Some("0".to_string())
+}
+
+/// Whether the file at `path` is the one that was given the number `of`. Never where files have none.
+pub(crate) fn is_the_file(path: &Path, of: &str) -> bool {
+    cfg!(unix) && number(path).is_some_and(|is| same_file(of, &is))
 }
 
 /// Whether a key file that names the number `of` is the one that has the number `is`. A process that is not told the time (an

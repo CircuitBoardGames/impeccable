@@ -27,6 +27,17 @@ export function write(ws, rel, content) {
   fs.writeFileSync(abs, content);
 }
 
+/**
+ * A record that counts as the live server's own: it names the file it is in (impeccable#126). Written twice: the second write
+ * keeps the file, and with it the number.
+ */
+export function writeServerRecord(ws, record) {
+  const rel = '.impeccable/live/server.json';
+  write(ws, rel, '');
+  const { ino, birthtimeNs } = fs.statSync(path.join(ws, rel), { bigint: true });
+  write(ws, rel, JSON.stringify({ ...record, file: `${ino}.${birthtimeNs}` }));
+}
+
 export function rm(ws, rel) {
   fs.rmSync(path.join(ws, rel), { recursive: true, force: true });
 }

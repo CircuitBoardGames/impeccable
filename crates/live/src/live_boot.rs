@@ -6,7 +6,7 @@ use crate::config::{glob_to_regex, page_files, LiveConfig};
 use crate::instructions::boot_instructions;
 use crate::live_target::resolve_live_target;
 use crate::manifests::write_roots_manifest;
-use crate::paths::read_live_server_info;
+use crate::paths::{read_live_server_info, unused_record_note};
 use crate::roots::{linked_state, linked_state_folder, resolve_roots, RootsResult, LINKED_STATE_HINT};
 use crate::server;
 use crate::util::{
@@ -194,6 +194,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     let check_result = check_result.unwrap_or(Value::Null);
 
     // 2. Start (or reuse) the server.
+    let server_note = unused_record_note(&active_cwd, &env);
     let Some(server_info) = ensure_server_running(&active_cwd, io) else {
         println(
             io,
@@ -350,6 +351,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     if let Some(obj) = payload.as_object_mut() {
         if let Some(warning) = status.as_ref().and_then(|s| s.get("sessionWarning")) {
             obj.insert("sessionWarning".into(), warning.clone());
+        }
+        if let Some(note) = server_note {
+            obj.insert("serverNote".into(), json!(note));
         }
         if inject_result.as_ref().is_some_and(|r| r.pointer("/gitIgnore/error").is_some()) {
             obj.insert("gitIgnoreNote".into(), json!(GIT_IGNORE_NOTE));

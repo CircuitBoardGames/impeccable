@@ -1,7 +1,7 @@
 //! JS: lib/impeccable-paths.mjs (the live subset): `.impeccable/live` paths,
 //! the live config path, server.json read/write, session ids.
 
-use crate::journal_key::Signer;
+use crate::journal_key::{is_the_file, number, Signer};
 use crate::util::{exists, jsp, pid_reachable, read_json, Env};
 use impeccable_context::context::resolve_project_root;
 use impeccable_context::target_args::TargetOptions;
@@ -107,50 +107,76 @@ impl ServerInfo {
     }
 }
 
+/// The id that the record is signed under: no session has a dot in its own.
+const RECORD: &str = "server.json";
+
+/// The folder whose `.impeccable` holds the state of `cwd`.
+fn project(cwd: &str, env: &Env) -> String {
+    jsp::dirname(&impeccable_dir(cwd, env))
+}
+
+/// The record at `file`, if a live server of this machine wrote it for `project`. A checkout can commit one with a port of its
+/// choice, and whatever answers there can be the checkout's too: a dev server gives out the project's own files. So it is
+/// signed with the key of the session journals (impeccable#113), or it is the very file that the server made: it says which
+/// one, and no clone or unpacked archive can know that before. The second is for a command that has another home folder than
+/// the server, and so another key (impeccable#126).
+fn own_record(file: &str, project: &str, env: &Env) -> Option<Value> {
+    let text = crate::util::safe_read(file)?;
+    let mut record: Value = serde_json::from_str(&text).ok()?;
+    let the_file = record["file"].as_str().is_some_and(|of| is_the_file(std::path::Path::new(file), of));
+    if !the_file && Signer::new(project, env, false).checked_line(RECORD, &text).is_none() {
+        return None;
+    }
+    // Nobody else needs them, and `--background` prints the record.
+    let members = record.as_object_mut()?;
+    members.remove("mac");
+    members.remove("file");
+    Some(record)
+}
+
+/// The record in `app_root`, for the choice of an app.
+pub fn own_server_info(app_root: &str, env: &Env) -> Option<Value> {
+    own_record(&jsp::join(&[app_root, ".impeccable", "live", "server.json"]), app_root, env)
+}
+
 /// JS: readLiveServerInfo(cwd): `{ info, path }` or None. A record whose pid
-/// is a number and no longer signalable is unlinked and skipped.
+/// is a number and no longer signalable is unlinked and skipped, and one that no live server of this machine wrote is skipped.
 pub fn read_live_server_info(cwd: &str, env: &Env) -> Option<(ServerInfo, String)> {
     for file in [
         live_server_path(cwd, env),
         legacy_live_server_path(cwd, env),
     ] {
-        let Some(mut v) = read_json(&file) else { continue };
-        // It is for `signed_server_info` alone: `--background` prints the record.
-        if let Some(record) = v.as_object_mut() {
-            record.remove("mac");
-        }
+        let Some(v) = read_json(&file) else { continue };
         let info = ServerInfo::from_value(&v);
-        if info.pid_is_number() {
-            let alive = info.pid.map(pid_reachable).unwrap_or(false);
-            if !alive {
-                remove_own_record(&file, cwd, env);
-                continue;
-            }
+        if info.pid_is_number() && !info.pid.is_some_and(pid_reachable) {
+            remove_own_record(&file, cwd, env);
+            continue;
         }
-        // JS: `info && typeof info.pid === 'number'` guards the check; any
-        // parsed JSON (even a scalar) is returned as-is.
-        return Some((info, file));
+        if let Some(record) = own_record(&file, &project(cwd, env), env) {
+            return Some((ServerInfo::from_value(&record), file));
+        }
     }
     None
 }
 
-/// The id that the record is signed under: no session has a dot in its own.
-const RECORD: &str = "server.json";
-
-/// impeccable#113: the record in `app_root`, if this machine wrote it for that app. A checkout can commit one, with a port of
-/// its choice, and whatever answers there can be the checkout's too: a dev server gives out the project's own files.
-pub fn signed_server_info(app_root: &str, env: &Env) -> Option<Value> {
-    let text = crate::util::safe_read(&jsp::join(&[app_root, ".impeccable", "live", "server.json"]))?;
-    let body = Signer::new(app_root, env, false).checked_line(RECORD, &text)?;
-    serde_json::from_str(&body).ok()
+/// What to say of a record that `read_live_server_info` skipped. It names no process: a checkout can have written it.
+pub fn unused_record_note(cwd: &str, env: &Env) -> Option<String> {
+    let file = live_server_path(cwd, env);
+    (exists(&file) && read_live_server_info(cwd, env).is_none() && exists(&file)).then(|| {
+        format!("{} was not written by this version of live mode on this machine, so it was not used. A live server that an older version started is one such case: ask the user to end it, and to load the page again after a new start.", crate::instructions::one_line(&file))
+    })
 }
 
 /// JS: writeLiveServerInfo(cwd, info)
 pub fn write_live_server_info(cwd: &str, env: &Env, info: &Value) -> String {
     let file = live_server_path(cwd, env);
+    let signer = Signer::new(&project(cwd, env), env, true);
     // It holds the server's auth token: owner-only (deepsec impeccable#44).
-    let text = serde_json::to_string(info).unwrap_or_default();
-    let _ = crate::util::write_secret_file(&file, &Signer::new(cwd, env, true).sign_line(RECORD, &text));
+    let _ = crate::util::write_secret_file_with(&file, |made| {
+        let mut record = info.clone();
+        record["file"] = Value::from(number(made).unwrap_or_default());
+        signer.sign_line(RECORD, &serde_json::to_string(&record).unwrap_or_default())
+    });
     file
 }
 

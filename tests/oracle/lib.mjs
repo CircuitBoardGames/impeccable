@@ -180,6 +180,8 @@ export function normalize(text, { ws, home = os.homedir() }) {
   // per run. Ports and lease stamps are per-case (see `normalize` on a case).
   out = out.replace(/"pid":(\s*)\d+/g, '"pid":$1<PID>');
   out = out.replace(/\(pid \d+\)/g, '(pid <PID>)');
+  // The number of the file that server.json is in, and its signature (impeccable#126).
+  out = out.replace(/,"file":"\d+(?:\.\d+)?"(?:,"mac":"[0-9a-f]{64}")?(?=\})/g, '');
   out = out.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<UUID>');
   return out;
 }

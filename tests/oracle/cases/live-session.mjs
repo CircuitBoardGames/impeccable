@@ -3,7 +3,7 @@
  * against staged durable session state (journals under
  * .impeccable/live/sessions). No helper server runs except in the daemon case.
  */
-import { LIVE_FILES, rm, signLine, stageWrappedHtml, write, writeJournal } from '../live-helpers.mjs';
+import { LIVE_FILES, rm, signLine, stageWrappedHtml, write, writeJournal, writeServerRecord } from '../live-helpers.mjs';
 
 const F = LIVE_FILES;
 const ID = 'ab12cd34';
@@ -18,7 +18,7 @@ const mountFailed = (ws) => writeJournal(ws, ID, [GEN, { type: 'agent_done', fil
 const completed = (ws) => writeJournal(ws, ID, [GEN, { type: 'discard' }, { type: 'discarded' }]);
 const twoSessions = (ws) => { generating(ws); writeJournal(ws, 'bb22cc33', [{ type: 'steer', message: 'make the hero calmer', pageUrl: '/' }]); completed(ws); writeJournal(ws, 'dd44ee55', [GEN, { type: 'complete', file: 'index.html' }]); };
 const staleServerJson = (ws) => write(ws, '.impeccable/live/server.json', '{"pid":2147483646,"port":8497,"token":"stale"}');
-const aliveServerJson = (ws) => write(ws, '.impeccable/live/server.json', JSON.stringify({ pid: process.pid, port: 65531, token: 'oracle-token' }));
+const aliveServerJson = (ws) => writeServerRecord(ws, { pid: process.pid, port: 65531, token: 'oracle-token' });
 
 export default [
   // --- live-status ---

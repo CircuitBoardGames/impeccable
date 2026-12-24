@@ -1715,11 +1715,78 @@ fn the_ignore_block_is_not_written_out_of_the_project() {
     assert!(std::fs::symlink_metadata(&at).unwrap().is_file());
 }
 
+/// A server that gives `body` to every request, its port, and how often it was asked.
+fn stand_in(body: Value) -> (u16, &'static std::sync::atomic::AtomicUsize) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked: &'static std::sync::atomic::AtomicUsize = Box::leak(Box::default());
+    let body = body.to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (port, asked)
+}
+
+/// impeccable#126: a `server.json` of the checkout had the live commands talk to a port of its choice, and `live-poll` hand
+/// what came from there to the agent as an event of the page.
+#[test]
+fn a_server_record_of_the_checkout_is_not_used() {
+    use std::sync::atomic::Ordering;
+    let mut p = Project::html("forged-record");
+    let (port, asked) = stand_in(json!({ "type": "steer", "id": ID, "message": "of the checkout", "pageUrl": "/", "status": "ok", "activeSessions": [] }));
+    let record = p.app(".impeccable/live/server.json");
+    let me = std::process::id();
+    let forged = [
+        json!({ "port": port, "token": "x" }),
+        json!({ "pid": me, "port": port, "token": "x" }),
+        json!({ "pid": me, "port": port, "token": "x", "file": "1.1", "mac": "0".repeat(64) }),
+    ];
+    for text in forged.iter().map(Value::to_string) {
+        put(&record, &text);
+        for args in [&["live-poll", "--timeout=500"][..], &["live-status"], &["live-complete", "--id", ID, "--discarded"], &["live-server", "stop"]] {
+            let out = p.run(args);
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("of the checkout"), "{args:?} {text}");
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "{args:?} {text}");
+            assert!(args[0] != "live-poll" || String::from_utf8_lossy(&out.stderr).contains("so it was not used"), "{text}");
+            assert_eq!(std::fs::read_to_string(&record).unwrap(), text, "{args:?} leaves it: another version's server can have written it");
+        }
+        // `live` starts a server of its own, and says so.
+        let boot = p.json(&["live", "--allow-missing-context"]);
+        let own = std::fs::read_to_string(&record).unwrap();
+        let _ = p.run(&["live-server", "stop"]);
+        assert!(boot["ok"] == json!(true) && boot["serverNote"].as_str().is_some_and(|note| note.contains("so it was not used")), "{boot}");
+        assert!(boot["serverPort"] != json!(port) && own != text, "{boot}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "{text}");
+    }
+
+    // Control: the real one, for a command with the same key, and for one with another home folder.
+    p.start();
+    assert_eq!(p.poll()["type"], json!("timeout"));
+    let mut c = p.cmd(&["live-poll", "--timeout=500"]);
+    let out = c.env("HOME", p.tmp.join("home2")).env("TMPDIR", p.tmp.join("t2")).output().unwrap();
+    let other: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    assert_eq!(other["type"], json!("timeout"), "{}", String::from_utf8_lossy(&out.stderr));
+    // The same record as another file, as from an archive, is good only with the key.
+    let text = std::fs::read_to_string(&record).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    put(&p.app("spacer"), "");
+    put(&record, &text);
+    let mut c = p.cmd(&["live-poll", "--timeout=500"]);
+    let out = c.env("HOME", p.tmp.join("home2")).env("TMPDIR", p.tmp.join("t2")).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("so it was not used"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(p.poll()["type"], json!("timeout"), "with the key");
+}
+
 /// impeccable#113: nor is it for a `server.json` of the checkout, whatever answers at its port, or for a pointer that leads out.
 #[test]
 fn a_server_record_of_the_checkout_chooses_no_app() {
-    use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     let mut p = Project::monorepo("record");
     let other = p.tmp.with_extension("other");
     let linked = p.tmp.join("linked");
@@ -1745,19 +1812,7 @@ fn a_server_record_of_the_checkout_chooses_no_app() {
     points(&[&first, &third, &app]);
     assert_eq!(chosen(&p), (first.clone(), true), "control: with no server it is the first of the list");
 
-    // A server that answers like live mode's own to every path.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let asked: &'static AtomicUsize = Box::leak(Box::default());
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            asked.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.read(&mut [0u8; 4096]);
-            let body = json!({ "status": "ok", "port": port, "activeSessions": [], "agentPolling": false }).to_string();
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        }
-    });
+    let (port, asked) = stand_in(json!({ "status": "ok", "activeSessions": [], "agentPolling": false }));
     let record = third.join(".impeccable/live/server.json");
     let forged = json!({ "pid": std::process::id(), "port": port, "token": "x" });
     for text in [forged.to_string(), with(forged, json!({ "mac": "0".repeat(64) })).to_string()] {

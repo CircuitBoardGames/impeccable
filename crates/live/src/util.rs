@@ -297,6 +297,11 @@ pub fn write_file(path: &str, content: &str) -> std::io::Result<()> {
 /// best effort and only when it is a real directory: a symlinked, shared or foreign-owned parent is left
 /// as it is and the write still happens. Elsewhere it is an ordinary atomic write.
 pub fn write_secret_file(path: &str, content: &str) -> std::io::Result<()> {
+    write_secret_file_with(path, |_| content.to_string())
+}
+
+/// The same, for a content that says which file it is in: `content` is given the file that is renamed to `path`.
+pub fn write_secret_file_with(path: &str, content: impl Fn(&std::path::Path) -> String) -> std::io::Result<()> {
     let target = std::path::Path::new(path);
     if let Some(parent) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -324,7 +329,7 @@ pub fn write_secret_file(path: &str, content: &str) -> std::io::Result<()> {
                 .create_new(true)
                 .mode(0o600)
                 .open(&tmp)?;
-            f.write_all(content.as_bytes())?;
+            f.write_all(content(std::path::Path::new(&tmp)).as_bytes())?;
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, target)
@@ -336,7 +341,7 @@ pub fn write_secret_file(path: &str, content: &str) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        replace_file(target, content)
+        replace_file(target, &content(target))
     }
 }
 

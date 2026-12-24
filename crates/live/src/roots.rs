@@ -317,7 +317,7 @@ pub fn resolve_roots(cwd: &str, target_path: Option<&str>, env: &Env) -> RootsRe
 /// JS: hasLiveServer(appRoot). The identity probe (authenticated `/status`)
 /// runs natively (see `server::probe_status`) instead of via `node -e`.
 fn has_live_server(app_root: &str, env: &Env) -> bool {
-    let Some(info) = crate::paths::signed_server_info(app_root, env) else {
+    let Some(info) = crate::paths::own_server_info(app_root, env) else {
         return false;
     };
     let Some(pid) = info.get("pid").and_then(|p| p.as_i64()) else {
