@@ -1177,6 +1177,18 @@ fn a_discarded_edit_is_not_repaired() {
     late_answer("discard in repair");
 }
 
+/// An apply of another page has moved the transaction, so the discard gives nothing back. The only copy of the text from before stays.
+#[test]
+fn a_discard_that_gives_nothing_back_leaves_the_copy() {
+    late_answer("discard of a moved apply");
+}
+
+/// The same where a file cannot be written.
+#[test]
+fn a_discard_that_cannot_write_leaves_the_copy() {
+    late_answer("discard that cannot write");
+}
+
 /// The user tried again and it went well. The late answer to the first try took both edits out.
 #[test]
 fn a_late_answer_leaves_a_second_try_alone() {
@@ -1228,7 +1240,7 @@ fn late_answer(case: &str) {
     let first = p.poll();
     assert_eq!((&first["type"], &first["chunk"]["total"]), (&json!("manual_edit_apply"), &json!(2)), "{first}");
     // Not the text of the edit in one case, so that the apply needs a repair.
-    let half = page.replace("One", if ["decision", "discard in repair"].contains(&case) { "Einz" } else { "Eins" });
+    let half = page.replace("One", if ["decision", "discard in repair", "discard of a moved apply", "discard that cannot write"].contains(&case) { "Einz" } else { "Eins" });
     write(&half);
     let answer = reply(&first["id"], "e1");
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
@@ -1240,6 +1252,41 @@ fn late_answer(case: &str) {
     assert_eq!(second["chunk"]["index"], json!(2), "{second}");
     // The agent is slow with the second one, and the apply ends without it.
     match case {
+        "discard of a moved apply" | "discard that cannot write" => {
+            let copies = || {
+                let names = std::fs::read_dir(p.app(".impeccable/live/cache")).into_iter().flatten().map(|e| e.unwrap().path());
+                names.filter(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("<h1>One</h1>"))).count()
+            };
+            if case == "discard that cannot write" {
+                let mut permissions = std::fs::metadata(p.app("index.html")).unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(p.app("index.html"), permissions).unwrap();
+                if std::fs::OpenOptions::new().write(true).open(p.app("index.html")).is_ok() {
+                    return; // The superuser can.
+                }
+            } else {
+                std::fs::write(p.app("about.html"), "<h1>About</h1>\n").unwrap();
+                let mut op = op(1, "h1", "About", "Mehr");
+                op["sourceHint"]["file"] = json!("about.html");
+                let other = json!({ "id": "e9", "pageUrl": "/about", "ops": [op] });
+                put(&list, &json!({ "version": 1, "entries": [entries[0], entries[1], other] }).to_string());
+                let answer = p.request("POST", "/manual-edit-commit?pageUrl=/about&async=1", &json!({}));
+                assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+                for _ in 0..200 {
+                    if copies() == 1 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                assert_eq!(copies(), 1, "control");
+            }
+            let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
+            assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"canceledApplyEvents\":[{"), "{answer}");
+            // The other apply runs out of time before that.
+            ended("manual_edit_repair_needs_decision");
+            assert_eq!((copies(), on_disk()), (1, half));
+            return;
+        }
         "decision" => {
             ended("manual_edit_repair_needs_decision");
             assert_eq!(on_disk(), half, "control");
@@ -1279,6 +1326,7 @@ fn late_answer(case: &str) {
         assert_eq!(std::fs::read_to_string(&list).unwrap().matches("e1").count(), 0, "control");
         expected = late.clone();
     }
+    let late = if case == "second try" { late.replace("Zwei", "Zw") } else { late };
     write(&late);
     if case == "another apply" {
         // Of the same file and undone too: what it gives back is from after the agent wrote.

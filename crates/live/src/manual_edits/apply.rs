@@ -1458,7 +1458,7 @@ fn tombstone(st: &mut crate::server_state::ServerState, event_id: &str, details:
     }
 }
 
-/// How an apply ends whose edits the user discarded on the way.
+/// How an apply ends whose edits the user discarded on the way. The discard gave every file back.
 pub const DISCARDED: &str = "manual_edit_discarded";
 
 /// JS: pushApplyEventAndWait(batch, pageUrl, chunk, repair): mints the
@@ -1955,7 +1955,6 @@ pub fn cancel_pending_events(
             continue;
         };
         let (_, deferred) = st.pending_apply_deferreds.remove(pos);
-        st.discarded_applies.extend(deferred.transaction.clone());
         let rollback = rollback_apply_snapshot(
             &deferred.batch,
             &deferred.rollback_snapshot,

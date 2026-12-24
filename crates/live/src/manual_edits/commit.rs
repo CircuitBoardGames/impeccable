@@ -1894,8 +1894,8 @@ fn run_commit(
     };
 
     let undone = |message: String| -> Result<Value, String> {
-        // A repair began with half an apply in the files: its snapshot is not from before. The discard gave them back.
-        let (rolled_back_files, rollback_failures) = if repair_only {
+        // The files are as before since the discard, and what the user or another apply wrote after that has to stay.
+        let (rolled_back_files, rollback_failures) = if message == DISCARDED {
             (vec![], vec![])
         } else {
             rollback_changed_files(cwd, &rollback_snapshot, &[], &base_rollback_scope)
