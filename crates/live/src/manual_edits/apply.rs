@@ -1218,9 +1218,8 @@ pub fn kept_manual_apply_transactions(cwd: &str, env: &Env) -> Vec<String> {
     names.iter().map(|name| format!(".impeccable/live/cache/{name}")).collect()
 }
 
-/// The hinted files that the agent is given and the transaction does not hold, those of a package beside this one, each with a
-/// digest: a rollback can only say that one was changed.
-fn beside_the_project(batch: &Value, cwd: &str) -> Vec<Value> {
+/// The hinted files that the agent is given and the transaction does not hold: those of a package beside this one.
+pub fn files_beside_the_project(batch: &Value, cwd: &str) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     for entry in entries_of(batch) {
         for op in arr(entry.get("ops")) {
@@ -1234,7 +1233,12 @@ fn beside_the_project(batch: &Value, cwd: &str) -> Vec<Value> {
             }
         }
     }
-    files.iter().map(|file| json!({ "file": file, "digest": digest_of(file, cwd) })).collect()
+    files
+}
+
+/// Each of them with a digest: a rollback can only say that one was changed.
+fn beside_the_project(batch: &Value, cwd: &str) -> Vec<Value> {
+    files_beside_the_project(batch, cwd).iter().map(|file| json!({ "file": file, "digest": digest_of(file, cwd) })).collect()
 }
 
 /// Of those, the ones that are not as they were when the apply began.

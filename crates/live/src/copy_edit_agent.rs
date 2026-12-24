@@ -72,8 +72,8 @@ pub fn build_copy_edit_batch_prompt(batch: &Value, cwd: &str) -> String {
         "- When the user changes a visible value back to a plain number and evidence shows the source model was numeric, replace the enclosing source value so the result is numeric, not a quoted string.".into(),
         "- Never copy browser edit-mode scaffolding into source: no contenteditable, data-impeccable-* markers, wrapper variants, generated style/script tags, or runtime-only attributes.".into(),
         "- Preserve unrelated site/demo edits and unrelated staged changes.".into(),
-        "- After editing, check touched JS files with node --check where applicable and inspect touched Astro/HTML for obvious syntax damage.".into(),
-        "- If package.json defines scripts.impeccable:manual-edit-validate, it must pass after edits.".into(),
+        "- After editing, check touched JS files with node --check where applicable, if you can run commands, and inspect touched Astro/HTML for obvious syntax damage.".into(),
+        "- If package.json defines scripts.impeccable:manual-edit-validate, it must pass after edits. The server runs it.".into(),
         "- Check for leftover impeccable-carbonize markers or variant wrapper markers in touched files.".into(),
         String::new(),
         "Final response contract:".into(),
@@ -158,10 +158,12 @@ pub fn run_copy_edit_batch_agent(
     let result_path = jsp::join(&[&out_dir, "result.json"]);
     let log_path = jsp::join(&[&out_dir, "agent.log"]);
 
+    let beside = folders_beside(batch, cwd);
     if provider == "codex" {
-        run_codex(&prompt, cwd, env, &result_path, &log_path, timeout_ms)?;
+        let args = codex_args(cwd, &beside, env, &result_path);
+        run_agent_process("codex", &args, &prompt, cwd, env, &log_path, timeout_ms, None)?;
     } else if provider == "claude" {
-        run_claude(&prompt, cwd, env, &result_path, &log_path, timeout_ms)?;
+        run_agent_process("claude", &claude_args(&beside, env), &prompt, cwd, env, &log_path, timeout_ms, Some(&result_path))?;
     } else {
         return Err(format!(
             "Unsupported live copy-edit AI runner: {}",
@@ -1505,14 +1507,21 @@ pub fn extract_runner_error_message(output: &str, command: &str) -> Option<Strin
 // Subprocess runners
 // ---------------------------------------------------------------------------
 
-fn run_codex(
-    prompt: &str,
-    cwd: &str,
-    env: &Env,
-    result_path: &str,
-    log_path: &str,
-    timeout_ms: Option<f64>,
-) -> Result<(), String> {
+// impeccable#40: the prompt quotes the page, which can hold text of anybody, and nobody is asked before the agent acts. So it gets
+// what editing the project needs, and no more.
+
+/// The folder of each hinted file of a package beside the project, as `--add-dir` options: the agent may edit there too.
+fn folders_beside(batch: &Value, cwd: &str) -> Vec<String> {
+    let files = crate::manual_edits::apply::files_beside_the_project(batch, cwd);
+    let mut folders: Vec<String> = files.iter().map(|file| jsp::dirname(&jsp::resolve(cwd, &[file]))).collect();
+    folders.sort();
+    folders.dedup();
+    folders.into_iter().flat_map(|folder| ["--add-dir".to_string(), folder]).collect()
+}
+
+/// Commands run in codex's sandbox: they write in the project and the temp folders, and have no network. The bypass flag also
+/// waived the check for a git repository.
+fn codex_args(cwd: &str, beside: &[String], env: &Env, result_path: &str) -> Vec<String> {
     let effort = match env.get("IMPECCABLE_LIVE_COPY_AGENT_EFFORT") {
         Some(v) if !v.is_empty() => v.clone(),
         _ => "low".to_string(),
@@ -1521,13 +1530,18 @@ fn run_codex(
         "exec".into(),
         "--cd".into(),
         cwd.to_string(),
-        "--dangerously-bypass-approvals-and-sandbox".into(),
+        "--sandbox".into(),
+        "workspace-write".into(),
+        "--skip-git-repo-check".into(),
         "--ephemeral".into(),
         "--output-last-message".into(),
         result_path.to_string(),
         "-c".into(),
         format!("model_reasoning_effort=\"{}\"", effort),
+        "-c".into(),
+        "sandbox_workspace_write.network_access=false".into(),
     ];
+    args.extend_from_slice(beside);
     if let Some(model) = env.get("IMPECCABLE_LIVE_COPY_AGENT_MODEL") {
         if !model.is_empty() {
             args.push("--model".into());
@@ -1535,40 +1549,32 @@ fn run_codex(
         }
     }
     args.push("-".into());
-    run_agent_process("codex", &args, prompt, cwd, env, log_path, timeout_ms, None)
+    args
 }
 
-fn run_claude(
-    prompt: &str,
-    cwd: &str,
-    env: &Env,
-    result_path: &str,
-    log_path: &str,
-    timeout_ms: Option<f64>,
-) -> Result<(), String> {
+/// Tools that read and edit files, no commands and no MCP servers. With `--print` a use that would need a question is refused:
+/// that is each one outside the project. The settings of the checkout, which can allow more and run hooks, are not read.
+fn claude_args(beside: &[String], env: &Env) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--print".into(),
         "--permission-mode".into(),
-        "bypassPermissions".into(),
+        "acceptEdits".into(),
+        "--tools".into(),
+        "Read,Edit,Write,Glob,Grep".into(),
+        "--strict-mcp-config".into(),
+        "--setting-sources".into(),
+        "user".into(),
         "--output-format".into(),
         "json".into(),
     ];
+    args.extend_from_slice(beside);
     if let Some(model) = env.get("IMPECCABLE_LIVE_COPY_AGENT_MODEL") {
         if !model.is_empty() {
             args.push("--model".into());
             args.push(model.clone());
         }
     }
-    run_agent_process(
-        "claude",
-        &args,
-        prompt,
-        cwd,
-        env,
-        log_path,
-        timeout_ms,
-        Some(result_path),
-    )
+    args
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1702,4 +1708,42 @@ fn run_agent_process(
             .unwrap_or_else(|| "null".to_string()),
     };
     Err(format!("{} exited with {}", command, what))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// impeccable#40: both ran with no sandbox and no question.
+    #[test]
+    fn the_agent_of_an_apply_is_held_to_the_project() {
+        let env = Env::from([("IMPECCABLE_LIVE_COPY_AGENT_MODEL".to_string(), "m".to_string())]);
+        let codex = codex_args("/app", &[], &env, "/tmp/r.json").join(" ");
+        let claude = claude_args(&[], &env).join(" ");
+        for args in [&codex, &claude] {
+            assert!(!args.contains("dangerously") && !args.contains("bypass") && args.contains("--model m"), "{args}");
+        }
+        assert!(codex.contains("--cd /app --sandbox workspace-write") && codex.ends_with(" -"), "{codex}");
+        assert!(codex.contains("network_access=false"), "{codex}");
+        assert!(claude.contains("--permission-mode acceptEdits --tools Read,Edit,Write,Glob,Grep --strict-mcp-config --setting-sources user"), "{claude}");
+    }
+
+    /// A hint can name a file of a package beside the project, in the same repository, and none outside that.
+    #[test]
+    fn the_agent_may_edit_beside_a_file_that_is_named() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-agent-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in ["repo/.git", "repo/site", "repo/ui/src", "other"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        let cwd = tmp.join("repo/site").to_string_lossy().into_owned();
+        let ops = ["index.html", "../ui/src/a.html", "../ui/src/b.html", "../../other/c.html"].map(|file| json!({ "sourceHint": { "file": file } }));
+        let batch = json!({ "entries": [{ "id": "e1", "ops": ops }] });
+        let beside = folders_beside(&batch, &cwd);
+        assert_eq!(beside, ["--add-dir".to_string(), tmp.join("repo/ui/src").to_string_lossy().into_owned()]);
+        for args in [codex_args(&cwd, &beside, &Env::default(), "r"), claude_args(&beside, &Env::default())] {
+            assert!(args.join(" ").contains(&beside.join(" ")), "{args:?}");
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }
