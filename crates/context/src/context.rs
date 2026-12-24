@@ -414,7 +414,7 @@ fn resolve_target_dir(cwd: &str, options: &TargetOptions) -> String {
     }
 }
 
-fn find_monorepo_root(start: &str, env: &Env) -> Option<String> {
+pub fn find_monorepo_root(start: &str, env: &Env) -> Option<String> {
     let mut dir = jsp::resolve(start, &[]);
     let home = jsp::resolve(&homedir(env), &[]);
     loop {

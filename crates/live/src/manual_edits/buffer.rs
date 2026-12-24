@@ -35,8 +35,11 @@ fn read_internal(cwd: &str, env: &Env, strict: bool) -> Result<Buffer, String> {
     // Live mode writes no link: one here, or at a folder on the way, is of the checkout, and what it leads to holds no staged
     // edits. Asked at each read, since a checkout can put it there while the server runs (impeccable#92).
     let root = jsp::dirname(&crate::paths::impeccable_dir(cwd, env));
-    let folder_is_real = crate::svelte_component::session_root_inside(&root, ".impeccable/live");
-    if !folder_is_real || std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_symlink()) {
+    if !crate::svelte_component::session_root_inside(&root, ".impeccable/live") {
+        // An error for whoever writes the list back: the real folder, with the staged edits, can be there again by then.
+        return if strict { Err("manual_edit_buffer_unreadable: .impeccable/live is a link or no folder".to_string()) } else { Ok(Buffer { entries: vec![] }) };
+    }
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_symlink()) {
         return Ok(Buffer { entries: vec![] });
     }
     let raw = match std::fs::read(&file) {
@@ -330,6 +333,10 @@ mod tests {
         let first = std::fs::File::open(buffer_path(&cwd, &env)).unwrap();
         stage("b");
         assert_ne!(first.metadata().unwrap().ino(), std::fs::metadata(buffer_path(&cwd, &env)).unwrap().ino());
+        // impeccable#92: through a linked folder it is empty for a reader, and an error for who writes it back.
+        std::fs::rename(tmp.join(".impeccable/live"), tmp.join("moved")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("moved"), tmp.join(".impeccable/live")).unwrap();
+        assert!(read_buffer(&cwd, &env).entries.is_empty() && read_buffer_strict(&cwd, &env).is_err());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

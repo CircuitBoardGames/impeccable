@@ -8,14 +8,25 @@ pub const MOUNT_URL_MAX_LENGTH: usize = 2000;
 pub const MOUNT_ERROR_MAX_LENGTH: usize = 1000;
 const FORBIDDEN_MANUAL_EDIT_TEXT_CHARS: [char; 4] = ['<', '{', '}', '`'];
 
-/// The knobs of a variant are numbers, switches and short CSS values. An accept writes them into the source, in a comment and in the
-/// styles, so none may hold what ends one of these (impeccable#42).
+/// The knobs of a variant are numbers, switches and short words. An accept writes them into the source, in a comment and in the
+/// styles, so none may hold what ends one of these, or what makes the parser of the styles, or a template language, read on past it
+/// (impeccable#42).
 pub fn param_values_fault(values: &Value) -> Option<&'static str> {
     let Value::Object(values) = values else {
         return Some("must be an object");
     };
     let plain = |text: &str| {
-        !text.contains(['<', '>', '{', '}', ';']) && !text.contains("*/") && !text.contains("/*") && !text.contains(char::is_control)
+        let mut open = 0;
+        let closed = text.chars().all(|c| {
+            open += i32::from(c == '(') - i32::from(c == ')');
+            open >= 0
+        });
+        closed
+            && open == 0
+            && text.chars().count() <= 200
+            && !text.contains(['<', '>', '{', '}', '[', ']', ';', '"', '\'', '`', '\\', '@'])
+            && !["*/", "/*", "//"].iter().any(|mark| text.contains(mark))
+            && !text.contains(char::is_control)
     };
     let fits = |value: &Value| match value {
         Value::String(text) => plain(text),
@@ -23,7 +34,7 @@ pub fn param_values_fault(values: &Value) -> Option<&'static str> {
         _ => true,
     };
     let all = values.iter().all(|(id, value)| plain(id) && fits(value));
-    (!all).then_some("can hold only numbers, booleans and CSS values without < > { } ; or a comment")
+    (!all).then_some("can hold only numbers, booleans and short CSS values without < > { } [ ] ; @ \\ quotes, comments or an open bracket")
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -460,7 +471,7 @@ mod tests {
         for good in [json!({}), json!({ "lead": 1.8, "italic": false, "none": null, "density": "snug", "ease": "cubic-bezier(.2, 0, 0, 1)", "hue": "#fff" })] {
             assert_eq!(param_values_fault(&good), None, "{good}");
         }
-        for text in ["a--><script>x</script>", "a*/b", "a*/}", "/*", "red}", "{x", "red;top:0", "</style", "a\nb"] {
+        for text in ["a--><script>x</script>", "a*/b", "a*/}", "/*", "red}", "{x", "red;top:0", "</style", "a\nb", "url(", "a)(", "\"a", "it's", "`", "a\\", "[a", "a]", "@php", "url(//host/x)", "a".repeat(201).as_str()] {
             assert!(param_values_fault(&json!({ "x": text })).is_some(), "{text}");
             assert!(param_values_fault(&json!({ text: 1 })).is_some(), "{text} as a name");
         }

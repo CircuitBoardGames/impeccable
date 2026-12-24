@@ -2216,8 +2216,9 @@ mod session_id_tests {
         let t = scratch();
         let (cwd, env, file) = deferred(
             &t,
-            r#"{"accepts":[{"id":"../../../victim","variantNum":"1"},{"id":"abc","variantNum":"1/../../../../evil/p"},{"id":"abd","variantNum":2}]}"#,
+            r#"{"accepts":[{"id":"../../../victim","variantNum":"1"},{"id":"abc","variantNum":"1/../../../../evil/p"},{"id":"abe","variantNum":1,"paramValues":{"x":"-->"}},{"id":"abd","variantNum":2}]}"#,
         );
+        let fault = format!("paramValues {}", crate::event_validation::param_values_fault(&serde_json::json!({ "x": "-->" })).unwrap());
         let out = crate::svelte_sessions::apply_deferred_svelte_component_accepts(&cwd, &env);
         let errors: Vec<&str> = out["results"]
             .as_array()
@@ -2230,6 +2231,7 @@ mod session_id_tests {
             [
                 "invalid session id",
                 "invalid variant",
+                fault.as_str(),
                 "manifest not found"
             ],
             "{out}"

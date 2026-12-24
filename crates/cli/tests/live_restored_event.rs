@@ -1416,7 +1416,7 @@ fn late_answer(case: &str) {
 /// impeccable#42: the values of a variant's knobs go into the source, in a comment, and a text in them ended that comment.
 #[test]
 fn a_knob_value_puts_no_markup_into_the_source() {
-    let p = Project::html("knob");
+    let mut p = Project::html("knob");
     let variant = |n: u32| format!("<div data-impeccable-variant=\"{n}\">\n<h1 id=\"hero\">V{n}</h1>\n</div>\n");
     let wrapped = format!(
         "<html>\n<body>\n<!-- impeccable-variants-start {ID} -->\n<div data-impeccable-variants=\"{ID}\" data-impeccable-variant-count=\"1\" style=\"display: contents\">\n<div data-impeccable-variant=\"original\">\n<h1 id=\"hero\">Hi</h1>\n</div>\n<style data-impeccable-css=\"{ID}\">\n@scope ([data-impeccable-variant=\"1\"]) {{ h1 {{ opacity: var(--p-x) }} }}\n</style>\n{}</div>\n<!-- impeccable-variants-end {ID} -->\n</body>\n</html>\n",
@@ -1430,6 +1430,9 @@ fn a_knob_value_puts_no_markup_into_the_source() {
     let out = accept(r#"{"x":0.5}"#);
     let page = std::fs::read_to_string(p.app("index.html")).unwrap();
     assert!(page.contains(&format!("impeccable-param-values {ID}: {{\"x\":0.5}} -->")), "control: {out:?} {page}");
+    p.start();
+    let answer = p.request("POST", "/events", &json!({ "type": "accept", "id": ID, "variantId": "1", "paramValues": { "x": "-->" } }));
+    assert!(answer.starts_with("HTTP/1.1 400") && answer.contains("accept: paramValues"), "{answer}");
 }
 
 /// impeccable#92: a committed link gave the page, or the agent, a file of the user's.
@@ -1439,7 +1442,7 @@ fn a_committed_link_shows_no_file_of_the_users() {
     use std::os::unix::fs::symlink;
     let mut p = Project::html("read-links");
     let (design, sidecar, list) = (p.app("DESIGN.md"), p.app(".impeccable/design.json"), p.app(".impeccable/live/pending-manual-edits.json"));
-    put(&p.tmp.join("victim/keys.json"), r#"{"secret":"hidden","entries":[{"id":"hidden","pageUrl":"/","ops":[{"ref":"a"}]}]}"#);
+    put(&p.tmp.join("victim/keys.json"), r#"{"secret":"hidden","entries":[{"id":"hidden","pageUrl":"/","ops":[{"ref":"h1","tag":"h1","elementId":"hero","originalText":"Hi","newText":"hidden","sourceHint":{"file":"index.html","line":3}}]}]}"#);
     symlink(p.tmp.join("victim/notes.txt"), &design).unwrap();
     symlink(p.tmp.join("victim/keys.json"), &sidecar).unwrap();
     p.start();
@@ -1456,16 +1459,50 @@ fn a_committed_link_shows_no_file_of_the_users() {
     }
     assert!(get("/design-system/raw").ends_with("# Ours\n"));
     assert!(get("/design-system.json").contains(r#""sidecar":{"ours":1}"#));
+    std::fs::remove_file(&design).unwrap();
+    symlink(p.app(".git/config"), &design).unwrap();
+    assert!(get("/design-system/raw").starts_with("HTTP/1.1 404"));
+    let page = std::fs::read_to_string(p.app("index.html")).unwrap();
+    let wrap = &["live-wrap", "--id", ID, "--element-id=hero", "--page-url=/"][..];
+    // What the command says, and what it makes of the page.
+    let said = |args: &[&str]| {
+        put(&p.app("index.html"), &page);
+        let out = p.run(args);
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned() + &std::fs::read_to_string(p.app("index.html")).unwrap()
+    };
     for target in ["victim/notes.txt", "victim/keys.json"] {
-        symlink(p.tmp.join(target), &list).unwrap();
-        for args in [&["live-discard-manual-edits", "--page-url=/"][..], &["live-commit-manual-edits"], &["live-discard-manual-edits"]] {
-            let out = p.run(args);
-            let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        for args in [&["live-discard-manual-edits", "--page-url=/"][..], &["live-commit-manual-edits"], &["live-discard-manual-edits"], wrap] {
+            let _ = std::fs::remove_file(&list);
+            symlink(p.tmp.join(target), &list).unwrap();
+            let said = said(args);
             assert!(!said.contains("mine") && !said.contains("hidden"), "{target} {args:?}: {said}");
         }
-        let _ = std::fs::remove_file(&list);
     }
+    std::fs::remove_file(&list).unwrap();
+    std::fs::copy(p.tmp.join("victim/keys.json"), &list).unwrap();
+    assert!(said(wrap).contains("hidden"), "control: the project's own list");
     assert!(std::fs::read_to_string(p.tmp.join("victim/keys.json")).unwrap().contains("hidden"));
+}
+
+/// impeccable#92: an unpacked archive has no `.git`, and its workspace counts then: a `DESIGN.md` at the root of that is the app's too.
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_workspace_without_a_repository_shows_no_file_of_the_users() {
+    use std::os::unix::fs::symlink;
+    let mut p = Project::html("workspace-links");
+    std::fs::remove_dir_all(p.app(".git")).unwrap();
+    put(&p.tmp.join("package.json"), r#"{"name":"root","workspaces":["app"]}"#);
+    put(&p.tmp.join("brand/look.md"), "# Around\n");
+    put(&p.home().join("notes.md"), "mine\n");
+    p.start();
+    let raw = || p.request("GET", "/design-system/raw", &json!({}));
+    for design in [p.tmp.join("DESIGN.md"), p.app("DESIGN.md")] {
+        symlink(p.tmp.join("brand/look.md"), &design).unwrap();
+        assert!(raw().ends_with("# Around\n"), "control: {design:?} {}", raw());
+        std::fs::remove_file(&design).unwrap();
+        symlink(p.home().join("notes.md"), &design).unwrap();
+        assert!(raw().starts_with("HTTP/1.1 404"), "{design:?} {}", raw());
+    }
 }
 
 /// impeccable#92: without `--token`, the tag was given the token of the record that a committed link led to, another project's.

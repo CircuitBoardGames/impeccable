@@ -256,16 +256,27 @@ fn place_in_repo(dir: &str, cwd: &str) -> Option<std::path::PathBuf> {
     real.strip_prefix(&base).ok().map(|rel| rel.to_path_buf())
 }
 
-/// Whether `file` is named in the project or its repository and a link leads it out of there: a checkout can commit one to any file of
-/// the user (impeccable#92). A file that is named outside, by the user's own settings, is not judged. Also true for one that is missing.
-pub fn leads_out(file: &str, cwd: &str) -> bool {
+/// Whether `file` is named in the project, its repository or, where there is none, its workspace (an unpacked archive has no `.git`),
+/// and a link leads it out of there or into `.git/`: a checkout can commit one to any file of the user (impeccable#92). A file that is
+/// named outside, by the user's own settings, is not judged. Also true for one that is missing.
+pub fn leads_out(file: &str, cwd: &str, env: &crate::util::Env) -> bool {
+    use std::path::{Path, PathBuf};
     let named = jsp::resolve(cwd, &[file]);
-    let root = std::path::PathBuf::from(cwd);
-    let inside = [std::fs::canonicalize(&root).ok(), Some(root)]
-        .into_iter()
-        .flatten()
-        .any(|root| std::path::Path::new(&named).starts_with(repo_of(&root).unwrap_or(root)));
-    inside && place_in_repo(&named, cwd).is_none()
+    let workspace = |root: &Path| impeccable_context::context::find_monorepo_root(root.to_str()?, env).map(PathBuf::from);
+    let around = |root: &Path| repo_of(root).or_else(|| workspace(root)).unwrap_or_else(|| root.to_path_buf());
+    let real_cwd = std::fs::canonicalize(cwd).ok();
+    let inside = [real_cwd.as_deref(), Some(Path::new(cwd))].into_iter().flatten().any(|root| Path::new(&named).starts_with(around(root)));
+    if !inside {
+        return false;
+    }
+    let in_workspace = || {
+        let real = std::fs::canonicalize(&named).ok()?;
+        let base = workspace(real_cwd.as_deref()?)?;
+        (repo_of(&base).is_none() && repo_of(&real).is_none()).then(|| real.strip_prefix(&base).ok().map(Path::to_path_buf))?
+    };
+    !place_in_repo(&named, cwd)
+        .or_else(in_workspace)
+        .is_some_and(|rel| !rel.components().any(|c| crate::svelte_component::is_git_name(c.as_os_str())))
 }
 
 /// Whether a path component names one of `NEVER_SOURCE_DIRS`, on a filesystem that ignores case or trailing dots too.

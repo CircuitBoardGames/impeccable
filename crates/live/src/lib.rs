@@ -24,7 +24,6 @@ pub mod live_http;
 pub mod manifests;
 pub mod manual_edits;
 pub mod paths;
-pub mod pending_edits;
 pub mod preflight;
 pub mod project_ignores;
 pub mod random;

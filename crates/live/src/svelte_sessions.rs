@@ -150,6 +150,11 @@ pub fn apply_deferred_svelte_component_accepts(cwd: &str, env: &Env) -> Value {
             results.push(json!({ "id": id_val, "ok": false, "error": "invalid variant" }));
             continue;
         }
+        // An older version can have left one that it did not check (impeccable#42).
+        if let Some(fault) = entry.get("paramValues").filter(|p| p.is_object()).and_then(crate::event_validation::param_values_fault) {
+            results.push(json!({ "id": id_val, "ok": false, "error": format!("paramValues {fault}") }));
+            continue;
+        }
         let manifest = match find_svelte_component_manifest(&id, cwd) {
             Ok(m) => m,
             Err(e) => {
