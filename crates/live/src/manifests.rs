@@ -4,7 +4,7 @@
 //! read/write half).
 
 use crate::roots::find_git_root;
-use crate::svelte_component::is_git_name;
+use impeccable_context::links::is_git_name;
 use crate::util::{inside_or_equal, iso_now, json_pretty, jsp, read_json, write_state_file, Env};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

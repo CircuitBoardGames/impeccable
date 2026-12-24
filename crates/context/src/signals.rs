@@ -336,6 +336,10 @@ pub fn gather_signals(cwd: &str, env: &Env) -> Value {
     setup.insert("designPath".into(), opt_string(&ctx.design_path));
     setup.insert("hasCode".into(), Value::Bool(has_code(cwd)));
     setup.insert("platform".into(), opt_string(&extract_platform(ctx.product.as_deref())));
+    if !ctx.links.is_empty() {
+        setup.insert("contextLinks".into(), serde_json::to_value(&ctx.links).unwrap());
+        setup.insert("contextLinksNote".into(), Value::String(crate::links::links_message(&ctx.links)));
+    }
     let mut critique = Map::new();
     critique.insert("latest".into(), latest_critique(cwd, env));
     let dev = dev_server_signals();

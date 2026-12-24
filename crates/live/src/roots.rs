@@ -9,7 +9,7 @@ use crate::util::{
     rel_fwd, Env,
 };
 use impeccable_common::Io;
-use impeccable_context::context::resolve_project_root;
+use impeccable_context::context::{first_existing, resolve_project_root};
 use impeccable_context::target_args::TargetOptions;
 use impeccable_context::util::homedir;
 
@@ -60,16 +60,6 @@ const CANDIDATE_SCAN_IGNORED: &[&str] = &[
     ".vercel",
 ];
 const CANDIDATE_SCAN_DEPTH: usize = 2;
-
-fn first_existing(dir: &str, names: &[&str]) -> Option<String> {
-    for name in names {
-        let abs = jsp::join(&[dir, name]);
-        if exists(&abs) {
-            return Some(abs);
-        }
-    }
-    None
-}
 
 /// JS: hasDevConfig(dir)
 pub fn has_dev_config(dir: &str) -> bool {

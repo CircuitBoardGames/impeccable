@@ -605,6 +605,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         None => options.clone(),
     };
     let ctx = load_context(&cwd, &load_options, &env);
+    if !ctx.links.is_empty() {
+        io.out(&format!("CONTEXT_IS_A_LINK: {}\n", crate::links::links_message(&ctx.links)));
+        return 0;
+    }
     let update_directive = compute_update_directive(&cwd, &env, &provider);
     let cmd = &provider.command;
 

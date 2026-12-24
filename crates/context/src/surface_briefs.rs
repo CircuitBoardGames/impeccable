@@ -1,9 +1,10 @@
 //! JS: lib/surface-briefs.mjs
 
 use crate::jsp;
+use crate::links::{links_message, refused_link, ContextLink};
 use crate::target_slug::{legacy_slug_from_target, slug_from_target};
 use crate::url;
-use crate::util::{exists, js_trim, read_dir_names, safe_read};
+use crate::util::{exists, js_trim, read_dir_names, safe_read, Env};
 use serde_json::{Map, Value};
 
 pub const SURFACE_BRIEF_VERSION: u32 = 1;
@@ -233,40 +234,52 @@ pub fn parse_surface_brief(text: &str, file_path: Option<&str>) -> SurfaceBrief 
     }
 }
 
-/// JS: listSurfaceBriefs
-pub fn list_surface_briefs(project_root: &str) -> Vec<SurfaceBrief> {
+/// JS: listSurfaceBriefs. With them the links that were not read, which are no briefs (impeccable#135).
+pub fn list_surface_briefs(project_root: &str, cwds: &[&str], env: &Env) -> (Vec<SurfaceBrief>, Vec<ContextLink>) {
     let dir = get_surface_brief_dir(project_root);
-    let Some(names) = read_dir_names(&dir) else { return vec![] };
+    // Not the names in it: they are the user's too.
+    if let Some(link) = refused_link(&dir, cwds, env) {
+        return (vec![], vec![link]);
+    }
+    let Some(names) = read_dir_names(&dir) else { return (vec![], vec![]) };
+    let mut links = Vec::new();
     let mut names: Vec<String> = names.into_iter().filter(|n| n.ends_with(".md")).collect();
     names.sort();
-    names
+    let briefs = names
         .into_iter()
         .filter_map(|name| {
             let fp = jsp::join(&[&dir, &name]);
+            if let Some(link) = refused_link(&fp, cwds, env) {
+                links.push(link);
+                return None;
+            }
             safe_read(&fp).map(|t| parse_surface_brief(&t, Some(&fp)))
         })
-        .collect()
+        .collect();
+    (briefs, links)
 }
 
 pub struct SurfaceResolution {
     pub brief: Option<SurfaceBrief>,
     pub candidates: Vec<SurfaceBrief>,
     pub reason: &'static str,
+    pub links: Vec<ContextLink>,
 }
 
 /// JS: resolveSurfaceBrief(projectRoot, target)
-pub fn resolve_surface_brief(project_root: &str, target: Option<&str>) -> SurfaceResolution {
-    let briefs = list_surface_briefs(project_root);
+pub fn resolve_surface_brief(project_root: &str, target: Option<&str>, cwds: &[&str], env: &Env) -> SurfaceResolution {
+    let (briefs, links) = list_surface_briefs(project_root, cwds, env);
     let Some(target) = target.filter(|t| !t.is_empty()) else {
         let n = briefs.len();
         return SurfaceResolution {
             brief: if n == 1 { Some(briefs[0].clone()) } else { None },
             reason: if n == 1 { "only-brief" } else if n > 1 { "ambiguous" } else { "none" },
             candidates: briefs,
+            links,
         };
     };
     let Some(normalized) = normalize_surface_target(Some(target), project_root) else {
-        return SurfaceResolution { brief: None, candidates: briefs, reason: "invalid-target" };
+        return SurfaceResolution { brief: None, candidates: briefs, reason: "invalid-target", links };
     };
     let exact_path = surface_brief_path_for_target(Some(&normalized), project_root);
     let legacy_path = legacy_surface_brief_path_for_target(Some(&normalized), project_root);
@@ -280,7 +293,7 @@ pub fn resolve_surface_brief(project_root: &str, target: Option<&str>) -> Surfac
             briefs.iter().find(|b| b.path == legacy_path && b.targets.contains(&normalized))
         });
     if let Some(exact) = exact {
-        return SurfaceResolution { brief: Some(exact.clone()), candidates: briefs, reason: "slug" };
+        return SurfaceResolution { brief: Some(exact.clone()), candidates: briefs, reason: "slug", links };
     }
     let mapped: Vec<SurfaceBrief> = briefs.iter().filter(|b| b.targets.contains(&normalized)).cloned().collect();
     let n = mapped.len();
@@ -288,6 +301,7 @@ pub fn resolve_surface_brief(project_root: &str, target: Option<&str>) -> Surfac
         brief: if n == 1 { Some(mapped[0].clone()) } else { None },
         candidates: if n > 1 { mapped } else { briefs },
         reason: if n == 1 { "mapping" } else if n > 1 { "ambiguous-target" } else { "not-found" },
+        links,
     }
 }
 
@@ -297,6 +311,8 @@ pub fn write_surface_brief(
     primary_target: &str,
     related_targets: &[String],
     body: &str,
+    cwds: &[&str],
+    env: &Env,
 ) -> Result<String, String> {
     let normalized_primary = normalize_surface_target(Some(primary_target), project_root)
         .ok_or_else(|| "surface brief requires a concrete project-relative primary target or URL".to_string())?;
@@ -311,6 +327,10 @@ pub fn write_surface_brief(
     let slug = slug_from_target(Some(&normalized_primary), project_root);
     let file_path = surface_brief_path_for_target(Some(&normalized_primary), project_root)
         .ok_or_else(|| "surface brief requires a concrete project-relative primary target or URL".to_string())?;
+    // impeccable#135. The folders need not be there yet, nor the brief.
+    if let Some(link) = refused_link(&file_path, cwds, env) {
+        return Err(format!("The brief was not written. {}", links_message(&[link])));
+    }
     let _ = std::fs::create_dir_all(jsp::dirname(&file_path));
     let frontmatter = [
         "---".to_string(),
@@ -354,12 +374,12 @@ mod tests {
         );
         std::fs::write(&legacy, legacy_body).unwrap();
 
-        let resolved = resolve_surface_brief(&root, Some(target));
+        let resolved = resolve_surface_brief(&root, Some(target), &[&root], &Env::default());
         assert_eq!(resolved.reason, "slug");
         assert_eq!(resolved.brief.unwrap().path.as_deref(), Some(legacy.as_str()));
 
         std::fs::write(&current, "# Current brief\n").unwrap();
-        let resolved = resolve_surface_brief(&root, Some(target));
+        let resolved = resolve_surface_brief(&root, Some(target), &[&root], &Env::default());
         assert_eq!(resolved.brief.unwrap().path.as_deref(), Some(current.as_str()));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -384,7 +404,7 @@ mod tests {
 
         std::fs::create_dir_all(get_surface_brief_dir(&root)).unwrap();
         std::fs::write(&legacy, "# Unmapped legacy brief\n").unwrap();
-        assert_eq!(resolve_surface_brief(&root, Some(target)).reason, "not-found");
+        assert_eq!(resolve_surface_brief(&root, Some(target), &[&root], &Env::default()).reason, "not-found");
 
         let normalized = normalize_surface_target(Some(target), &root).unwrap();
         let legacy_body = format!(
@@ -392,8 +412,8 @@ mod tests {
             serde_json::to_string(&normalized).unwrap()
         );
         std::fs::write(&legacy, legacy_body).unwrap();
-        assert_eq!(resolve_surface_brief(&root, Some(target)).reason, "slug");
-        assert_eq!(resolve_surface_brief(&root, Some(collision)).reason, "not-found");
+        assert_eq!(resolve_surface_brief(&root, Some(target), &[&root], &Env::default()).reason, "slug");
+        assert_eq!(resolve_surface_brief(&root, Some(collision), &[&root], &Env::default()).reason, "not-found");
 
         let _ = std::fs::remove_dir_all(&root);
     }

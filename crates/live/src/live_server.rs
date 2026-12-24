@@ -874,8 +874,9 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
                 (st.cwd.clone(), st.env.clone(), st.roots.clone())
             };
             let ctx = resolve_project_context(&cwd, &env, roots.as_ref());
+            let folders: Vec<&str> = [Some(&cwd), roots.as_ref().map(|r| &r.repo_root)].into_iter().flatten().map(String::as_str).collect();
             // The page is given what is in them.
-            let md_path = ctx.resolved_design_path.clone().filter(|f| !crate::source_search::leads_out(f, &cwd, &env));
+            let md_path = ctx.resolved_design_path.clone().filter(|f| impeccable_context::links::refused_link(f, &folders, &env).is_none());
             let project_root =
                 impeccable_context::context::resolve_project_root(&cwd, &Default::default(), &env);
             let context_dir = ctx
@@ -888,7 +889,7 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
             );
             let json_path = candidates
                 .iter()
-                .find(|c| exists(c) && !crate::source_search::leads_out(c, &cwd, &env))
+                .find(|c| exists(c) && impeccable_context::links::link_out(c, &folders, &env).is_none())
                 .cloned();
             let md_stat = md_path
                 .as_deref()

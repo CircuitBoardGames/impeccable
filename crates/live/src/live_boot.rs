@@ -14,6 +14,7 @@ use crate::util::{
 };
 use impeccable_common::Io;
 use impeccable_context::context::resolve_target_selection;
+use impeccable_context::links::{links_message, refused_link, ContextLink};
 use impeccable_context::surface_briefs::resolve_surface_brief;
 use serde_json::{json, Map, Value};
 
@@ -111,6 +112,55 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         .map(Value::String)
         .unwrap_or(Value::Null);
 
+    // The repository's folder gets the pointer to this app. Before all that follows: `document` writes into that folder too.
+    let linked = linked_state(&roots.app_root, &env)
+        .or_else(|| linked_state_folder(&roots.repo_root).map(|rel| jsp::join(&[&roots.repo_root, &rel])));
+    if let Some(path) = linked {
+        let payload = json!({
+            "ok": false,
+            "error": "state_folder_not_real",
+            "path": path,
+            "hint": LINKED_STATE_HINT,
+        });
+        println(io, &json_pretty(&payload));
+        return 0;
+    }
+
+    let mut brief_roots: Vec<String> = Vec::new();
+    for dir in [
+        Some(roots.app_root.clone()),
+        roots.context_root.clone(),
+        Some(roots.repo_root.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !brief_roots
+            .iter()
+            .any(|d| jsp::resolve(d, &[]) == jsp::resolve(&dir, &[]))
+        {
+            brief_roots.push(dir);
+        }
+    }
+    let cwds = [active_cwd.as_str(), roots.repo_root.as_str(), live_target.original_cwd.as_str()];
+    let briefs: Vec<_> = brief_roots
+        .iter()
+        .map(|root| resolve_surface_brief(root, live_target.absolute_target_path.as_deref(), &cwds, &env))
+        .collect();
+    // impeccable#135. Before `context_missing`: `init` and `document` would write through such a link.
+    let links: Vec<ContextLink> = [&roots.product_path, &roots.design_path]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| refused_link(p, &cwds, &env))
+        .chain(briefs.iter().flat_map(|b| b.links.clone()))
+        .map(|l| ContextLink { path: jsp::relative("/", &live_target.original_cwd, &l.path), ..l })
+        .collect();
+    if !links.is_empty() {
+        let payload = json!({ "ok": false, "error": "context_is_a_link", "message": links_message(&links), "links": links });
+        println(io, &json_pretty(&payload));
+        return 0;
+    }
+
     let product = read_nonempty(roots.product_path.as_deref()).filter(|s| !s.is_empty());
     let design = read_nonempty(roots.design_path.as_deref()).filter(|s| !s.is_empty());
     let mut missing: Vec<&str> = Vec::new();
@@ -141,19 +191,6 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 0;
     }
 
-    // The repository's folder gets the pointer to this app.
-    let linked = linked_state(&roots.app_root, &env)
-        .or_else(|| linked_state_folder(&roots.repo_root).map(|rel| jsp::join(&[&roots.repo_root, &rel])));
-    if let Some(path) = linked {
-        let payload = json!({
-            "ok": false,
-            "error": "state_folder_not_real",
-            "path": path,
-            "hint": LINKED_STATE_HINT,
-        });
-        println(io, &json_pretty(&payload));
-        return 0;
-    }
     write_roots_manifest(&roots);
 
     // 1. Check config (in-process `live-inject --check` with cwd = appRoot).
@@ -264,24 +301,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     // 5. Surface brief.
     let mut surface_brief: Option<String> = None;
     let mut surface_brief_path: Option<String> = None;
-    let mut brief_roots: Vec<String> = Vec::new();
-    for dir in [
-        Some(roots.app_root.clone()),
-        roots.context_root.clone(),
-        Some(roots.repo_root.clone()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !brief_roots
-            .iter()
-            .any(|d| jsp::resolve(d, &[]) == jsp::resolve(&dir, &[]))
-        {
-            brief_roots.push(dir);
-        }
-    }
-    for root in &brief_roots {
-        let resolved = resolve_surface_brief(root, live_target.absolute_target_path.as_deref());
+    for resolved in briefs {
         let Some(brief) = resolved.brief else {
             continue;
         };

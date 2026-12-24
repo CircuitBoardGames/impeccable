@@ -3,9 +3,10 @@
 use crate::context::{extract_platform, TargetCandidate};
 use crate::design_parser::parse_design_md;
 use crate::jsp;
+use crate::links::{links_message, quoted, refused_link};
 use crate::signals::git_run;
 use crate::staleness::{check_native_platform_evidence, finding, js_truthy, to_relative, unique_roots, Finding};
-use crate::util::{exists, js_trim, read_json, safe_read};
+use crate::util::{exists, js_trim, read_json, safe_read, Env};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -358,7 +359,7 @@ impl WorkspaceRow {
 }
 
 /// JS: checkWorkspaces
-pub fn check_workspaces(repo_root: &str, candidates: &[TargetCandidate]) -> (Vec<Finding>, Vec<WorkspaceRow>) {
+pub fn check_workspaces(repo_root: &str, candidates: &[TargetCandidate], env: &Env) -> (Vec<Finding>, Vec<WorkspaceRow>) {
     if repo_root.is_empty() || candidates.is_empty() {
         return (vec![], vec![]);
     }
@@ -367,7 +368,18 @@ pub fn check_workspaces(repo_root: &str, candidates: &[TargetCandidate]) -> (Vec
     for c in candidates {
         let workspace_root = jsp::join(&[repo_root, &c.path]);
         let product_path = c.product_path.as_deref().map(|p| jsp::join(&[repo_root, p]));
-        let product = product_path.as_deref().and_then(safe_read);
+        // An inherited one is the root's, and named there.
+        let links: Vec<_> = [(&c.product_path, c.product_status), (&c.design_path, c.design_status)]
+            .into_iter()
+            .filter(|(_, status)| *status != "inherited")
+            .filter_map(|(p, _)| refused_link(&jsp::join(&[repo_root, p.as_deref()?]), &[repo_root], env))
+            .collect();
+        if !links.is_empty() {
+            let message = links_message(&links);
+            findings.push(finding("context-is-a-link", "context", Some(quoted(&c.path)), "mention", message, "Ask the user; there is no automatic fix.".to_string()));
+        }
+        let read = |p: &str| refused_link(p, &[repo_root], env).is_none().then(|| safe_read(p)).flatten();
+        let product = product_path.as_deref().and_then(read);
         let platform = extract_platform(product.as_deref());
         workspaces.push(WorkspaceRow {
             name: c.name.clone(),

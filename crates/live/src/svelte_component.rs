@@ -15,6 +15,7 @@ use crate::svelte_ast::{analyze_svelte_markup, build_props_script_v2, restore_sv
 use crate::svelte_bridge::{load_svelte_compiler, SharedBridge};
 use crate::util::{exists, is_dir, json_pretty, jsp, safe_read, Env};
 use crate::wrap_common::leading_ws;
+use impeccable_context::links::is_git_name;
 use impeccable_core::js::{trim, WS};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -720,12 +721,6 @@ pub fn find_svelte_component_manifest(
         }
     }
     Ok(None)
-}
-
-/// Whether a path component names `.git`, on a filesystem that ignores case or trailing dots and spaces too.
-pub(crate) fn is_git_name(n: &std::ffi::OsStr) -> bool {
-    n.to_str()
-        .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
 }
 
 /// `full` with its links followed, if that is a path inside the project and not under `.git/`; else what is wrong.

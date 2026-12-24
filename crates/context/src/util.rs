@@ -136,6 +136,11 @@ pub fn exists(p: &str) -> bool {
     Path::new(p).exists()
 }
 
+/// Whether something has this name, be it a link that leads nowhere.
+pub fn is_there(p: &str) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
 pub fn is_dir(p: &str) -> bool {
     Path::new(p).is_dir()
 }

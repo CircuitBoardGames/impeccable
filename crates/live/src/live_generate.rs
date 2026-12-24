@@ -348,6 +348,7 @@ fn run_boot(args: &[String], original_cwd: &std::path::Path, io: &Io, dev_url_hi
             "target_selection_required" => "Several apps live here: ask the user which one, then rerun this command with --target <a file inside that app>.",
             "context_missing" => "The boot refused for missing context even though this verb asks it to proceed; rerun with the boot's own flags to see why.",
             "state_folder_not_real" | "config_is_a_link" | "server_record_not_ours" => "Live mode does not use what is at `path`. Tell the user what `hint` or `message` says and ask before you remove anything; rerun this command after that.",
+            "context_is_a_link" => "Live mode does not read the context files in `links`. Do what `message` says and ask the user; rerun this command after that.",
             "inject_failed" => "Live mode could not write its code into the project; `detail` says which file and why. Correct a wrong page or anchor in the live config yourself. Before you remove or replace a file or a link, tell the user and ask. Then rerun this command.",
             _ => "The boot refused; its fields say why. Fix that, then rerun this command.",
         };
