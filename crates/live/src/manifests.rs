@@ -108,12 +108,13 @@ pub fn write_roots_manifest(manifest: &RootsManifest) -> String {
     file
 }
 
-/// Whether `path` is in the repository at `repo`, both with their links followed, and not in its `.git`. A share is not asked
-/// for, unless the repository is on one: on Windows, to ask the disk about `\\host\share` is to sign in there.
+/// Whether `path` is in the repository at `repo`, both with their links followed, and not in its `.git`. On Windows, to ask the
+/// disk about `\\host\share` is to sign in there, and that has more than one name: only a path with a drive, or one that is
+/// in the repository by its text, is asked for.
 pub fn in_repo(path: &str, repo: &str) -> bool {
     let real = || std::fs::canonicalize(path).ok()?.strip_prefix(std::fs::canonicalize(repo).ok()?).ok().map(|rel| rel.to_path_buf());
-    let on_share = |p: &str| p.len() > 1 && p.bytes().take(2).all(|b| matches!(b, b'/' | b'\\'));
-    (!on_share(path) || on_share(repo)) && real().is_some_and(|rel| !rel.components().any(|c| is_git_name(c.as_os_str())))
+    let on_drive = matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    (cfg!(not(windows)) || on_drive || inside_or_equal(path, repo)) && real().is_some_and(|rel| !rel.components().any(|c| is_git_name(c.as_os_str())))
 }
 
 /// JS: readManifestAt(appRoot): the roots.json in `appRoot`, trusted only
@@ -134,7 +135,7 @@ pub fn read_manifest_at(app_root: &str, env: &Env) -> Option<RootsManifest> {
     let repo = if around { named } else { find_git_root(&app, env).unwrap_or_else(|| app.clone()) };
     for path in [&mut manifest.context_root, &mut manifest.product_path, &mut manifest.design_path] {
         let full = path.take().filter(|p| !p.is_empty()).map(|p| jsp::resolve(&app, &[&p]));
-        *path = full.filter(|p| in_repo(p, &repo));
+        *path = full.filter(|p| inside_or_equal(p, &repo) && in_repo(p, &repo));
     }
     manifest.session_root = jsp::join(&[&app, ".impeccable", "live"]);
     manifest.repo_root = repo;
