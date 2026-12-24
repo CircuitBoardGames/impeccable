@@ -48,8 +48,9 @@ impl Edit {
         (!in_a_word(at) && !in_a_word(end)).then_some(end)
     }
 
-    fn is_in(&self, text: &[char]) -> bool {
-        (0..text.len()).any(|at| !text[at].is_whitespace() && self.end_in(text, at).is_some())
+    /// How often `text` has its old text.
+    fn times_in(&self, text: &[char]) -> usize {
+        (0..text.len()).filter(|at| !text[*at].is_whitespace() && self.end_in(text, *at).is_some()).count()
     }
 }
 
@@ -242,9 +243,12 @@ fn is_spread(edits: &[Edit], at: usize, was: Lines, is: Lines) -> bool {
     if was.is_empty() || is.is_empty() {
         return false;
     }
-    let edits: Vec<&Edit> = edits.iter().filter(|edit| (at..at + was.len()).any(|line| edit.may_be_at(line))).collect();
+    let text = plain(&was.join(&b'\n'));
+    // A short text is in its place on one of the lines, and can be another one below: `3`, and a number that the user changed.
+    let is_clear = |edit: &&Edit| edit.from.len() >= LONG_ENOUGH || edit.times_in(&text) <= 1;
+    let edits: Vec<&Edit> = edits.iter().filter(|edit| (at..at + was.len()).any(|line| edit.may_be_at(line))).filter(is_clear).collect();
     // Also where a tag was in the text. With a new tag it is more than the edit.
-    has_edits(&edits, &plain(&was.join(&b'\n')), &plain(&is.join(&b'\n')))
+    has_edits(&edits, &text, &plain(&is.join(&b'\n')))
         || has_edits(&edits, &shown(was), &shown(is)) && has_no_new_tag(&edits, &tags(was), &tags(is))
 }
 
@@ -287,7 +291,7 @@ fn parts<'a>(edits: &[Edit], old: Lines<'a>, new: Lines<'a>) -> Vec<Part<'a>> {
         let read = |lines: Lines| -> Vec<(Vec<char>, Vec<char>)> { lines.iter().map(|line| (plain(line), shown(&[*line]))).collect() };
         let (a_read, b_read) = (read(a), read(b));
         let of_line = |(i, (text, seen)): (usize, &(Vec<char>, Vec<char>))| -> Vec<&Edit> {
-            edits.iter().filter(|edit| edit.may_be_at(head + i) && (edit.is_in(text) || edit.is_in(seen))).collect()
+            edits.iter().filter(|edit| edit.may_be_at(head + i) && (edit.times_in(text) > 0 || edit.times_in(seen) > 0)).collect()
         };
         let edits_of: Vec<Vec<&Edit>> = a_read.iter().enumerate().map(of_line).collect();
         // The same through a tag in the text. With all the tags of before: the text alone can be one line of several.
@@ -474,6 +478,10 @@ mod tests {
         let before = "<b>3</b>\n<Grid cols={3} />\n<p>Three</p>\n";
         let mine = before.replace("{3}", "{4}");
         assert_eq!(undone(&hinted, before, &mine.replace("<b>3", "<b>4")), (mine.clone(), true));
+        // The agent wrote its edit over more lines, and the user changed the number below.
+        let mine = "<b>\n  4\n</b>\nconst cols = 4;\n<hr>\n";
+        assert_eq!(undone(&hinted, "<b>3</b>\nconst cols = 3;\n<hr>\n", mine), (mine.to_string(), true));
+        assert_eq!(undone(&hinted, "<b>3</b>\n<hr>\n", "<b>\n  4\n</b>\n<hr>\n"), ("<b>3</b>\n<hr>\n".to_string(), false), "control");
         let somewhere = [json!({ "originalText": "3", "newText": "4" })];
         let before = "<b>3</b>\n<i>3</i>\n";
         assert_eq!(undone(&somewhere, before, "<b>4</b>\n<i>3</i>\n"), ("<b>4</b>\n<i>3</i>\n".to_string(), true));
