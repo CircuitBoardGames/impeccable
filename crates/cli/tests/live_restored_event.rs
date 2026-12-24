@@ -1713,3 +1713,87 @@ fn the_ignore_block_is_not_written_out_of_the_project() {
     assert_eq!(inject(&p)["changed"], json!(true));
     assert!(std::fs::symlink_metadata(&at).unwrap().is_file());
 }
+
+/// impeccable#112: a framework adapter writes to fixed paths, and a checkout can commit a link there.
+#[test]
+fn an_adapter_touches_no_file_outside_the_project() {
+    /// Every file below `dir` with its content.
+    fn tree(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut all: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        all.sort();
+        all.into_iter()
+            .flat_map(|at| if at.is_dir() { tree(&at) } else { vec![(at.clone(), std::fs::read_to_string(&at).unwrap())] })
+            .collect()
+    }
+    let sveltekit = |p: &Project| {
+        put(&p.app("src/app.html"), "<html><head>%sveltekit.head%</head><body>%sveltekit.body%</body></html>\n");
+        put(&p.app("svelte.config.js"), "export default {};\n");
+        put(&p.app("src/routes/+layout.svelte"), "<slot />\n");
+    };
+    let nuxt = |p: &Project| put(&p.app("nuxt.config.ts"), "export default defineNuxtConfig({});\n");
+    let tanstack = |p: &Project| {
+        put(&p.app("package.json"), r#"{"name":"app","dependencies":{"@tanstack/react-start":"1.0.0"}}"#);
+        put(&p.app("src/routes/__root.tsx"), "import { Scripts } from '@tanstack/react-router';\nexport const Root = () => <body><Scripts /></body>;\n");
+    };
+    let (layout, live_root) = ("src/routes/+layout.svelte", "src/lib/impeccable/ImpeccableLiveRoot.svelte");
+    let (plugin, route, mount) = ("plugins/impeccable-live.client.ts", "src/routes/__root.tsx", "src/impeccable/ImpeccableLiveRoot.tsx");
+    // The adapter, what is a link, the file that is then refused, and whether live mode makes that file.
+    let cases: [(&str, &dyn Fn(&Project), &str, &str, bool); 9] = [
+        ("sveltekit", &sveltekit, layout, layout, false),
+        ("sveltekit", &sveltekit, "src/routes", layout, false),
+        ("sveltekit", &sveltekit, "src/lib", live_root, true),
+        ("sveltekit", &sveltekit, live_root, live_root, true),
+        ("nuxt", &nuxt, "plugins", plugin, true),
+        ("nuxt", &nuxt, plugin, plugin, true),
+        ("tanstack-start", &tanstack, route, route, false),
+        ("tanstack-start", &tanstack, "src/impeccable", mount, true),
+        ("tanstack-start", &tanstack, mount, mount, true),
+    ];
+    for (n, (adapter, make, link, file, made)) in cases.into_iter().enumerate() {
+        for own_repo in [false, true] {
+            let name = format!("adapter-{n}-{own_repo}");
+            let p = if own_repo { Project::monorepo(&name) } else { Project::new(&name) };
+            make(&p);
+            let insert = |port: &str| p.json(&["live-inject", "--port", port]);
+            let first = insert("8400");
+            assert!(first["ok"] == json!(true) && first["adapter"] == json!(adapter), "control: {first}");
+            // What live mode wrote is now elsewhere, so that an insert for another port and a removal would both change it.
+            let other = p.tmp.join("other");
+            std::fs::create_dir(&other).unwrap();
+            std::fs::rename(p.app(link), other.join("target")).unwrap();
+            std::os::unix::fs::symlink(other.join("target"), p.app(link)).unwrap();
+            let before = tree(&other);
+            let is_file = link == file;
+            if own_repo && !(is_file && made) {
+                // A monorepo may keep them beside the app.
+                assert_eq!(insert("8401")["ok"], json!(true), "{adapter} {link}");
+                assert_eq!(p.json(&["live-inject", "--remove"])["ok"], json!(true), "{adapter} {link}");
+                assert!(!tree(&other).iter().any(|(_, text)| text.contains("mpeccable")), "{adapter} {link}");
+                continue;
+            }
+            let error = if own_repo { "file_is_a_link" } else { "file_outside_project" };
+            let refused = |answer: Value| {
+                let result = &answer["results"][0];
+                assert_eq!((&answer["ok"], &result["error"], &result["file"]), (&json!(false), &json!(error), &json!(file)), "{answer}");
+                assert_eq!(tree(&other), before, "{adapter} {link}");
+            };
+            refused(insert("8401"));
+            refused(p.json(&["live-inject", "--remove"]));
+            // Nor is a file made there.
+            if is_file && made {
+                std::fs::remove_file(other.join("target")).unwrap();
+                assert_eq!(insert("8401")["results"][0]["error"], json!("file_outside_project"), "a link to nothing");
+                assert!(tree(&other).is_empty(), "{adapter} {link}");
+            }
+        }
+    }
+    // Nor does the file that it makes go over an untracked one of the project.
+    let p = Project::new("adapter-env");
+    sveltekit(&p);
+    put(&p.app(".env"), "KEY=1\n");
+    std::fs::create_dir_all(p.app("src/lib/impeccable")).unwrap();
+    std::os::unix::fs::symlink("../../../.env", p.app(live_root)).unwrap();
+    assert_eq!(p.json(&["live-inject", "--port", "8400"])["results"][0]["error"], json!("file_is_a_link"));
+    assert_eq!(std::fs::read_to_string(p.app(".env")).unwrap(), "KEY=1\n");
+    assert_eq!(std::fs::read_to_string(p.app(layout)).unwrap(), "<slot />\n", "no file is touched");
+}

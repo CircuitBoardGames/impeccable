@@ -220,6 +220,26 @@ pub fn undo_patch(patch: &str, content: &str) -> Option<String> {
     }
 }
 
+/// impeccable#112: an adapter writes, patches and deletes files at fixed paths, and a checkout can commit a link there. Each
+/// of its files must be one that `may_name` allows, as the pages of the config must. One that live mode makes and deletes is
+/// no link itself either: it would go over whatever file the link leads to, an untracked one of the project too. If one file
+/// is refused, none is touched.
+fn adapter_refusal(resolved: &ResolvedFramework, cwd: &str) -> Option<Value> {
+    describe_inject_artifacts(Some(resolved), &[]).iter().find_map(|artifact| {
+        let file = artifact["path"].as_str()?;
+        let is_link = || std::fs::symlink_metadata(jsp::join(&[cwd, file])).is_ok_and(|m| m.is_symlink());
+        let (error, why) = if !crate::source_search::may_name(file, cwd) {
+            ("file_outside_project", "leads out of the project and its git repository, or to nothing")
+        } else if artifact["kind"] == "created" && is_link() {
+            ("file_is_a_link", "is a link, and live mode makes and deletes a file of its own there")
+        } else {
+            return None;
+        };
+        let hint = format!("{file} {why}. No file was changed. If an older version of live mode wrote through the link, take that out by hand.");
+        Some(json!({ "file": file, "adapter": resolved.name.as_str(), "error": error, "hint": hint }))
+    })
+}
+
 /// JS: framework.inject.apply(...) for adapters. `Value::Null` mirrors an
 /// adapter returning null (SvelteKit when detection no longer holds).
 pub fn adapter_apply(
@@ -229,6 +249,9 @@ pub fn adapter_apply(
     token: Option<&str>,
     config: Option<&LiveConfig>,
 ) -> Value {
+    if let Some(refusal) = adapter_refusal(resolved, cwd) {
+        return refusal;
+    }
     match &resolved.project {
         Project::SvelteKit(_) => sveltekit::apply_sveltekit_live_adapter(cwd, port, token, config),
         Project::Nuxt(p) => nuxt::apply_nuxt_live_adapter(cwd, port, token, p),
@@ -243,6 +266,9 @@ pub fn adapter_remove(
     cwd: &str,
     config: Option<&LiveConfig>,
 ) -> Value {
+    if let Some(refusal) = adapter_refusal(resolved, cwd) {
+        return refusal;
+    }
     match &resolved.project {
         Project::SvelteKit(_) => sveltekit::remove_sveltekit_live_adapter(cwd, config),
         Project::Nuxt(p) => nuxt::remove_nuxt_live_adapter(cwd, p),
