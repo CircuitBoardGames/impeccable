@@ -6,12 +6,13 @@
 //! and the computed style and hands plain data over.
 
 use crate::background::{
-    a_ge, a_gt, read_own_background_color, resolve_background, resolve_background_info,
-    resolve_border_radius_px, resolve_gradient_stops, sv, sv_opt, CustomPropMap,
+    a_ge, a_gt, faded_from, own_opacity, read_own_background_color, resolve_background,
+    resolve_background_info, resolve_border_radius_px, resolve_font_size_px, resolve_gradient_stops, sv,
+    sv_opt, CustomPropMap,
 };
 use crate::cascade::StyleValues;
 use crate::dom::{StaticDocument, StaticElement};
-use crate::quality::{collapse_ws, pf0, resolve_font_size_px};
+use crate::quality::{collapse_ws, pf0};
 use impeccable_core::checks::measures::{
     self, border_colors_from_style, border_widths_from_style, check_gpt_thin_border_wide_shadow,
     check_oversized_h1, check_radial_spotlight, positioned_style_implies_escape, resolve_length_px,
@@ -473,15 +474,13 @@ pub fn check_element_colors(
         return Vec::new();
     }
     let mut eff_opacity = 1.0f64;
-    let mut cur = Some(*el);
+    let mut cur = faded_from(el);
     while let Some(c) = cur {
         if !(eff_opacity > 0.02) {
             break;
         }
-        let op = sv(c.style(), "opacity");
-        let op = if op.is_empty() { "1" } else { op };
-        eff_opacity *= parse_float(op);
-        cur = c.parent_element();
+        eff_opacity *= own_opacity(&c);
+        cur = c.parent_element().and_then(|p| faded_from(&p));
     }
     if eff_opacity <= 0.02 {
         return Vec::new();

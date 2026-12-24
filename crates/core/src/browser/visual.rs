@@ -983,7 +983,8 @@ pub fn finish_analysis(candidate: &Value, text_color: &Rgba, samples: &[Value], 
             methods.push(method);
         }
     }
-    if ratios.len() < math_min(3.0, points_len as f64) as usize {
+    // At least one, also where there are no points: the percentiles below need it (impeccable#55).
+    if ratios.len() < points_len.clamp(1, 3) {
         let mut uniq: Vec<&str> = Vec::new();
         for r in &unresolved_reasons {
             if !r.is_empty() && !uniq.contains(&r.as_str()) {
@@ -1120,6 +1121,8 @@ mod tests {
         assert_eq!(out["status"], "fail");
         assert_eq!(out["confidence"], "medium");
         assert_eq!(out["finding"]["snippet"], "browser contrast 4.4:1 median 4.4:1 (need 4.5:1) via solid-background \"Hello\"");
+        let none = finish_analysis(&candidate, &tc, &[], 0);
+        assert_eq!((&none["status"], &none["reason"]), (&json!("unresolved"), &json!("not enough readable samples")));
         let out2 = finish_analysis(&candidate, &tc, &samples[..1], 3);
         assert_eq!(out2["status"], "unresolved");
         assert_eq!(out2["reason"], "not enough readable samples");

@@ -60,6 +60,9 @@ pub struct StaticDocument {
     pseudo_surface: HashMap<NodeId, Rgba>,
     selector_cache: RefCell<HashMap<String, Result<Selector, SelectorError>>>,
     unsupported_selectors: RefCell<Vec<String>>,
+    pub(crate) from_above: RefCell<crate::background::FromAbove>,
+    /// What `closest` found, by selector: each element asks for the same few (impeccable#58).
+    closest: RefCell<HashMap<String, HashMap<NodeId, Option<NodeId>>>>,
 }
 
 impl std::fmt::Debug for StaticDocument {
@@ -180,6 +183,8 @@ impl StaticDocument {
             pseudo_surface: HashMap::new(),
             selector_cache: RefCell::new(HashMap::new()),
             unsupported_selectors: RefCell::new(Vec::new()),
+            from_above: RefCell::default(),
+            closest: RefCell::default(),
         }
     }
 
@@ -308,6 +313,7 @@ impl StaticDocument {
     // ── cascade attachments ─────────────────────────────────────────────
 
     pub fn set_style(&mut self, node: NodeId, style: StyleValues) {
+        *self.from_above.get_mut() = Default::default();
         self.styles.insert(node, style);
     }
     /// JS `getStyle(el)`: the computed style, or the default style for a
@@ -534,17 +540,31 @@ impl<'a> StaticElement<'a> {
     /// `null` for an unsupported selector or when `self` is script/style.
     pub fn closest(&self, selector: &str) -> Option<StaticElement<'a>> {
         let sel = self.doc.compile(selector).ok()?;
+        let mut all = self.doc.closest.borrow_mut();
+        if !all.contains_key(selector) {
+            all.insert(selector.to_string(), HashMap::new());
+        }
+        let kept = all.get_mut(selector)?;
+        let mut below: Vec<NodeId> = Vec::new();
         let mut cur = Some(*self);
+        let mut found = None;
         while let Some(el) = cur {
+            if let Some(known) = kept.get(&el.id()) {
+                found = *known;
+                break;
+            }
+            below.push(el.id());
             if !el.is_plain_tag() {
-                return None;
+                break;
             }
             if sel.matches(&El(el.node)) {
-                return Some(el);
+                found = Some(el.id());
+                break;
             }
             cur = el.parent_element();
         }
-        None
+        kept.extend(below.into_iter().map(|id| (id, found)));
+        self.doc.element(found?)
     }
 
     /// JS `contains(other)`: `other` is `self` or a descendant.

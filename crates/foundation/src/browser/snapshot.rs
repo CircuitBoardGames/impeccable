@@ -450,9 +450,10 @@ impl Snapshot {
     /// that no child list names keeps the wire's `p` (as the loader before
     /// this one did) when that names another element, the element is not
     /// `documentElement`, and the link closes no loop, and drops it
-    /// otherwise. A `documentElement` or `body` that names no element
+    /// otherwise. An element deeper than [`MAX_DEPTH`] is cut off, with all in
+    /// it. A `documentElement` or `body` that names no element
     /// reads as absent (hit-test ids are checked as they are added). A
-    /// capture of a real DOM has none of these, so it loads exactly as before.
+    /// capture of a DOM that Chrome parsed from HTML has none of these, so it loads exactly as before.
     /// A second run on a finished snapshot changes nothing.
     pub fn finish(&mut self) {
         if self.style_props.is_empty() {
@@ -515,6 +516,7 @@ impl Snapshot {
             }
         }
         cut_parent_loops(&mut parent, |k| from_p[k]);
+        cut_deep_chains(&mut parent);
         // Keep each element's listing of exactly the children assigned to it.
         let mut placed = vec![false; n];
         let mut index_in_parent = vec![0; n];
@@ -683,6 +685,35 @@ fn cut_parent_loops(parent: &mut [Option<u32>], cuttable: impl Fn(usize) -> bool
     }
 }
 
+/// The most elements on a way from an element to the top of its tree. Many rules walk up from each element, and `:has`, which a page's
+/// own CSS can bring to [`Dom::query_all`], recurses once for each level (impeccable#64). Chrome's HTML parser nests no deeper than
+/// 512; a script can.
+const MAX_DEPTH: usize = 1_000;
+
+/// Cut each link to an element that would be deeper than [`MAX_DEPTH`]: it is the top of a tree of its own then, which no query from
+/// the document reaches. `parent` has no loops.
+fn cut_deep_chains(parent: &mut [Option<u32>]) {
+    // The elements from the top to this one, 0 for not known yet.
+    let mut depth = vec![0; parent.len()];
+    let mut walk = Vec::new();
+    for start in 0..parent.len() {
+        let mut cur = Some(start);
+        while let Some(k) = cur.filter(|&k| depth[k] == 0) {
+            walk.push(k);
+            cur = parent[k].map(|p| p as usize - 1);
+        }
+        while let Some(k) = walk.pop() {
+            let above = parent[k].map_or(0, |p| depth[p as usize - 1]);
+            if above == MAX_DEPTH {
+                parent[k] = None;
+                depth[k] = 1;
+            } else {
+                depth[k] = above + 1;
+            }
+        }
+    }
+}
+
 fn rect4(v: &[f64; 4]) -> Rect {
     Rect::from_xywh(v[0], v[1], v[2], v[3])
 }
@@ -691,8 +722,8 @@ fn rect4(v: &[f64; 4]) -> Rect {
 /// hit tests, and the record of what the run could not answer.
 /// A hit test at one point: the top element and the element stack.
 type PointHit = (Option<ElId>, Vec<ElId>);
-/// A memoised `closest(selector)` answer.
-type ClosestResult = Result<Option<ElId>, SelectorError>;
+/// The `closest` answers for one selector, by element.
+type ClosestAnswers = HashMap<ElId, Option<ElId>>;
 
 pub struct SnapshotDom {
     pub snap: Snapshot,
@@ -700,7 +731,7 @@ pub struct SnapshotDom {
     misses: RefCell<Vec<[f64; 2]>>,
     missed_keys: RefCell<HashSet<(u64, u64)>>,
     selectors: RefCell<HashMap<String, Option<Selector>>>,
-    closest_cache: RefCell<HashMap<(ElId, String), ClosestResult>>,
+    closest_cache: RefCell<HashMap<String, ClosestAnswers>>,
     text_cache: RefCell<HashMap<ElId, String>>,
     unknown_props: RefCell<Vec<String>>,
 }
@@ -739,8 +770,11 @@ impl SnapshotDom {
     fn add_hits(&self, hits: &[HitTest]) {
         let mut table = self.hits.borrow_mut();
         for h in hits {
-            // Facts arrive as JSON too: an id that names no element is none.
-            let top = Some(h.top).filter(|&id| self.valid(id));
+            // Facts arrive as JSON too: an id that names no element is none. So is a top one that was cut off with what is below
+            // MAX_DEPTH: the occlusion rule finds no way from it to its ancestors and would take it for a stranger that covers them.
+            // In the stack it stays, as the contrast code reads the colors behind a text there.
+            let in_document = |&id: &ElId| self.snap.ancestors_inclusive(id).last().is_some_and(|top| Some(top) == self.snap.document_element);
+            let top = Some(h.top).filter(in_document);
             let stack = h.stack.iter().copied().filter(|&id| self.valid(id));
             table.insert(Self::key(h.x, h.y), (top, stack.collect()));
         }
@@ -908,17 +942,29 @@ impl Dom for SnapshotDom {
         })
     }
     fn closest(&self, el: ElId, selector: &str) -> Result<Option<ElId>, SelectorError> {
-        let key = (el, selector.to_string());
-        if let Some(hit) = self.closest_cache.borrow().get(&key) {
-            return *hit;
+        let mut cache = self.closest_cache.borrow_mut();
+        if !cache.contains_key(selector) {
+            cache.insert(selector.to_string(), HashMap::new());
         }
-        let out = self.with_selector(selector, |sel| {
-            self.snap
-                .ancestors_inclusive(el)
-                .find(|&c| sel.matches(&self.snap, c, None))
-        });
-        self.closest_cache.borrow_mut().insert(key, out);
-        out
+        let kept = cache.get_mut(selector).expect("just inserted");
+        self.with_selector(selector, |sel| {
+            // The answer goes to each element on the way: every element asks (impeccable#64).
+            let mut below = Vec::new();
+            let mut found = None;
+            for c in self.snap.ancestors_inclusive(el) {
+                if let Some(known) = kept.get(&c) {
+                    found = *known;
+                    break;
+                }
+                below.push(c);
+                if sel.matches(&self.snap, c, None) {
+                    found = Some(c);
+                    break;
+                }
+            }
+            kept.extend(below.into_iter().map(|c| (c, found)));
+            found
+        })
     }
     fn attr(&self, el: ElId, name: &str) -> Option<String> {
         // getAttribute lower-cases the name for HTML elements.
@@ -1327,6 +1373,12 @@ mod tests {
         assert_eq!(css_escape("a\u{1}"), "a\\1 ");
     }
 
+    /// Set for the child process. Without it such a test does nothing: with `--include-ignored` it would run in the test binary, and
+    /// an overflow would end the whole run (impeccable#64).
+    const IN_CHILD: &str = "IMPECCABLE_TEST_IN_CHILD";
+    /// What such a test prints once it has walked. A pass alone does not say that it did.
+    const WALKED: &str = "walked in the child process";
+
     /// Runs the `#[ignore]`d test `name` of this module in a child process
     /// of this test binary, and fails unless it passed there. A stack
     /// overflow aborts the process it happens in: in the child it fails this
@@ -1336,25 +1388,25 @@ mod tests {
         let test = format!("{module}::{name}");
         let exe = std::env::current_exe().expect("the test binary");
         let out = std::process::Command::new(exe)
-            .args([test.as_str(), "--exact", "--ignored", "--test-threads=1"])
+            .args([test.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+            .env(IN_CHILD, "1")
             .output()
             .expect("run the test binary");
         let stdout = String::from_utf8_lossy(&out.stdout);
         // "1 passed", not just a zero exit: a name that matched no test
         // would exit 0 having run nothing.
         assert!(
-            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            out.status.success() && stdout.contains("test result: ok. 1 passed;") && stdout.contains(WALKED),
             "{test} in a child process: {}\n{stdout}{}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
     }
 
-    /// Runs `f` on a thread with a small stack, where a walk that recursed
-    /// once per tree level would overflow at the depths the tests use.
+    /// Runs `f` on a thread with a small stack.
     fn on_small_stack(f: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
-            .stack_size(512 * 1024)
+            .stack_size(128 * 1024)
             .spawn(f)
             .expect("spawn")
             .join()
@@ -1600,28 +1652,118 @@ mod tests {
         }
     }
 
-    /// A tree deeper than the stack allows recursion: the walks are loops.
-    /// The walk runs in a child process, so a walk that recursed again
-    /// overflows the child's stack and fails this test, not the test binary.
+    /// Which link goes where two are wrong together (impeccable#64). `(json, the parent of each element)`.
     #[test]
-    fn deep_trees_walk_without_recursion() {
-        run_in_child("deep_trees_walk_without_recursion_in_child");
+    fn each_rule_for_a_wrong_link_picks_the_right_one() {
+        for (json, parents) in [
+            // An element that lists itself first, and is listed by another one: it is the child of that one.
+            (r#"{"documentElement":1,"els":[{"t":"HTML","c":[2]},{"t":"BODY","c":[4]},{"t":"P","c":[3,"x"]},{"t":"DIV","c":[3]}]}"#, vec![None, Some(1), Some(4), Some(2)]),
+            // `documentElement` has no parent: neither its own `p` nor a listing gives it one, also where that closes no loop.
+            (r#"{"documentElement":1,"els":[{"t":"HTML","p":2},{"t":"X"}]}"#, vec![None, None]),
+            (r#"{"documentElement":1,"els":[{"t":"HTML"},{"t":"X","c":[1]}]}"#, vec![None, None]),
+            // A `p` that closes a loop with a listing: the `p` goes, also where the walk meets the listing first.
+            (r#"{"documentElement":1,"els":[{"t":"HTML"},{"t":"Y"},{"t":"X","c":[2],"p":2}]}"#, vec![None, Some(3), None]),
+        ] {
+            let d = snap(json);
+            let found: Vec<Option<ElId>> = (1..=d.snap.len() as ElId).map(|el| d.parent(el)).collect();
+            assert_eq!(found, parents, "{json}");
+        }
+    }
+
+    /// The occlusion rule asks whether what it hit is in the text it lies on, which a cut element cannot say. The stack keeps it.
+    #[test]
+    fn a_top_hit_below_the_cut_is_none() {
+        let max = MAX_DEPTH as ElId;
+        let json = chain(max + 10);
+        let hits = format!(r#""hits":[{{"x":1,"y":1,"top":{0},"stack":[{0},{max},1,99999]}},{{"x":2,"y":2,"top":{max},"stack":[{max}]}}],"els""#, max + 1);
+        let d = snap(&json.replacen(r#""els""#, &hits, 1));
+        assert_eq!(d.element_from_point(1.0, 1.0), None);
+        assert_eq!(d.elements_from_point(1.0, 1.0), [max + 1, max, 1]);
+        assert_eq!(d.element_from_point(2.0, 2.0), Some(max));
+        assert!(!d.has_needs(), "it is answered, not asked again");
+    }
+
+    /// `closest` answers from what is known of an element above (impeccable#64): the answers are those of a walk to the top, in whatever
+    /// order the elements ask.
+    #[test]
+    fn closest_is_the_answer_of_a_walk_in_any_order() {
+        const NESTED: &str = r#"{"documentElement":1,"body":3,"els":[
+            {"t":"HTML","c":[2,3]},{"t":"HEAD","c":[]},{"t":"BODY","c":[4,8]},
+            {"t":"DIV","a":[["class","x"]],"c":[5]},{"t":"SECTION","c":[6,7]},{"t":"DIV","a":[["class","x"]],"c":[]},{"t":"P","c":["t"]},
+            {"t":"SVG","n":1,"c":[9]},{"t":"BODY","c":[10]},{"t":"P","c":["t"]}]}"#;
+        for json in [SMALL, MALFORMED, NESTED] {
+            let ids: Vec<ElId> = (1..=snap(json).snap.len() as ElId).collect();
+            for order in [ids.clone(), ids.iter().rev().copied().collect()] {
+                let d = snap(json);
+                for selector in ["div", ".x", ".x, body", "html > *", "section .x", ":root", ".none"] {
+                    for &el in &order {
+                        let walk = std::iter::successors(Some(el), |&c| d.parent(c)).find(|&c| d.matches(c, selector).unwrap());
+                        assert_eq!(d.closest(el, selector).unwrap(), walk, "{selector} of {el} in {json}");
+                    }
+                }
+                assert!(d.closest(1, "p:nonsense").is_err());
+            }
+        }
     }
 
     #[test]
-    #[ignore = "run by deep_trees_walk_without_recursion, in a child process"]
-    fn deep_trees_walk_without_recursion_in_child() {
-        const DEPTH: u32 = 20_000;
-        let mut els: Vec<String> = (1..DEPTH)
-            .map(|id| format!(r#"{{"t":"DIV","c":[{}]}}"#, id + 1))
-            .collect();
+    fn closest_keeps_its_answer_for_each_element_on_the_way() {
+        let d = snap(&chain(500));
+        assert_eq!(d.closest(500, "html").unwrap(), Some(1));
+        assert_eq!(d.closest_cache.borrow()["html"].len(), 500);
+    }
+
+    /// `depth` elements, each in the one before: HTML, DIVs and a P with the text `end`.
+    fn chain(depth: u32) -> String {
+        let mut els = vec![r#"{"t":"HTML","c":[2]}"#.to_string()];
+        els.extend((2..depth).map(|id| format!(r#"{{"t":"DIV","c":[{}]}}"#, id + 1)));
         els.push(r#"{"t":"P","c":["end"],"dl":[[0,0,10,10]]}"#.to_string());
-        let json = format!(
-            r#"{{"documentElement":1,"textLines":true,"els":[{}]}}"#,
-            els.join(",")
-        );
-        on_small_stack(move || {
+        format!(r#"{{"documentElement":1,"textLines":true,"els":[{}]}}"#, els.join(","))
+    }
+
+    #[test]
+    fn a_tree_deeper_than_the_limit_is_cut() {
+        let max = MAX_DEPTH as ElId;
+        let way_up = |d: &SnapshotDom, el| std::iter::successors(Some(el), |&c| d.parent(c)).count();
+        let whole = snap(&chain(max));
+        assert_eq!(way_up(&whole, max), MAX_DEPTH);
+        assert_eq!(whole.text_content(1), "end");
+        // This one recurses in the `selectors` library, once for each level.
+        assert_eq!(whole.query_all(None, "div:has(p)").unwrap().len(), MAX_DEPTH - 2);
+        // Two cuts, and the elements of the last piece are met before what is above them: `els` is turned round.
+        let deep = 2 * max + 10;
+        for json in [chain(deep), {
+            let els: Vec<String> = (1..=deep).map(|id| if id == 1 { r#"{"t":"P"}"#.to_string() } else { format!(r#"{{"t":"DIV","c":[{}]}}"#, id - 1) }).collect();
+            format!(r#"{{"documentElement":{deep},"els":[{}]}}"#, els.join(","))
+        }] {
             let d = snap(&json);
+            assert_eq!((1..=deep).map(|el| way_up(&d, el)).max(), Some(MAX_DEPTH));
+            assert_eq!((1..=deep).filter(|&el| d.parent(el).is_none()).count(), 3);
+            assert_eq!(d.query_all(None, "*").unwrap().len(), MAX_DEPTH);
+            assert!(d.query_all(None, "p").unwrap().is_empty(), "below the cut");
+            let mut twice = d.snap.clone();
+            twice.finish();
+            assert_eq!(format!("{:?}", twice.els), format!("{:?}", d.snap.els));
+        }
+    }
+
+    /// The deepest tree there is after the cut is walked on a small stack.
+    /// The walk runs in a child process, so one that needs too much of it
+    /// overflows the child's stack and fails this test, not the test binary.
+    #[test]
+    fn the_deepest_tree_is_walked_on_a_small_stack() {
+        run_in_child("the_deepest_tree_is_walked_on_a_small_stack_in_child");
+    }
+
+    #[test]
+    #[ignore = "run by the_deepest_tree_is_walked_on_a_small_stack, in a child process"]
+    fn the_deepest_tree_is_walked_on_a_small_stack_in_child() {
+        if std::env::var_os(IN_CHILD).is_none() {
+            return;
+        }
+        const DEPTH: u32 = MAX_DEPTH as u32;
+        on_small_stack(|| {
+            let d = snap(&chain(DEPTH));
             assert_eq!(d.query_all(None, "*").unwrap().len(), DEPTH as usize);
             assert_eq!(d.query_one(None, "p").unwrap(), Some(DEPTH));
             assert_eq!(d.text_content(1), "end");
@@ -1629,5 +1771,6 @@ mod tests {
             assert_eq!(d.closest(DEPTH, ":root").unwrap(), Some(1));
             assert!(d.contains(1, DEPTH));
         });
+        println!("{WALKED}");
     }
 }

@@ -85,6 +85,12 @@ mod tests {
         }
     }
 
+    /// Set for the child process. Without it such a test does nothing: with `--include-ignored` it would run in the test binary, and
+    /// an overflow would end the whole run (impeccable#64).
+    const IN_CHILD: &str = "IMPECCABLE_TEST_IN_CHILD";
+    /// What such a test prints once it has walked. A pass alone does not say that it did.
+    const WALKED: &str = "walked in the child process";
+
     /// Runs the `#[ignore]`d test `name` of this module in a child process
     /// of this test binary, and fails unless it passed there. A stack
     /// overflow aborts the process it happens in: in the child it fails this
@@ -94,14 +100,15 @@ mod tests {
         let test = format!("{module}::{name}");
         let exe = std::env::current_exe().expect("the test binary");
         let out = std::process::Command::new(exe)
-            .args([test.as_str(), "--exact", "--ignored", "--test-threads=1"])
+            .args([test.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+            .env(IN_CHILD, "1")
             .output()
             .expect("run the test binary");
         let stdout = String::from_utf8_lossy(&out.stdout);
         // "1 passed", not just a zero exit: a name that matched no test
         // would exit 0 having run nothing.
         assert!(
-            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            out.status.success() && stdout.contains("test result: ok. 1 passed;") && stdout.contains(WALKED),
             "{test} in a child process: {}\n{stdout}{}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
@@ -125,6 +132,9 @@ mod tests {
     #[test]
     #[ignore = "run by hidden_text_measure_walks_a_deep_tree_without_recursion, in a child process"]
     fn hidden_text_measure_walks_a_deep_tree_without_recursion_in_child() {
+        if std::env::var_os(IN_CHILD).is_none() {
+            return;
+        }
         const DEPTH: u32 = 1_000;
         const STACK: usize = 128 * 1024;
         let mut els = vec![
@@ -147,5 +157,6 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("walk finished");
+        println!("{WALKED}");
     }
 }

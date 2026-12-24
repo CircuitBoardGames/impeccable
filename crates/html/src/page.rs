@@ -207,12 +207,17 @@ pub fn is_card_like(el: &StaticElement<'_>) -> bool {
 pub fn check_page_layout(doc: &StaticDocument) -> Vec<RuleHit> {
     let mut findings = Vec::new();
     let all = doc.query_selector_all("*");
+    // Each element is asked once, not once for each one below it: a page can be nested thousands deep (impeccable#58).
+    let cards: HashSet<ego_tree::NodeId> = all.iter().filter(|el| is_card_like(el)).map(|el| el.id()).collect();
+    // The elements in a card. A parent comes before what is in it.
+    let mut in_a_card: HashSet<ego_tree::NodeId> = HashSet::new();
     let mut flagged: Vec<StaticElement<'_>> = Vec::new();
     for el in &all {
-        if !is_card_like(el) {
+        if !el.parent_element().is_some_and(|p| cards.contains(&p.id()) || in_a_card.contains(&p.id())) {
             continue;
         }
-        if flagged.contains(el) {
+        in_a_card.insert(el.id());
+        if !cards.contains(&el.id()) {
             continue;
         }
         let tag = el.tag_lower();
@@ -230,20 +235,17 @@ pub fn check_page_layout(doc: &StaticDocument) -> Vec<RuleHit> {
         if OVERLAY_CLASS_RE.is_match(cls) {
             continue;
         }
+        flagged.push(*el);
+    }
+    let mut above_a_flagged: HashSet<ego_tree::NodeId> = HashSet::new();
+    for el in &flagged {
         let mut parent = el.parent_element();
-        while let Some(p) = parent {
-            if is_card_like(&p) {
-                flagged.push(*el);
-                break;
-            }
+        while let Some(p) = parent.filter(|p| above_a_flagged.insert(p.id())) {
             parent = p.parent_element();
         }
     }
     for el in &flagged {
-        let is_ancestor_of_flagged = flagged
-            .iter()
-            .any(|other| other != el && el.contains(other));
-        if !is_ancestor_of_flagged {
+        if !above_a_flagged.contains(&el.id()) {
             findings.push(RuleHit::new(
                 "nested-cards",
                 format!("Card inside card ({})", el.tag_lower()),

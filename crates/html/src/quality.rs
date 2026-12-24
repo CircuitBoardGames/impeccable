@@ -5,7 +5,7 @@
 //! ported; the browser-only rules (line-length, the rect-gated
 //! cramped-padding, body-text-viewport-edge) never fire here.
 
-use crate::background::{sv, sv_opt};
+use crate::background::{colored_ancestor, resolve_font_size_px, sv, sv_opt};
 use crate::cascade::StyleValues;
 use crate::dom::{ChildNode, StaticElement};
 use impeccable_core::checks::measures::{
@@ -44,53 +44,13 @@ pub fn pf0(s: &str) -> f64 {
     }
 }
 
-/// JS: checks.mjs#resolveFontSizePx(el, win)
-pub fn resolve_font_size_px(el: &StaticElement<'_>) -> f64 {
-    let mut chain: Vec<String> = Vec::new();
-    let mut cur = Some(*el);
-    while let Some(e) = cur {
-        chain.push(sv(e.style(), "fontSize").to_string());
-        cur = e.parent_element();
-    }
-    let mut px = 16.0;
-    for v in chain.iter().rev() {
-        if v.is_empty() || v == "inherit" {
-            continue;
-        }
-        let num = parse_float(v);
-        if num.is_nan() {
-            continue;
-        }
-        if v.ends_with("px") {
-            px = num;
-        } else if v.ends_with("rem") {
-            px = num * 16.0;
-        } else if v.ends_with("em") {
-            px *= num;
-        } else if v.ends_with('%') {
-            px *= num / 100.0;
-        } else {
-            px = num;
-        }
-    }
-    px
-}
-
 /// JS: checks.mjs#hasVisibleBackgroundBoundary(style, el, win)
 pub fn has_visible_background_boundary(style: &StyleValues, el: &StaticElement<'_>) -> bool {
     let bg = sv(style, "backgroundColor");
     if css_color_is_transparent(Some(bg)) {
         return false;
     }
-    let mut parent = el.parent_element();
-    while let Some(p) = parent {
-        let parent_bg = sv(p.style(), "backgroundColor");
-        if !css_color_is_transparent(Some(parent_bg)) {
-            return !colors_nearly_match(Some(bg), Some(parent_bg));
-        }
-        parent = p.parent_element();
-    }
-    true
+    colored_ancestor(el).is_none_or(|above| !colors_nearly_match(Some(bg), Some(sv(above.style(), "backgroundColor"))))
 }
 
 /// JS: checks.mjs#isVisuallyHidden(el, style)

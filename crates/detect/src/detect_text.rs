@@ -1584,6 +1584,19 @@ mod tests {
         assert_eq!(strip_css_comments("a /* é */ b"), "a         b");
     }
 
+    /// impeccable#56 took the line of a block for 1 or more, and the two that are taken from it for an underflow. It is 2 or more.
+    #[test]
+    fn a_style_block_at_the_start_has_the_right_lines() {
+        let block = "<style>\n.card { box-shadow: inset 4px 0 0 red; }\n</style>\n<div class=\"card\">x</div>\n";
+        for before in ["", "\n\n"] {
+            let src = format!("{before}{block}");
+            assert_eq!(extract_style_blocks(&src, ".svelte")[0].start_line, before.len() + 2);
+            let found = detect_text(&src, "/x/a.svelte", &TextOptions { inline_ignores: true, ..Default::default() });
+            let lines: Vec<f64> = found.iter().filter(|f| f.antipattern == "side-tab").map(|f| f.line).collect();
+            assert_eq!(lines, [before.len() as f64 + 2.0], "{found:?}");
+        }
+    }
+
     #[test]
     fn css_in_js() {
         let src = "const A = styled.div`\n  border-left: 4px solid red;\n`;\n";

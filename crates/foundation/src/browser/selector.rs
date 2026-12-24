@@ -433,7 +433,7 @@ impl Selector {
     /// Whether `el` matches any selector in the list. `scope` is the
     /// element `:scope` refers to (the `el.querySelectorAll` root), if any;
     /// with `None`, `:scope` is the document root.
-    pub fn matches(&self, snap: &Snapshot, el: u32, scope: Option<u32>) -> bool {
+    pub(crate) fn matches(&self, snap: &Snapshot, el: u32, scope: Option<u32>) -> bool {
         let mut caches = SelectorCaches::default();
         let quirks = if snap.quirks {
             QuirksMode::Quirks
