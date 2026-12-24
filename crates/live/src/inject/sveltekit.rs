@@ -20,7 +20,8 @@ pub const SVELTE_ROOT_IMPORT: &str =
     "import ImpeccableLiveRoot from '$lib/impeccable/ImpeccableLiveRoot.svelte';";
 
 static SVELTE_ROOT_IMPORT_LINE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?m)^[ \t]*import ImpeccableLiveRoot from '\$lib/impeccable/ImpeccableLiveRoot\.svelte(?:\?[^']*)?';[ \t]*\r?\n?").unwrap()
+    // A formatter writes other quotes, or no semicolon.
+    Regex::new(r#"(?m)^[ \t]*import ImpeccableLiveRoot from ['"]\$lib/impeccable/ImpeccableLiveRoot\.svelte(?:\?[^'"]*)?['"];?[ \t]*\r?\n?"#).unwrap()
 });
 
 /// JS: svelteRootImportLine(rev)

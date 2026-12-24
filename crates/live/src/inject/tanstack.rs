@@ -147,13 +147,13 @@ pub fn remove_tanstack_live_adapter(cwd: &str, project: &TanStackProject) -> Val
 static SCRIPTS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<Scripts\b").unwrap());
 static IMPORT_LINE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^import\b[^\n]*\n").unwrap());
 static MANAGED_IMPORT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?m)^import ImpeccableLiveRoot from '[^']*';[ \t]*\r?\n").unwrap());
+    Lazy::new(|| Regex::new(r#"(?m)^import ImpeccableLiveRoot from ['"][^'"]*['"];?[ \t]*\r?\n"#).unwrap());
 
 /// JS: patchTanStackRoot(content, componentImport)
 pub fn patch_tanstack_root(content: &str, component_import: &str) -> String {
     let mut out = content.to_string();
     let import_statement = format!("import ImpeccableLiveRoot from '{}';", component_import);
-    if !out.contains(&import_statement) {
+    if !MANAGED_IMPORT_RE.is_match(&out) {
         out = insert_after_last_import(&out, &import_statement);
     }
     if !out.contains(TANSTACK_MARKER_OPEN) {

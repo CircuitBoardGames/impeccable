@@ -1814,15 +1814,26 @@ fn a_committed_journal_touches_only_what_live_mode_wrote() {
         assert_eq!((&answer["adapter"], &answer["healed"]), (&json!(null), &json!(expected)), "{adapter}: {answer}");
         assert!(made.iter().all(|file| !p.app(file).parent().unwrap().exists()), "{adapter}: an empty folder stays");
     }
-    // And the tag, from a page that the config no longer names.
-    let p = Project::html("journal-own-tag");
-    let before = page(&p);
-    put(&p.app("b.html"), &before);
-    assert_eq!(p.json(&["live-inject", "--port", "8400"])["ok"], json!(true));
-    put(&p.app(".impeccable/live/config.json"), r#"{"files":["b.html"],"insertBefore":"</body>","commentSyntax":"html"}"#);
-    let answer = p.json(&["live-inject", "--port", "8400"]);
-    assert_eq!(answer["healed"], json!([{ "path": "index.html", "action": "unpatched" }]), "{answer}");
-    assert_eq!(page(&p), before);
+    // And the tag, from a page that the config no longer names: with a token, as `live` has it, and in each form.
+    for (n, (file, syntax)) in [("index.html", "html"), ("src/Page.tsx", "jsx"), ("src/Page.astro", "html")].into_iter().enumerate() {
+        let p = Project::html(&format!("journal-own-tag-{n}"));
+        let before = page(&p);
+        put(&p.app("b.html"), &before);
+        put(&p.app(file), &before);
+        let config = |file: &str, syntax: &str| {
+            let config = json!({ "files": [file], "insertBefore": "</body>", "commentSyntax": syntax });
+            put(&p.app(".impeccable/live/config.json"), &config.to_string());
+        };
+        config(file, syntax);
+        assert_eq!(p.json(&["live-inject", "--port", "8400", "--token", "a-b_c"])["ok"], json!(true));
+        let tagged = std::fs::read_to_string(p.app(file)).unwrap();
+        assert!(tagged.contains("/live.js?token=a-b_c\"></script>"), "{tagged}");
+        assert_eq!((tagged.contains("{/* impeccable-live-start */}"), tagged.contains("is:inline")), (syntax == "jsx", file.ends_with("astro")), "{tagged}");
+        config("b.html", "html");
+        let answer = p.json(&["live-inject", "--port", "8400"]);
+        assert_eq!(answer["healed"], json!([{ "path": file, "action": "unpatched" }]), "{answer}");
+        assert_eq!(std::fs::read_to_string(p.app(file)).unwrap(), before);
+    }
 }
 
 /// impeccable#119: an adapter neither overwrites nor deletes a component of the user's own that has the name of live mode's.
@@ -1872,6 +1883,15 @@ fn an_adapter_leaves_a_component_of_the_users_own() {
         assert_eq!(p.json(remove)["ok"], json!(true), "control: {name}");
         assert!(!p.app(component).exists(), "control: {name}");
         if name != "sveltekit" {
+            for (from, to) in [("'", "\""), (";\n", "\n")] {
+                put(&p.app(patched), "import { Scripts } from 'x';\nexport const Root = () => <body><Scripts /></body>;\n");
+                assert_eq!(p.json(insert)["ok"], json!(true));
+                put(&p.app(patched), &read(patched).replace(from, to));
+                assert_eq!(p.json(insert)["ok"], json!(true));
+                assert_eq!(read(patched).matches("import ImpeccableLiveRoot").count(), 1, "{}", read(patched));
+                assert_eq!(p.json(remove)["ok"], json!(true));
+                assert!(!read(patched).contains("mpeccable"), "{}", read(patched));
+            }
             continue;
         }
         // A layout without live mode's code is not tidied up.
@@ -1880,10 +1900,14 @@ fn an_adapter_leaves_a_component_of_the_users_own() {
         assert_eq!(p.json(remove)["results"][0]["removed"], json!(false));
         assert_eq!(read(patched), plain);
         // An editor has saved the block with other line ends, or a formatter has moved it.
-        for (from, to) in [("\n", "\r\n"), ("<ImpeccableLiveRoot />", "  <ImpeccableLiveRoot />")] {
+        for (from, to) in [("\n", "\r\n"), ("<ImpeccableLiveRoot />", "  <ImpeccableLiveRoot />"), ("'", "\""), (";\n", "\n")] {
             put(&p.app(patched), "<slot />\n");
             assert_eq!(p.json(insert)["ok"], json!(true));
+            assert!(read(patched).contains(from), "control: {from:?}");
             put(&p.app(patched), &read(patched).replace(from, to));
+            // A second insert takes that import for its own.
+            assert_eq!(p.json(insert)["ok"], json!(true));
+            assert_eq!(read(patched).matches("import ImpeccableLiveRoot").count(), 1, "{}", read(patched));
             assert_eq!(p.json(remove)["ok"], json!(true));
             assert!(!read(patched).contains("mpeccable"), "{}", read(patched));
         }
