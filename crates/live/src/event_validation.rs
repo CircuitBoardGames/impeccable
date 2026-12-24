@@ -26,6 +26,10 @@ pub fn param_values_fault(values: &Value) -> Option<&'static str> {
             && text.chars().count() <= 200
             && !text.contains(['<', '>', '{', '}', '[', ']', ';', '"', '\'', '`', '\\', '@'])
             && !["*/", "/*", "//"].iter().any(|mark| text.contains(mark))
+            // Beside it, the variant's own styles can hold the other half of such a mark.
+            && !text.starts_with(['/', '*'])
+            && !text.ends_with(['/', '*'])
+            && !text.to_ascii_lowercase().contains("url(")
             && !text.contains(char::is_control)
     };
     let fits = |value: &Value| match value {
@@ -34,7 +38,7 @@ pub fn param_values_fault(values: &Value) -> Option<&'static str> {
         _ => true,
     };
     let all = values.iter().all(|(id, value)| plain(id) && fits(value));
-    (!all).then_some("can hold only numbers, booleans and short CSS values without < > { } [ ] ; @ \\ quotes, comments or an open bracket")
+    (!all).then_some("can hold only numbers, booleans and short CSS values without < > { } [ ] ; @ \\ quotes, url(), comments, an open bracket, or a / or * at an end")
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -468,10 +472,10 @@ mod tests {
 
     #[test]
     fn a_knob_holds_nothing_that_ends_a_comment_or_a_style() {
-        for good in [json!({}), json!({ "lead": 1.8, "italic": false, "none": null, "density": "snug", "ease": "cubic-bezier(.2, 0, 0, 1)", "hue": "#fff" })] {
+        for good in [json!({}), json!({ "lead": 1.8, "italic": false, "none": null, "density": "snug", "ease": "cubic-bezier(.2, 0, 0, 1)", "hue": "#fff", "ratio": "16/9", "size": "calc(100% - 2 * 1rem)" })] {
             assert_eq!(param_values_fault(&good), None, "{good}");
         }
-        for text in ["a--><script>x</script>", "a*/b", "a*/}", "/*", "red}", "{x", "red;top:0", "</style", "a\nb", "url(", "a)(", "\"a", "it's", "`", "a\\", "[a", "a]", "@php", "url(//host/x)", "a".repeat(201).as_str()] {
+        for text in ["a--><script>x</script>", "a*/b", "a*/}", "/*", "red}", "{x", "red;top:0", "</style", "a\nb", "url(", "a)(", "\"a", "it's", "`", "a\\", "[a", "a]", "@php", "url(//host/x)", "URL(a)", "1px/", "/1", "2*", "*2", "a".repeat(201).as_str()] {
             assert!(param_values_fault(&json!({ "x": text })).is_some(), "{text}");
             assert!(param_values_fault(&json!({ text: 1 })).is_some(), "{text} as a name");
         }

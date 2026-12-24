@@ -263,9 +263,10 @@ pub fn leads_out(file: &str, cwd: &str, env: &crate::util::Env) -> bool {
     use std::path::{Path, PathBuf};
     let named = jsp::resolve(cwd, &[file]);
     let workspace = |root: &Path| impeccable_context::context::find_monorepo_root(root.to_str()?, env).map(PathBuf::from);
-    let around = |root: &Path| repo_of(root).or_else(|| workspace(root)).unwrap_or_else(|| root.to_path_buf());
+    // Each of them: a `.git` that is a link to nothing ends the repository here, and not the search for a `DESIGN.md`.
+    let around = |root: &Path| [repo_of(root), workspace(root), Some(root.to_path_buf())].into_iter().flatten().any(|at| Path::new(&named).starts_with(at));
     let real_cwd = std::fs::canonicalize(cwd).ok();
-    let inside = [real_cwd.as_deref(), Some(Path::new(cwd))].into_iter().flatten().any(|root| Path::new(&named).starts_with(around(root)));
+    let inside = [real_cwd.as_deref(), Some(Path::new(cwd))].into_iter().flatten().any(around);
     if !inside {
         return false;
     }

@@ -1503,6 +1503,13 @@ fn a_link_in_a_workspace_without_a_repository_shows_no_file_of_the_users() {
         symlink(p.home().join("notes.md"), &design).unwrap();
         assert!(raw().starts_with("HTTP/1.1 404"), "{design:?} {}", raw());
     }
+    // An archive can hold a `.git` that leads nowhere. The search for the file goes on past it, to the root of the workspace.
+    std::fs::remove_file(p.app("DESIGN.md")).unwrap();
+    symlink("nowhere", p.app(".git")).unwrap();
+    assert!(raw().starts_with("HTTP/1.1 404"), "{}", raw());
+    std::fs::remove_file(p.tmp.join("DESIGN.md")).unwrap();
+    symlink(p.tmp.join("brand/look.md"), p.tmp.join("DESIGN.md")).unwrap();
+    assert!(raw().ends_with("# Around\n"), "control: {}", raw());
 }
 
 /// impeccable#92: without `--token`, the tag was given the token of the record that a committed link led to, another project's.
