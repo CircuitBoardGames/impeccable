@@ -210,6 +210,27 @@ pub fn describe_inject_artifacts(
         .collect()
 }
 
+/// impeccable#119: what is in a file that live mode makes, by the name it gives that file. A checkout can commit the journal,
+/// so neither the name nor the marker is taken from a record of it.
+pub fn own_file_marker(name: &str) -> Option<&'static str> {
+    match name {
+        "ImpeccableLiveRoot.svelte" => Some(sveltekit::SVELTE_COMPONENT_MARKER),
+        "ImpeccableLiveRoot.tsx" | "ImpeccableLiveRoot.jsx" => Some(tanstack::TANSTACK_COMPONENT_MARKER),
+        nuxt::NUXT_PLUGIN_NAME => Some(nuxt::NUXT_PLUGIN_MARKER),
+        _ => None,
+    }
+}
+
+/// impeccable#119: what is in a file that live mode patched, one of them.
+pub fn patch_markers(patch: &str) -> &'static [&'static str] {
+    match patch {
+        TAG_PATCH_KIND => &tag_strategy::TAG_PATCH_MARKERS,
+        "sveltekit-layout" => &[sveltekit::SVELTE_LAYOUT_MARKER_OPEN],
+        "tanstack-root" => &[tanstack::TANSTACK_MARKER_OPEN],
+        _ => &[],
+    }
+}
+
 /// JS: PATCH_UNDOERS[patch]
 pub fn undo_patch(patch: &str, content: &str) -> Option<String> {
     match patch {

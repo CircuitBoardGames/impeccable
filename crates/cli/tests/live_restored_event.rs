@@ -1358,7 +1358,8 @@ fn a_committed_config_names_no_page_outside_the_project() {
     }
     put(&p.app("mine.html"), &tagged);
     put(&p.app(".impeccable/live/inject-journal.json"), &journal("mine.html"));
-    assert_eq!(p.json(&["live-inject", "--remove"])["healed"][0]["action"], json!("removed"), "control: a file of the project");
+    let healed = &p.json(&["live-inject", "--remove"])["healed"];
+    assert_eq!(healed, &json!([{ "path": "mine.html", "action": "unpatched" }]), "control: a page of the project loses the tag and stays");
     // What the start of live mode tells the agent. A page that only the journal knows is still named at the end.
     put(&p.app(".impeccable/live/inject-journal.json"), &journal("linked/old.html"));
     p.start();
@@ -1714,6 +1715,154 @@ fn the_ignore_block_is_not_written_out_of_the_project() {
     assert!(std::fs::symlink_metadata(&at).unwrap().is_file());
 }
 
+/// impeccable#119: a checkout can commit the inject journal. It chose the file and the marker, and the start of live mode
+/// deleted an untracked file of the project or wrote it back changed.
+#[test]
+fn a_committed_journal_touches_only_what_live_mode_wrote() {
+    let tag = "<!-- impeccable-live-start -->\n<script src=\"http://localhost:8400/live.js\"></script>\n<!-- impeccable-live-end -->\n";
+    let env = b"KEY=1\n\n\n\nimport ImpeccableLiveRoot from 'x';\n".to_vec();
+    let database = [b"SQLite\xff\xfe\x00".to_vec(), tag.as_bytes().to_vec()].concat();
+    let own = b"<p>impeccable, by hand</p>\n".to_vec();
+    let created = |path: &str, marker: &str| json!({ "kind": "created", "path": path, "marker": marker, "pruneTo": "." });
+    let patched = |path: &str, patch: &str| json!({ "kind": "patched", "path": path, "patch": patch });
+    let marked = |path: &str, patch: &str, marker: &str| json!({ "kind": "patched", "path": path, "patch": patch, "markers": [marker] });
+    let cases = [
+        (".env", &env, created(".env", "=")),
+        (".env", &env, patched(".env", "sveltekit-layout")),
+        (".env", &env, patched(".env", "tanstack-root")),
+        (".env", &env, marked(".env", "sveltekit-layout", "KEY")),
+        (".env", &env, marked(".env", "tanstack-root", "KEY")),
+        ("prisma/dev.db", &database, patched("prisma/dev.db", "live-tag")),
+        ("prisma/dev.db", &database, created("prisma/dev.db", "SQLite")),
+        // A page of the repository around the app may have the tag, so its records reach there.
+        ("../beside/dev.db", &database, patched("../beside/dev.db", "live-tag")),
+        // A file with the marker, and one with the name, are not live mode's own by that alone.
+        ("src/notes.svelte", &b"impeccable-live-root\n".to_vec(), created("src/notes.svelte", "impeccable-live-root")),
+        ("src/ImpeccableLiveRoot.svelte", &own, created("src/ImpeccableLiveRoot.svelte", "impeccable")),
+        ("src/ImpeccableLiveRoot.tsx", &own, created("src/ImpeccableLiveRoot.tsx", "impeccable")),
+        ("plugins/impeccable-live.client.ts", &own, created("plugins/impeccable-live.client.ts", "impeccable")),
+    ];
+    let page = |p: &Project| std::fs::read_to_string(p.app("index.html")).unwrap();
+    let journal = ".impeccable/live/inject-journal.json";
+    for (n, (file, content, record)) in cases.iter().enumerate() {
+        let mut p = Project::html(&format!("journal-{n}"));
+        std::fs::rename(p.app(".git"), p.tmp.join(".git")).unwrap();
+        std::fs::create_dir_all(p.app(file).parent().unwrap()).unwrap();
+        std::fs::write(p.app(file), content).unwrap();
+        let commit = || put(&p.app(journal), &json!({ "version": 1, "artifacts": [record] }).to_string());
+        for args in [&["live-inject", "--port", "8400"][..], &["live-inject", "--remove"]] {
+            commit();
+            let answer = p.json(args);
+            assert!(answer["ok"] == json!(true) && answer["healed"].is_null(), "{record}: {answer}");
+            assert_eq!(&std::fs::read(p.app(file)).unwrap(), *content, "{record}");
+        }
+        // The start of live mode, with no click.
+        if n == 0 {
+            commit();
+            p.start();
+            p.json(&["live", "--allow-missing-context"]);
+            assert!(page(&p).contains("impeccable-live-start"), "control: live mode has run its insert");
+            assert_eq!(&std::fs::read(p.app(file)).unwrap(), *content, "{record}");
+        }
+    }
+    // Control: the journal that live mode wrote takes out all that it wrote, once the project is of another kind.
+    type Kind<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
+    let kinds: [Kind; 4] = [
+        ("sveltekit", &[
+            ("svelte.config.js", "export default {};\n"),
+            ("src/routes/+layout.svelte", "<script>\n  let a;\n</script>\n\n<slot />\n"),
+            ("src/app.html", "<html><head>%sveltekit.head%</head><body>%sveltekit.body%</body></html>\n"),
+        ], &["src/lib/impeccable/ImpeccableLiveRoot.svelte"], "src/routes/+layout.svelte"),
+        ("nuxt", &[("nuxt.config.ts", "export default defineNuxtConfig({});\n")], &["plugins/impeccable-live.client.ts"], ""),
+        ("tanstack-start", &[
+            ("src/routes/__root.tsx", "import { Scripts } from 'x';\nexport const Root = () => <body><Scripts /></body>;\n"),
+            ("package.json", r#"{"dependencies":{"@tanstack/react-start":"1.0.0"}}"#),
+        ], &["src/impeccable/ImpeccableLiveRoot.tsx"], "src/routes/__root.tsx"),
+        ("tanstack-start", &[
+            ("src/routes/__root.jsx", "import { Scripts } from 'x';\nexport const Root = () => <body><Scripts /></body>;\n"),
+            ("package.json", r#"{"dependencies":{"@tanstack/react-start":"1.0.0"}}"#),
+        ], &["src/impeccable/ImpeccableLiveRoot.jsx"], "src/routes/__root.jsx"),
+    ];
+    for (n, (adapter, files, made, patched)) in kinds.into_iter().enumerate() {
+        let p = Project::html(&format!("journal-own-{n}"));
+        for (file, content) in files {
+            put(&p.app(file), content);
+        }
+        let first = p.json(&["live-inject", "--port", "8400"]);
+        assert!(first["ok"] == json!(true) && first["adapter"] == json!(adapter), "{first}");
+        assert!(made.iter().all(|file| p.app(file).exists()), "{first}");
+        // The last file is what makes it a project of that kind.
+        std::fs::remove_file(p.app(files.last().unwrap().0)).unwrap();
+        let answer = p.json(&["live-inject", "--port", "8400"]);
+        let mut expected: Vec<Value> = made.iter().map(|file| json!({ "path": file, "action": "removed" })).collect();
+        if !patched.is_empty() {
+            expected.push(json!({ "path": patched, "action": "unpatched" }));
+            let before = files.iter().find(|(file, _)| *file == patched).unwrap().1;
+            assert_eq!(std::fs::read_to_string(p.app(patched)).unwrap(), before, "{adapter}");
+        }
+        assert_eq!((&answer["adapter"], &answer["healed"]), (&json!(null), &json!(expected)), "{adapter}: {answer}");
+        assert!(made.iter().all(|file| !p.app(file).parent().unwrap().exists()), "{adapter}: an empty folder stays");
+    }
+    // And the tag, from a page that the config no longer names.
+    let p = Project::html("journal-own-tag");
+    let before = page(&p);
+    put(&p.app("b.html"), &before);
+    assert_eq!(p.json(&["live-inject", "--port", "8400"])["ok"], json!(true));
+    put(&p.app(".impeccable/live/config.json"), r#"{"files":["b.html"],"insertBefore":"</body>","commentSyntax":"html"}"#);
+    let answer = p.json(&["live-inject", "--port", "8400"]);
+    assert_eq!(answer["healed"], json!([{ "path": "index.html", "action": "unpatched" }]), "{answer}");
+    assert_eq!(page(&p), before);
+}
+
+/// impeccable#119: an adapter neither overwrites nor deletes a component of the user's own that has the name of live mode's.
+#[test]
+fn an_adapter_leaves_a_component_of_the_users_own() {
+    let import = "import ImpeccableLiveRoot from '$lib/impeccable/ImpeccableLiveRoot.svelte';";
+    let layout = format!("<script>\n  {import}\n</script>\n\n\n\n<ImpeccableLiveRoot />\n<slot />\n");
+    let route = "import ImpeccableLiveRoot from '../impeccable/ImpeccableLiveRoot';\nexport const Root = () => <body><ImpeccableLiveRoot /></body>;\n";
+    let svelte = [
+        ("src/app.html", "<html><head>%sveltekit.head%</head><body>%sveltekit.body%</body></html>\n"),
+        ("svelte.config.js", "export default {};\n"),
+    ];
+    let tanstack = [("package.json", r#"{"dependencies":{"@tanstack/react-start":"1.0.0"}}"#)];
+    let kinds = [
+        ("sveltekit", &svelte[..], "src/routes/+layout.svelte", layout.as_str(), "src/lib/impeccable/ImpeccableLiveRoot.svelte", "sveltekit_component_conflict"),
+        ("tanstack", &tanstack[..], "src/routes/__root.tsx", route, "src/impeccable/ImpeccableLiveRoot.tsx", "tanstack_component_conflict"),
+    ];
+    for (name, files, patched, before, component, error) in kinds {
+        let p = Project::new(&format!("own-component-{name}"));
+        for (file, content) in files {
+            put(&p.app(file), content);
+        }
+        let read = |file: &str| std::fs::read_to_string(p.app(file)).unwrap();
+        let conflict = |args: &[&str]| {
+            let answer = p.json(args);
+            let result = &answer["results"][0];
+            assert_eq!((&answer["ok"], &result["error"], &result["file"]), (&json!(false), &json!(error), &json!(component)), "{answer}");
+            assert_eq!(read(component), "mine\n", "{answer}");
+            result["removed"].clone()
+        };
+        let (insert, remove) = (&["live-inject", "--port", "8400"][..], &["live-inject", "--remove"][..]);
+        put(&p.app(patched), before);
+        put(&p.app(component), "mine\n");
+        conflict(insert);
+        assert_eq!(conflict(remove), json!(false));
+        assert_eq!(read(patched), before, "{name}: the import is the user's own");
+        // Live mode's code still leaves a file that has it, when the user has put a component of their own in the place.
+        std::fs::remove_file(p.app(component)).unwrap();
+        assert_eq!(p.json(insert)["ok"], json!(true), "control: {name}");
+        assert!(read(patched).contains("impeccable-live-"), "control: {name}");
+        put(&p.app(component), "mine\n");
+        assert_eq!(conflict(remove), json!(true));
+        assert!(!read(patched).contains("impeccable-live-"), "{name}");
+        // And its own component is deleted as before.
+        std::fs::remove_file(p.app(component)).unwrap();
+        assert_eq!(p.json(insert)["ok"], json!(true), "control: {name}");
+        assert_eq!(p.json(remove)["ok"], json!(true), "control: {name}");
+        assert!(!p.app(component).exists(), "control: {name}");
+    }
+}
+
 /// impeccable#112: a framework adapter writes to fixed paths, and a checkout can commit a link there.
 #[test]
 fn an_adapter_touches_no_file_outside_the_project() {
@@ -1794,17 +1943,21 @@ fn an_adapter_touches_no_file_outside_the_project() {
             }
         }
     }
-    // A committed journal has the ordinary layout deleted by another name. The next one that SvelteKit would take is a link out.
+    // A committed journal has what is at the ordinary layout deleted: a folder with nothing in it but a file of live mode's
+    // name. The next layout that SvelteKit would take is a link out.
     let p = Project::new("adapter-second-look");
     sveltekit(&p);
+    std::fs::remove_file(p.app(layout)).unwrap();
+    let inside = format!("{layout}/ImpeccableLiveRoot.svelte");
+    put(&p.app(&inside), "<!-- impeccable-live-root -->\n");
     put(&p.tmp.join("other/layout.svelte"), "<slot />\n");
     std::fs::create_dir_all(p.app("src/routes/(app)")).unwrap();
     std::os::unix::fs::symlink(p.tmp.join("other/layout.svelte"), p.app("src/routes/(app)/+layout.svelte")).unwrap();
-    std::os::unix::fs::symlink("src", p.app("alias")).unwrap();
-    let record = json!({ "kind": "created", "path": "alias/routes/+layout.svelte", "marker": "<slot" });
+    let record = json!({ "kind": "created", "path": inside, "marker": "impeccable-live-root", "pruneTo": "src" });
     put(&p.app(".impeccable/live/inject-journal.json"), &json!({ "version": 1, "artifacts": [record] }).to_string());
     let answer = p.json(&["live-inject", "--port", "8400"]);
-    assert_eq!(answer["healed"][0]["action"], json!("removed"), "without this the case shows nothing (impeccable#119): {answer}");
+    assert_eq!(answer["healed"][0]["action"], json!("removed"), "without this the case shows nothing: {answer}");
+    assert!(std::fs::symlink_metadata(p.app(layout)).unwrap().is_file(), "the layout that was checked is the one that is written");
     assert_eq!(std::fs::read_to_string(p.tmp.join("other/layout.svelte")).unwrap(), "<slot />\n");
     // A file that is patched is read as text and written back: no database, by a link or not, and no file of another kind.
     let blob = b"SQLite\xff\xfe\x00".to_vec();

@@ -3,9 +3,9 @@
 //! inject or `--remove` can heal orphans left by a session that never
 //! stopped.
 
-use crate::inject::undo_patch;
+use crate::inject::{own_file_marker, patch_markers, undo_patch};
 use crate::util::{
-    dir_entry_count, inside_project, iso_now, json_pretty, jsp, read_json, safe_read, write_file,
+    dir_entry_count, inside_project, iso_now, json_pretty, jsp, read_json, write_file,
     write_state_file,
 };
 use serde_json::{json, Map, Value};
@@ -110,18 +110,18 @@ fn heal_artifact(cwd: &str, artifact: &Value) -> Option<HealOutcome> {
             action: "refused_outside_project",
         });
     }
-    let content = safe_read(&abs)?;
+    let disowned = |path| Some(HealOutcome { path, action: "disowned" });
+    // Inside the project the record still chose the file and the marker, and had live mode delete a `.env` or write a database
+    // back as text (impeccable#119). What live mode makes and patches is text, with a marker that the code knows.
+    let content = match std::fs::read_to_string(&abs) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return disowned(path),
+        Err(_) => return None,
+    };
     let kind = artifact.get("kind").and_then(|k| k.as_str()).unwrap_or("");
     if kind == "created" {
-        let marker = artifact
-            .get("marker")
-            .and_then(|m| m.as_str())
-            .unwrap_or("");
-        if marker.is_empty() || !content.contains(marker) {
-            return Some(HealOutcome {
-                path,
-                action: "disowned",
-            });
+        if !own_file_marker(&jsp::basename(&abs)).is_some_and(|marker| content.contains(marker)) {
+            return disowned(path);
         }
         if std::fs::remove_file(&abs).is_err() {
             return None;
@@ -142,24 +142,13 @@ fn heal_artifact(cwd: &str, artifact: &Value) -> Option<HealOutcome> {
         });
     }
     if kind == "patched" {
-        let markers: Vec<&str> = artifact
-            .get("markers")
-            .and_then(|m| m.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_default();
-        if !markers.is_empty() && !markers.iter().any(|m| content.contains(m)) {
-            return Some(HealOutcome {
-                path,
-                action: "disowned",
-            });
-        }
         let patch = artifact.get("patch").and_then(|p| p.as_str()).unwrap_or("");
+        if !patch_markers(patch).iter().any(|marker| content.contains(marker)) {
+            return disowned(path);
+        }
         let next = undo_patch(patch, &content)?;
         if next == content {
-            return Some(HealOutcome {
-                path,
-                action: "disowned",
-            });
+            return disowned(path);
         }
         if write_file(&abs, &next).is_err() {
             return None;
