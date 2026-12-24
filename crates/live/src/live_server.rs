@@ -486,35 +486,30 @@ fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
         let out = String::from_utf8_lossy(&captured.stdout.borrow()).into_owned();
         let err = String::from_utf8_lossy(&captured.stderr.borrow()).into_owned();
         io.err(&err);
+        let answer = out.trim().split('\n').rfind(|l| !l.is_empty()).and_then(|line| serde_json::from_str::<Value>(line).ok()).unwrap_or(Value::Null);
+        // A result with a hint is an adapter's, and the note below has it.
+        let (hints, pages): (Vec<&Value>, Vec<&Value>) = answer["results"].as_array().into_iter().flatten().partition(|r| r["hint"].is_string());
+        for result in pages.iter().filter(|r| r["error"] == "file_outside_project") {
+            let file = crate::instructions::one_line(&js_display(&result["file"]));
+            // The pages that a glob finds inside were cleaned.
+            let what = if crate::config::is_glob(&file) { format!("what {file} finds there") } else { file };
+            println(io, &format!(
+                "Not touched, outside this project: {what}. If an older version put its tag there, take out the lines from impeccable-live-start to impeccable-live-end."
+            ));
+        }
         if code == 0 {
-            let line = out
-                .trim()
-                .split('\n')
-                .rfind(|l| !l.is_empty())
-                .map(String::from);
-            if let Some(line) = line {
-                if let Ok(j) = serde_json::from_str::<Value>(&line) {
-                    let refused = |r: &&Value| r["error"] == "file_outside_project";
-                    for result in j["results"].as_array().into_iter().flatten().filter(refused) {
-                        let file = crate::instructions::one_line(&js_display(&result["file"]));
-                        // The pages that a glob finds inside were cleaned.
-                        let what = if crate::config::is_glob(&file) { format!("what {file} finds there") } else { file };
-                        println(io, &format!(
-                            "Not touched, outside this project: {what}. If an older version put its tag there, take out the lines from impeccable-live-start to impeccable-live-end."
-                        ));
-                    }
-                    if j.get("removed") == Some(&Value::Bool(true)) {
-                        let file = j
-                            .get("file")
-                            .map(js_display)
-                            .unwrap_or_else(|| "undefined".to_string());
-                        println(io, &format!("Removed live script tag from {}.", file));
-                    }
-                }
+            if answer.get("removed") == Some(&Value::Bool(true)) {
+                let file = answer
+                    .get("file")
+                    .map(js_display)
+                    .unwrap_or_else(|| "undefined".to_string());
+                println(io, &format!("Removed live script tag from {}.", file));
             }
         } else {
             let detail = if !err.trim().is_empty() {
                 err.trim().to_string()
+            } else if let Some(hint) = hints.first().and_then(|r| r["hint"].as_str()) {
+                crate::instructions::one_line(hint)
             } else if !out.trim().is_empty() {
                 out.trim().to_string()
             } else {

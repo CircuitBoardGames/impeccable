@@ -3,7 +3,7 @@
 //! inject or `--remove` can heal orphans left by a session that never
 //! stopped.
 
-use crate::inject::{own_file_marker, patch_markers, undo_patch};
+use crate::inject::{is_patched, own_file_marker, undo_patch};
 use crate::util::{
     dir_entry_count, inside_project, iso_now, json_pretty, jsp, read_json, write_file,
     write_state_file,
@@ -143,7 +143,7 @@ fn heal_artifact(cwd: &str, artifact: &Value) -> Option<HealOutcome> {
     }
     if kind == "patched" {
         let patch = artifact.get("patch").and_then(|p| p.as_str()).unwrap_or("");
-        if !patch_markers(patch).iter().any(|marker| content.contains(marker)) {
+        if !is_patched(patch, &jsp::basename(&abs), &content) {
             return disowned(path);
         }
         let next = undo_patch(patch, &content)?;

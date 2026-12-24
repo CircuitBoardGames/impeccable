@@ -39,6 +39,11 @@ pub struct TanStackProject {
     pub ext: String,
 }
 
+/// Whether a file of this name can be the root route.
+pub fn is_root_route(name: &str) -> bool {
+    ROOT_ROUTE_CANDIDATES.iter().any(|route| route.rsplit('/').next() == Some(name))
+}
+
 /// JS: detectTanStackStartProject(cwd)
 pub fn detect_tanstack_start_project(cwd: &str) -> Option<TanStackProject> {
     if !file_exists(cwd, "package.json") || !has_any_dependency(cwd, &START_PACKAGES) {

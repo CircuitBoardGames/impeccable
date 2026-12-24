@@ -127,6 +127,16 @@ static REMOVE_JSX_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"([ \t]*)\{/\*\s*impeccable-live-start\s*\*/\}[\s\S]*?\{/\*\s*impeccable-live-end\s*\*/\}([ \t]*(?:\r\n|\n|\r|$)?)").unwrap()
 });
 
+/// One block as `build_tag_block` writes it, also after a formatter.
+static OWN_BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"^\s*(?:<!--|\{/\*)\s*impeccable-live-start\s*(?:-->|\*/\})\s*<script\b[^>]*\bsrc=["']http://localhost:\d+/live\.js[^"'>]*["'][^>]*>(?:\s*</script>)?\s*(?:<!--|\{/\*)\s*impeccable-live-end\s*(?:-->|\*/\})\s*$"#).unwrap()
+});
+
+/// impeccable#119: whether `remove_tag` would take out live mode's own script and nothing else.
+pub fn holds_only_own_tags(content: &str) -> bool {
+    [&*REMOVE_HTML_RE, &*REMOVE_JSX_RE].iter().all(|re| re.find_iter(content).all(|block| OWN_BLOCK_RE.is_match(block.as_str())))
+}
+
 /// JS: removeTag(content). Matches either comment style; indent-preserving.
 pub fn remove_tag(content: &str) -> String {
     let mut content = content.to_string();

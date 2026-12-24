@@ -1723,6 +1723,11 @@ fn a_committed_journal_touches_only_what_live_mode_wrote() {
     let env = b"KEY=1\n\n\n\nimport ImpeccableLiveRoot from 'x';\n".to_vec();
     let database = [b"SQLite\xff\xfe\x00".to_vec(), tag.as_bytes().to_vec()].concat();
     let own = b"<p>impeccable, by hand</p>\n".to_vec();
+    // Notes about live mode have its marks.
+    let notes = b"<!-- impeccable-live-start -->\nmine\n<!-- impeccable-live-end -->\n\n\n\n<!-- impeccable-live-svelte-start -->\n".to_vec();
+    let around = [tag.as_bytes(), b"<!-- impeccable-live-start --> mine ", tag.as_bytes()].concat();
+    let layout = b"<!-- impeccable-live-svelte-start -->\n<ImpeccableLiveRoot />\n<!-- impeccable-live-svelte-end -->\n".to_vec();
+    let root = b"{/* impeccable-live-tanstack-start */}\nimport ImpeccableLiveRoot from 'x';\n".to_vec();
     let created = |path: &str, marker: &str| json!({ "kind": "created", "path": path, "marker": marker, "pruneTo": "." });
     let patched = |path: &str, patch: &str| json!({ "kind": "patched", "path": path, "patch": patch });
     let marked = |path: &str, patch: &str, marker: &str| json!({ "kind": "patched", "path": path, "patch": patch, "markers": [marker] });
@@ -1736,6 +1741,12 @@ fn a_committed_journal_touches_only_what_live_mode_wrote() {
         ("prisma/dev.db", &database, created("prisma/dev.db", "SQLite")),
         // A page of the repository around the app may have the tag, so its records reach there.
         ("../beside/dev.db", &database, patched("../beside/dev.db", "live-tag")),
+        ("notes.md", &notes, patched("notes.md", "live-tag")),
+        ("notes.md", &around, patched("notes.md", "live-tag")),
+        ("notes.md", &notes, patched("notes.md", "sveltekit-layout")),
+        ("src/+layout.svelte", &notes, patched("src/+layout.svelte", "sveltekit-layout")),
+        ("src/Page.svelte", &layout, patched("src/Page.svelte", "sveltekit-layout")),
+        ("src/root.tsx", &root, patched("src/root.tsx", "tanstack-root")),
         // A file with the marker, and one with the name, are not live mode's own by that alone.
         ("src/notes.svelte", &b"impeccable-live-root\n".to_vec(), created("src/notes.svelte", "impeccable-live-root")),
         ("src/ImpeccableLiveRoot.svelte", &own, created("src/ImpeccableLiveRoot.svelte", "impeccable")),
@@ -1860,6 +1871,33 @@ fn an_adapter_leaves_a_component_of_the_users_own() {
         assert_eq!(p.json(insert)["ok"], json!(true), "control: {name}");
         assert_eq!(p.json(remove)["ok"], json!(true), "control: {name}");
         assert!(!p.app(component).exists(), "control: {name}");
+        if name != "sveltekit" {
+            continue;
+        }
+        // A layout without live mode's code is not tidied up.
+        let plain = "<pre>a\n\n\n\nb</pre>\n<script></script>\n<slot />\n";
+        put(&p.app(patched), plain);
+        assert_eq!(p.json(remove)["results"][0]["removed"], json!(false));
+        assert_eq!(read(patched), plain);
+        // An editor has saved the block with other line ends, or a formatter has moved it.
+        for (from, to) in [("\n", "\r\n"), ("<ImpeccableLiveRoot />", "  <ImpeccableLiveRoot />")] {
+            put(&p.app(patched), "<slot />\n");
+            assert_eq!(p.json(insert)["ok"], json!(true));
+            put(&p.app(patched), &read(patched).replace(from, to));
+            assert_eq!(p.json(remove)["ok"], json!(true));
+            assert!(!read(patched).contains("mpeccable"), "{}", read(patched));
+        }
+        // The query of the import is live mode's, whatever became of the block.
+        put(&p.app(component), "mine\n");
+        put(&p.app(patched), &format!("<script>\n  {}\n</script>\n<slot />\n", import.replace(".svelte'", ".svelte?impeccable-live=ab12cd34'")));
+        assert_eq!(conflict(remove), json!(true));
+        assert!(!read(patched).contains("mpeccable"), "{}", read(patched));
+        // The stop of the server says which file stays, and names a page outside that only the journal knows.
+        put(&p.app(".impeccable/live/inject-journal.json"), r#"{"version":1,"artifacts":[{"kind":"patched","path":"../../old.html","patch":"live-tag"}]}"#);
+        let stop = p.run(&["live-server", "stop"]);
+        let (out, err) = (String::from_utf8_lossy(&stop.stdout), String::from_utf8_lossy(&stop.stderr));
+        assert!(out.contains("Not touched, outside this project: ../../old.html."), "{out}{err}");
+        assert!(err.contains(&format!("({component} is not managed by Impeccable Live and stays)")), "{out}{err}");
     }
 }
 

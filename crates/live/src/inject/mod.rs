@@ -221,13 +221,16 @@ pub fn own_file_marker(name: &str) -> Option<&'static str> {
     }
 }
 
-/// impeccable#119: what is in a file that live mode patched, one of them.
-pub fn patch_markers(patch: &str) -> &'static [&'static str] {
+/// impeccable#119: whether the file `name` is one that live mode patched so. The marker alone does not say it: notes about
+/// live mode have it too, and the undo of a tag takes out all that is between the marks.
+pub fn is_patched(patch: &str, name: &str, content: &str) -> bool {
     match patch {
-        TAG_PATCH_KIND => &tag_strategy::TAG_PATCH_MARKERS,
-        "sveltekit-layout" => &[sveltekit::SVELTE_LAYOUT_MARKER_OPEN],
-        "tanstack-root" => &[tanstack::TANSTACK_MARKER_OPEN],
-        _ => &[],
+        TAG_PATCH_KIND => {
+            tag_strategy::TAG_PATCH_MARKERS.iter().any(|marker| content.contains(marker)) && tag_strategy::holds_only_own_tags(content)
+        }
+        "sveltekit-layout" => name == "+layout.svelte" && content.contains(sveltekit::SVELTE_LAYOUT_MARKER_OPEN),
+        "tanstack-root" => tanstack::is_root_route(name) && content.contains(tanstack::TANSTACK_MARKER_OPEN),
+        _ => false,
     }
 }
 

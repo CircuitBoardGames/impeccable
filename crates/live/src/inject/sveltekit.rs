@@ -123,8 +123,9 @@ pub fn remove_sveltekit_live_adapter(cwd: &str, detected: &SvelteKitProject) -> 
     if exists(&layout_abs) {
         let before = safe_read(&layout_abs).unwrap_or_default();
         let after = unpatch_svelte_layout(&before);
-        // With a component of the user's own, the import of it can be the user's too.
-        if after != before && (ours || before.contains(SVELTE_LAYOUT_MARKER_OPEN)) {
+        // With a component of the user's own, the import of it can be the user's too, unless it has live mode's query.
+        let has_code = || [SVELTE_LAYOUT_MARKER_OPEN, "ImpeccableLiveRoot.svelte?impeccable-live="].iter().any(|code| before.contains(code));
+        if after != before && (ours || has_code()) {
             let _ = write_file(&layout_abs, &after);
             removed = true;
         }
@@ -231,11 +232,15 @@ pub fn patch_svelte_layout(content: &str, rev: Option<&str>) -> String {
 /// JS: unpatchSvelteLayout(content)
 pub fn unpatch_svelte_layout(content: &str) -> String {
     let block_re = Regex::new(&format!(
-        "([ \\t]*){}\\n<ImpeccableLiveRoot\\s*/>\\n{}\\n?",
+        "([ \\t]*){}\\s*<ImpeccableLiveRoot\\s*/>\\s*{}\\r?\\n?",
         crate::util::escape_regex(SVELTE_LAYOUT_MARKER_OPEN),
         crate::util::escape_regex(SVELTE_LAYOUT_MARKER_CLOSE)
     ))
     .unwrap();
+    // The clean-up below is of the whole file: not for one that has no code of live mode (impeccable#119).
+    if !block_re.is_match(content) && !SVELTE_ROOT_IMPORT_LINE_RE.is_match(content) {
+        return content.to_string();
+    }
     let mut out = block_re.replace_all(content, "$1").into_owned();
     out = SVELTE_ROOT_IMPORT_LINE_RE
         .replace_all(&out, "")
