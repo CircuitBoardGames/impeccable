@@ -18,7 +18,7 @@ use crate::journal::{
 use crate::manifests::read_manifest_at;
 use crate::paths::resolve_live_config_path;
 use crate::roots::enter_live_root;
-use crate::util::{eprintln, exists, json_compact, jsp, println, read_json, safe_read, write_file};
+use crate::util::{eprintln, exists, json_compact, jsp, println, safe_read, write_file};
 use impeccable_common::Io;
 use serde_json::{json, Map, Value};
 

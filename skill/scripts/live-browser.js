@@ -9282,11 +9282,16 @@ void main() {
         awaitingAcceptResult = { id: acceptedSessionId };
         scheduleAcceptCleanup(pending);
       })
-      .catch(() => {
+      .catch((err) => {
         if (pendingAcceptedSession?.id === acceptedSessionId) pendingAcceptedSession = null;
         setLiveState('CYCLING');
         hideShaderOverlay();
         showOrUpdateCyclingBar();
+        // The same accept would be refused again (impeccable#42).
+        if (err?.message?.startsWith('accept: paramValues')) {
+          showToast('A knob of this variant has a value that cannot go into the source. Ask your agent to change it, or accept another variant.', 12000);
+          return;
+        }
         showToast('Could not confirm accept with the live server. Session kept for recovery; try Accept again.', 5000);
       });
   }

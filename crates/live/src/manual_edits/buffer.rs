@@ -32,8 +32,11 @@ impl Buffer {
 
 fn read_internal(cwd: &str, env: &Env, strict: bool) -> Result<Buffer, String> {
     let file = buffer_path(cwd, env);
-    // Live mode writes no link: this one is of the checkout, and what it leads to holds no staged edits (impeccable#92).
-    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_symlink()) {
+    // Live mode writes no link: one here, or at a folder on the way, is of the checkout, and what it leads to holds no staged
+    // edits. Asked at each read, since a checkout can put it there while the server runs (impeccable#92).
+    let root = jsp::dirname(&crate::paths::impeccable_dir(cwd, env));
+    let folder_is_real = crate::svelte_component::session_root_inside(&root, ".impeccable/live");
+    if !folder_is_real || std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_symlink()) {
         return Ok(Buffer { entries: vec![] });
     }
     let raw = match std::fs::read(&file) {

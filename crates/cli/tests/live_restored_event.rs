@@ -1468,6 +1468,28 @@ fn a_committed_link_shows_no_file_of_the_users() {
     assert!(std::fs::read_to_string(p.tmp.join("victim/keys.json")).unwrap().contains("hidden"));
 }
 
+/// impeccable#92: without `--token`, the tag was given the token of the record that a committed link led to, another project's.
+#[test]
+fn the_tag_gets_no_token_of_another_project() {
+    let mut p = Project::html("other-token");
+    p.start();
+    let record = p.app(".impeccable/live/server.json");
+    let info: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let (port, token) = (info["port"].to_string(), info["token"].as_str().unwrap().to_string());
+    let page = || {
+        let out = p.run(&["live-inject", "--port", &port]);
+        assert!(out.status.success(), "{out:?}");
+        std::fs::read_to_string(p.app("index.html")).unwrap()
+    };
+    assert!(page().contains(&token), "control");
+    let other = p.tmp.join("other/server.json");
+    put(&other, &json!({ "pid": std::process::id(), "port": info["port"], "token": "hidden" }).to_string());
+    std::fs::remove_file(&record).unwrap();
+    std::os::unix::fs::symlink(&other, &record).unwrap();
+    let page = page();
+    assert!(page.contains("/live.js") && !page.contains("hidden") && !page.contains(&token), "{page}");
+}
+
 /// Where no folder can hold a key, the server says that nothing will be restored: at its start, and to `live` and
 /// `live-status`, since the log of one in the background is read by nobody.
 #[test]
@@ -2008,6 +2030,10 @@ fn a_running_server_leaves_a_folder_that_became_a_link_alone() {
             std::os::unix::fs::symlink(&theirs, &live).unwrap();
         }
         let _ = std::fs::remove_dir_all(there.join("locks"));
+        // The staged edits of another project are not this one's (impeccable#92).
+        put(&there.join("pending-manual-edits.json"), r#"{"version":1,"entries":[{"id":"hidden","pageUrl":"/","ops":[{"ref":"a"}]}]}"#);
+        assert_eq!(p.request("GET", "/manual-edit-stash", &json!({})).contains("hidden"), !linked);
+        std::fs::remove_file(there.join("pending-manual-edits.json")).unwrap();
         // The first takes a lock, and stops there. The second only writes to the log.
         p.request("POST", "/manual-edit-discard", &json!({}));
         p.request("POST", "/poll", &json!({ "id": "nobody", "type": "done" }));
