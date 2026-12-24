@@ -9,7 +9,7 @@ use crate::server_state::{
     lock, now_i64, truthy, ApplyDeferred, FileSnapshot, Shared, TimedOutApply,
 };
 use crate::util::{
-    exists, iso_now, json_pretty, jsp, read_dir_names_raw, read_json, safe_read, Env,
+    exists, iso_now, json_pretty, jsp, read_dir_names_raw, read_json, Env,
 };
 use serde_json::{json, Map, Value};
 use std::sync::mpsc::channel;
@@ -1101,11 +1101,11 @@ pub fn snapshot_apply_event_files(batch: &Value, cwd: &str) -> Vec<(String, File
         let ex = exists(&abs);
         let content = if ex {
             match std::fs::read(&abs) {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Ok(b) => b,
                 Err(_) => continue,
             }
         } else {
-            String::new()
+            Vec::new()
         };
         out.push((
             rel,
@@ -1288,11 +1288,13 @@ pub fn write_manual_apply_transaction(
         .map(|rel| {
             let abs = jsp::resolve(cwd, &[rel]);
             let ex = exists(&abs);
-            json!({
-                "file": rel,
-                "exists": ex,
-                "content": if ex { safe_read(&abs).unwrap_or_default() } else { String::new() },
-            })
+            let mut entry = json!({ "file": rel, "exists": ex });
+            // One that cannot be read has no content here, and the rollback says so in place of emptying it.
+            let bytes = if ex { std::fs::read(&abs).ok() } else { Some(Vec::new()) };
+            if let Some(bytes) = bytes {
+                entry.as_object_mut().unwrap().extend(super::content_to_keep(&bytes));
+            }
+            entry
         })
         .collect();
     let mut transaction = json!({
@@ -1394,7 +1396,7 @@ pub fn rollback_manual_apply_transaction(
                 if let Some(parent) = std::path::Path::new(&abs).parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let content = item.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                let content = super::content_to_restore(item).ok_or("could not be read before the apply")?;
                 std::fs::write(&abs, content).map_err(|e| e.to_string())?;
             } else if exists(&abs) {
                 std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
@@ -2149,6 +2151,38 @@ mod link_tests {
         assert_eq!(result["rollbackFailures"], json!([{ "file": "../ui/a.html", "reason": "outside_project" }]), "{result}");
         // It holds nothing of that file.
         assert!(result["keptIn"].is_null() && !std::path::Path::new(&manual_apply_transaction_path(&cwd, &env)).exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#107: the rollback wrote U+FFFD for each byte that is not UTF-8.
+    #[test]
+    fn a_rollback_gives_back_the_bytes_of_a_file() {
+        let (tmp, env) = project("bytes");
+        let app = tmp.join("app");
+        let cwd = app.to_str().unwrap();
+        let files: [(&str, &[u8]); 3] = [("index.html", "caf\u{e9}".as_bytes()), ("latin.html", b"caf\xe9 \xff+/"), ("logo.png", b"\x89PNG\r\n\x1a\n\0")];
+        let ops = files.map(|(file, _)| json!({ "ref": "h1", "sourceHint": { "file": file } }));
+        let batch = json!({ "entries": [{ "id": "e1", "ops": ops }] });
+        let put = |changed: bool| files.iter().for_each(|(file, bytes)| std::fs::write(app.join(file), if changed { b"changed" } else { *bytes }).unwrap());
+        let same = |how: &str| files.iter().for_each(|(file, bytes)| assert_eq!(std::fs::read(app.join(file)).unwrap(), *bytes, "{how}: {file}"));
+        put(false);
+        let transaction = write_manual_apply_transaction(cwd, &env, &json!("/"), &batch).unwrap();
+        let with_bytes: Vec<bool> = arr(transaction.get("files")).iter().map(|f| f.get("bytes").is_some()).collect();
+        assert_eq!(with_bytes, [false, true, true], "{transaction}");
+        let snapshot = snapshot_apply_event_files(&batch, cwd);
+        put(true);
+        let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test");
+        assert_eq!(result.unwrap()["rolledBackFiles"], json!(files.map(|(file, _)| file)));
+        same("transaction");
+        put(true);
+        rollback_apply_snapshot(&batch, &snapshot, &[], cwd);
+        same("snapshot");
+        // One that could not be read is not emptied.
+        let unread = json!({ "id": "t1", "pageUrl": "/", "entryIds": ["e1"], "files": [{ "file": "index.html", "exists": true }] });
+        std::fs::write(manual_apply_transaction_path(cwd, &env), sign(&unread, cwd, &env)).unwrap();
+        let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test");
+        assert_eq!(result.unwrap()["rollbackFailures"][0]["reason"], json!("restore_failed"));
+        same("unread");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

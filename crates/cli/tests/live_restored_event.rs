@@ -1101,6 +1101,25 @@ fn a_rollback_restores_a_file_that_reads_as_generated_now() {
     }
 }
 
+/// impeccable#62, #107: an apply that fails, or that the end of the server cuts short, gives a Latin-1 page back as it was.
+#[test]
+fn a_rollback_gives_back_a_page_that_is_not_utf8() {
+    let mut p = Project::html("latin");
+    let edit = json!({ "id": "e1", "pageUrl": "/", "ops": [{ "ref": "h1", "tag": "h1", "originalText": "Hi", "newText": "Ho", "sourceHint": { "file": "index.html" } }] });
+    put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [edit] }).to_string());
+    let mut before = std::fs::read(p.app("index.html")).unwrap();
+    before.extend(b"<p>caf\xe9</p>\n");
+    std::fs::write(p.app("index.html"), &before).unwrap();
+    p.start_with(&[
+        ("IMPECCABLE_LIVE_COPY_AGENT", "mock"),
+        ("IMPECCABLE_LIVE_COPY_AGENT_MOCK_WRITES", r#"{"index.html":"<h1>Ho</h1> and a mistake"}"#),
+        ("IMPECCABLE_LIVE_COPY_AGENT_MOCK_RESULT", r#"{"status":"error","message":"no","files":["index.html"]}"#),
+    ]);
+    let answer = p.request("POST", "/manual-edit-commit", &json!({}));
+    assert!(answer.contains("\"rolledBackFiles\":[\"index.html\"]"), "{answer}");
+    assert_eq!(std::fs::read(p.app("index.html")).unwrap(), before);
+}
+
 /// Where no folder can hold a key, the server says that nothing will be restored: at its start, and to `live` and
 /// `live-status`, since the log of one in the background is read by nobody.
 #[test]

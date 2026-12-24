@@ -13,6 +13,25 @@ pub mod evidence;
 use crate::util::jsp;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use serde_json::{json, Map, Value};
+
+/// What a rollback keeps of a file: its text as `content`, and for one that is not UTF-8 also its `bytes` in base64, which the
+/// text cannot give back (impeccable#62).
+fn content_to_keep(bytes: &[u8]) -> Map<String, Value> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut kept = Map::new();
+    if matches!(text, std::borrow::Cow::Owned(_)) {
+        kept.insert("bytes".into(), json!(crate::util::base64_encode(bytes)));
+    }
+    kept.insert("content".into(), json!(text));
+    kept
+}
+
+/// The file that `content_to_keep` was given. None if nothing was kept.
+fn content_to_restore(kept: &Value) -> Option<Vec<u8>> {
+    let member = |name: &str| kept.get(name).and_then(Value::as_str);
+    member("bytes").map(crate::util::base64_decode).or_else(|| member("content").map(|text| text.as_bytes().to_vec()))
+}
 
 static HEADER_MARKERS: Lazy<Vec<Regex>> = Lazy::new(|| {
     vec![

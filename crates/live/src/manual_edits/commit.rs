@@ -1237,10 +1237,9 @@ fn snapshot_rollback_files(cwd: &str, files: Option<&[String]>) -> Map<String, V
         let absolute = jsp::resolve(cwd, &[&relative_file]);
         match std::fs::read(&absolute) {
             Ok(b) => {
-                snapshot.insert(
-                    relative_file,
-                    json!({ "existed": true, "content": String::from_utf8_lossy(&b) }),
-                );
+                let mut before = super::content_to_keep(&b);
+                before.insert("existed".into(), json!(true));
+                snapshot.insert(relative_file, Value::Object(before));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 snapshot.insert(relative_file, json!({ "existed": false }));
@@ -1363,8 +1362,7 @@ fn changed_files_since_snapshot(
         let Ok(bytes) = std::fs::read(&absolute) else {
             continue;
         };
-        let content = String::from_utf8_lossy(&bytes).into_owned();
-        if before.get("content") != Some(&Value::String(content)) {
+        if super::content_to_restore(before).is_none_or(|kept| kept != bytes) {
             changed.insert(
                 relative_file.clone(),
                 json!({ "file": relative_file, "kind": "modified" }),
@@ -1446,9 +1444,7 @@ fn rollback_changed_files(
         let absolute = jsp::resolve(cwd, &[&file]);
         let before = snapshot.get(&file);
         let existed_false = before.and_then(|b| b.get("existed")) == Some(&Value::Bool(false));
-        let content = before
-            .and_then(|b| b.get("content"))
-            .and_then(|c| c.as_str());
+        let content = before.and_then(super::content_to_restore);
         if !existed_false && content.is_some() {
             let content = content.unwrap();
             if let Some(parent) = std::path::Path::new(&absolute).parent() {
@@ -2403,6 +2399,26 @@ mod tests {
 #[cfg(all(test, unix))]
 mod link_tests {
     use super::*;
+
+    /// impeccable#62: a change of bytes that are not UTF-8 was not seen, and the rollback of one that was wrote U+FFFD.
+    #[test]
+    fn a_rollback_sees_and_gives_back_bytes_that_are_not_text() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-commit-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        let cwd = tmp.to_string_lossy().into_owned();
+        let page = tmp.join("index.html");
+        let scope = ["index.html".to_string()];
+        std::fs::write(&page, b"caf\xe9").unwrap();
+        let snapshot = snapshot_rollback_files(&cwd, Some(&scope));
+        assert_eq!(rollback_changed_files(&cwd, &snapshot, &[], &scope).0, Vec::<String>::new(), "control");
+        for changed in [&b"caf\xe8"[..], b"tea"] {
+            std::fs::write(&page, changed).unwrap();
+            assert_eq!(rollback_changed_files(&cwd, &snapshot, &[], &scope), (scope.to_vec(), vec![]));
+            assert_eq!(std::fs::read(&page).unwrap(), b"caf\xe9");
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 
     /// impeccable#103: a file the agent reports is read, checked and rolled back only if it is the project's.
     #[test]

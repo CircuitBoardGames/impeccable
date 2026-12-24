@@ -92,7 +92,7 @@ pub struct AgentTargetPending {
 #[derive(Clone, Debug)]
 pub struct FileSnapshot {
     pub exists: bool,
-    pub content: String,
+    pub content: Vec<u8>,
 }
 
 pub struct ApplyDeferred {
