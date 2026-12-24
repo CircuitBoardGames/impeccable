@@ -1,6 +1,7 @@
 //! JS: lib/impeccable-paths.mjs (the live subset): `.impeccable/live` paths,
 //! the live config path, server.json read/write, session ids.
 
+use crate::journal_key::Signer;
 use crate::util::{exists, jsp, pid_reachable, read_json, Env};
 use impeccable_context::context::resolve_project_root;
 use impeccable_context::target_args::TargetOptions;
@@ -113,7 +114,11 @@ pub fn read_live_server_info(cwd: &str, env: &Env) -> Option<(ServerInfo, String
         live_server_path(cwd, env),
         legacy_live_server_path(cwd, env),
     ] {
-        let Some(v) = read_json(&file) else { continue };
+        let Some(mut v) = read_json(&file) else { continue };
+        // It is for `signed_server_info` alone: `--background` prints the record.
+        if let Some(record) = v.as_object_mut() {
+            record.remove("mac");
+        }
         let info = ServerInfo::from_value(&v);
         if info.pid_is_number() {
             let alive = info.pid.map(pid_reachable).unwrap_or(false);
@@ -129,11 +134,23 @@ pub fn read_live_server_info(cwd: &str, env: &Env) -> Option<(ServerInfo, String
     None
 }
 
+/// The id that the record is signed under: no session has a dot in its own.
+const RECORD: &str = "server.json";
+
+/// impeccable#113: the record in `app_root`, if this machine wrote it for that app. A checkout can commit one, with a port of
+/// its choice, and whatever answers there can be the checkout's too: a dev server gives out the project's own files.
+pub fn signed_server_info(app_root: &str, env: &Env) -> Option<Value> {
+    let text = crate::util::safe_read(&jsp::join(&[app_root, ".impeccable", "live", "server.json"]))?;
+    let body = Signer::new(app_root, env, false).checked_line(RECORD, &text)?;
+    serde_json::from_str(&body).ok()
+}
+
 /// JS: writeLiveServerInfo(cwd, info)
 pub fn write_live_server_info(cwd: &str, env: &Env, info: &Value) -> String {
     let file = live_server_path(cwd, env);
     // It holds the server's auth token: owner-only (deepsec impeccable#44).
-    let _ = crate::util::write_secret_file(&file, &serde_json::to_string(info).unwrap_or_default());
+    let text = serde_json::to_string(info).unwrap_or_default();
+    let _ = crate::util::write_secret_file(&file, &Signer::new(cwd, env, true).sign_line(RECORD, &text));
     file
 }
 

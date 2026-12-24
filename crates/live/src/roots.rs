@@ -2,10 +2,10 @@
 //! appRoot / repoRoot / contextRoot resolved once, persisted by the boot, and
 //! re-entered by every helper through `enter_live_root`.
 
-use crate::manifests::{read_manifest_at, read_pointer_entries, RootsManifest};
+use crate::manifests::{in_repo, read_manifest_at, read_pointer_entries, RootsManifest};
 use crate::server;
 use crate::util::{
-    exists, inside_or_equal, is_dir, jsp, kill0, read_dir_raw, read_json,
+    exists, inside_or_equal, is_dir, jsp, kill0, read_dir_raw,
     rel_fwd, Env,
 };
 use impeccable_common::Io;
@@ -316,13 +316,8 @@ pub fn resolve_roots(cwd: &str, target_path: Option<&str>, env: &Env) -> RootsRe
 
 /// JS: hasLiveServer(appRoot). The identity probe (authenticated `/status`)
 /// runs natively (see `server::probe_status`) instead of via `node -e`.
-fn has_live_server(app_root: &str) -> bool {
-    let Some(info) = read_json(&jsp::join(&[
-        app_root,
-        ".impeccable",
-        "live",
-        "server.json",
-    ])) else {
+fn has_live_server(app_root: &str, env: &Env) -> bool {
+    let Some(info) = crate::paths::signed_server_info(app_root, env) else {
         return false;
     };
     let Some(pid) = info.get("pid").and_then(|p| p.as_i64()) else {
@@ -373,12 +368,14 @@ pub fn resolve_live_roots(
         if let Some(git_root) = find_git_root(&abs_cwd, &env) {
             let candidates: Vec<RootsManifest> = read_pointer_entries(&git_root)
                 .iter()
+                // A checkout can commit the pointer too (impeccable#113).
+                .filter(|e| in_repo(&e.app_root, &git_root))
                 .filter_map(|e| read_manifest_at(&e.app_root, &env))
                 .collect();
             if !candidates.is_empty() {
                 let live_apps: Vec<RootsManifest> = candidates
                     .iter()
-                    .filter(|m| has_live_server(&m.app_root))
+                    .filter(|m| has_live_server(&m.app_root, &env))
                     .cloned()
                     .collect();
                 let recovering: Vec<RootsManifest> = if !live_apps.is_empty() {

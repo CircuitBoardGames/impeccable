@@ -1715,6 +1715,80 @@ fn the_ignore_block_is_not_written_out_of_the_project() {
     assert!(std::fs::symlink_metadata(&at).unwrap().is_file());
 }
 
+/// impeccable#113: nor is it for a `server.json` of the checkout, whatever answers at its port, or for a pointer that leads out.
+#[test]
+fn a_server_record_of_the_checkout_chooses_no_app() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut p = Project::monorepo("record");
+    let other = p.tmp.with_extension("other");
+    let linked = p.tmp.join("linked");
+    let roots = |at: &Path, named: &Path| {
+        put(&at.join("package.json"), "{}\n");
+        put(&at.join(".impeccable/live/roots.json"), &json!({ "version": 1, "appRoot": named, "repoRoot": named }).to_string());
+    };
+    let [first, third, app] = ["first", "third", "app"].map(|name| p.tmp.join(name));
+    for root in [&first, &third, &app, &other] {
+        roots(root, root);
+    }
+    let points = |roots: &[&Path]| {
+        let entries: Vec<Value> = roots.iter().map(|root| json!({ "appRoot": root })).collect();
+        put(&first.parent().unwrap().join(".impeccable/live/app-root.json"), &json!({ "version": 2, "appRoots": entries }).to_string());
+    };
+    // The app that a command works in from the root of the repository, and whether it had several to choose from.
+    let chosen = |p: &Project| {
+        let out = p.cmd(&["live-inject", "--check"]).current_dir(&p.tmp).output().unwrap();
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let root = Path::new(answer["path"].as_str().unwrap()).ancestors().nth(3).unwrap().to_path_buf();
+        (root, String::from_utf8(out.stderr).unwrap().contains("Multiple apps"))
+    };
+    points(&[&first, &third, &app]);
+    assert_eq!(chosen(&p), (first.clone(), true), "control: with no server it is the first of the list");
+
+    // A server that answers like live mode's own to every path.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked: &'static AtomicUsize = Box::leak(Box::default());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            asked.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.read(&mut [0u8; 4096]);
+            let body = json!({ "status": "ok", "port": port, "activeSessions": [], "agentPolling": false }).to_string();
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let record = third.join(".impeccable/live/server.json");
+    let forged = json!({ "pid": std::process::id(), "port": port, "token": "x" });
+    for text in [forged.to_string(), with(forged, json!({ "mac": "0".repeat(64) })).to_string()] {
+        put(&record, &text);
+        assert_eq!(chosen(&p), (first.clone(), true), "{text}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing is sent to a port that the checkout names");
+    }
+    std::fs::remove_file(&record).unwrap();
+
+    // Control: the real one. Its record is good for its own app only, and what it prints has no signature.
+    p.start();
+    assert_eq!(chosen(&p), (app.clone(), false));
+    std::fs::copy(p.app(".impeccable/live/server.json"), &record).unwrap();
+    assert_eq!(chosen(&p), (app.clone(), false), "a copy of the record in another app");
+    p.kill();
+    let _ = std::fs::remove_file(p.app(".impeccable/live/server.json"));
+    let printed = p.json(&["live-server", "--background"]);
+    let _ = p.run(&["live-server", "stop"]);
+    assert_eq!(printed.as_object().unwrap().keys().collect::<Vec<_>>(), ["pid", "port", "token"]);
+    std::fs::remove_file(&record).unwrap();
+
+    // An app that is not in this repository, by its name or through a link.
+    points(&[&other, &third]);
+    assert_eq!(chosen(&p), (third.clone(), false), "another project");
+    std::os::unix::fs::symlink(&other, &linked).unwrap();
+    roots(&other, &linked);
+    points(&[&linked, &third]);
+    assert_eq!(chosen(&p), (third.clone(), false), "another project through a link");
+    let _ = std::fs::remove_dir_all(&other);
+}
+
 /// impeccable#114: a checkout can commit `roots.json`. Its `repoRoot` had the ignore block written to another repository, and
 /// its other paths had the server read files there.
 #[test]
