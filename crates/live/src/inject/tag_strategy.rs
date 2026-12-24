@@ -221,6 +221,14 @@ struct Attr {
     full: String,
 }
 
+/// For `get_attr`, by the name of the attribute, one for each quote. Compiled once: it is asked several times for each page.
+static ATTR_RES: Lazy<std::collections::HashMap<&str, [Regex; 2]>> = Lazy::new(|| {
+    let re = |name: &str, q: &str| {
+        RegexBuilder::new(&format!("\\b{}\\s*=\\s*{q}([\\s\\S]*?){q}", crate::util::escape_regex(name))).case_insensitive(true).build().unwrap()
+    };
+    ["content", CSP_MARKER_ATTR].into_iter().map(|name| (name, ["'", "\""].map(|q| re(name, q)))).collect()
+});
+
 impl Attr {
     /// The attribute as the page has it (`CONTENT =`), with another value.
     fn with_value(&self, value: &str) -> String {
@@ -233,16 +241,7 @@ fn get_attr(attrs: &str, name: &str) -> Option<Attr> {
     // JS: new RegExp(`\\b${name}\\s*=\\s*(['"])([\\s\\S]*?)\\1`, 'i')
     // Emulate the backreference by trying each quote.
     let mut best: Option<(usize, Attr)> = None;
-    for q in ["'", "\""] {
-        let re = RegexBuilder::new(&format!(
-            "\\b{}\\s*=\\s*{}([\\s\\S]*?){}",
-            crate::util::escape_regex(name),
-            q,
-            q
-        ))
-        .case_insensitive(true)
-        .build()
-        .ok()?;
+    for (q, re) in ["'", "\""].into_iter().zip(&ATTR_RES[name]) {
         if let Some(c) = re.captures(attrs) {
             let whole = c.get(0).unwrap();
             let attr = Attr {
