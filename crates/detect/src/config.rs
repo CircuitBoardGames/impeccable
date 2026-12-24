@@ -1034,7 +1034,12 @@ pub fn ensure_config_git_exclude(root: &str) -> bool {
         return false;
     };
     let target = jsp::join(&[&git_dir, "info", "exclude"]);
-    let existing = crate::util::read_text(&target).unwrap_or_default();
+    let existing = match crate::util::read_text(&target) {
+        Some(text) => text,
+        // Not a file that this can read, so not one to write over.
+        None if crate::util::exists(&target) => return false,
+        None => String::new(),
+    };
     let mut block_lines = vec![EXCLUDE_OPEN];
     block_lines.extend(EXCLUDE_PATTERNS);
     block_lines.push(EXCLUDE_CLOSE);

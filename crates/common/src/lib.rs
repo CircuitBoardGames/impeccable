@@ -8,6 +8,7 @@
 
 pub mod jsp;
 pub mod proc;
+pub mod scan_path;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};

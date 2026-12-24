@@ -27,6 +27,10 @@ pub struct ScanOptions {
     /// to the text engine and on to the HTML engine. `None` in the `impeccable`
     /// binary, which ships the built-in rules only.
     pub rule_pack: Option<&'static dyn RulePack>,
+    /// The canonical directory the scan was started for (`impeccable_common::scan_path::scan_root`): a linked
+    /// stylesheet above it is not read (impeccable#77). `None` where no scan was started for a directory, as in the
+    /// hook, whose working directory moves with the session.
+    pub scan_root: Option<std::path::PathBuf>,
 }
 
 /// An error an engine raises; `detectCli` reports it the way the JS surfaces

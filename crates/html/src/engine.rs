@@ -89,6 +89,8 @@ pub struct DetectHtmlOptions<'a> {
     /// files, the way the built-in text-content analyzers do). A pack that
     /// implements both therefore never reports twice for the same file.
     pub rule_pack: Option<&'static dyn impeccable_core::rule_pack::RulePack>,
+    /// `ScanOptions::scan_root`: no linked stylesheet above it is read.
+    pub scan_root: Option<&'a Path>,
 }
 
 /// Errors of the static engine.
@@ -209,7 +211,7 @@ pub fn detect_html_source(
         || StaticDocument::parse(html),
     );
     let refusals_before = measures::refusals();
-    let css_text = collect_static_css_text(&doc, &file_dir, profile, fp, options.warn);
+    let css_text = collect_static_css_text(&doc, &file_dir, options.scan_root, profile, fp, options.warn);
     build_static_style_map(&mut doc, css_text.as_str(), profile, fp);
     let doc = doc;
 
@@ -401,7 +403,7 @@ pub fn unsupported_selectors(html: &str, file_path: &Path) -> Vec<String> {
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
     let mut doc = StaticDocument::parse(html);
-    let css_text = collect_static_css_text(&doc, &file_dir, None, &file_str, None);
+    let css_text = collect_static_css_text(&doc, &file_dir, None, None, &file_str, None);
     build_static_style_map(&mut doc, &css_text, None, &file_str);
     doc.unsupported_selectors()
 }

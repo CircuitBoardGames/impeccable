@@ -43,7 +43,7 @@ pub fn is_dir(p: &str) -> bool {
 /// `fs.readFileSync(p, 'utf-8')` (None on any error). Invalid UTF-8 is
 /// decoded lossily, which is what Node's utf-8 decoder does with U+FFFD.
 pub fn read_text(p: &str) -> Option<String> {
-    let bytes = std::fs::read(p).ok()?;
+    let bytes = impeccable_common::scan_path::read_project_file(p.as_ref()).ok()?;
     Some(decode_utf8(&bytes))
 }
 

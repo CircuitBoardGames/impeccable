@@ -1639,6 +1639,7 @@ impl HookScanOptions {
             viewport: None,
             profile: None,
             rule_pack: None,
+            scan_root: None,
         }
     }
 }

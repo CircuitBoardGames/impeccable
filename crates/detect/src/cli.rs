@@ -3,6 +3,7 @@
 
 use std::io::Write;
 
+use impeccable_common::scan_path::{follow, scan_root, Way};
 use impeccable_common::Io;
 use impeccable_core::checks::measures::{refusal_notice, refusals};
 use impeccable_core::findings::Finding;
@@ -16,7 +17,8 @@ use crate::design_system::{load_design_system_for_target, DesignSystemCache};
 use crate::detect_text::{detect_text, TextOptions};
 use crate::engines::{EngineError, Engines, ScanOptions};
 use crate::file_system::{
-    build_import_graph_reporting, detect_framework_config, is_html_path, is_port_listening,
+    build_import_graph_reporting, detect_framework_config, is_a_link_to_another_kind, is_html_path,
+    is_port_listening,
     walk_dir_reporting,
 };
 use crate::jsp;
@@ -251,6 +253,28 @@ impl<'a> Ctx<'a> {
         self.io.err(&format!("Error: cannot scan {target}: {message}\n"));
     }
 
+    /// The home directory as the bound of a walk up to a project's root: canonical, or none.
+    fn canonical_home(&self) -> Option<std::path::PathBuf> {
+        std::fs::canonicalize(&self.home).ok()
+    }
+
+    /// Why `path`, which exists, is not scanned: it goes through a link that leads out of the project it lies in
+    /// (impeccable#79). Who reads this is often an agent, so it is told to ask, and not to go around it.
+    fn refused_link(&self, path: &std::path::Path) -> Option<String> {
+        match follow(path, self.cwd.as_ref(), self.canonical_home().as_deref()) {
+            Way::Inside if is_a_link_to_another_kind(path) => {
+                Some("it is a link to a file of another kind, one that is not scanned by its own name".to_string())
+            }
+            Way::Inside => None,
+            Way::LeadsOut { project, real } => Some(format!(
+                "a link in {} leads out of it, to {}. The link may have come with the project. Only if the user confirms that they want that place scanned, name it by its own path",
+                project.display(),
+                real.display()
+            )),
+            Way::Unknown => Some("it is a link, and where it leads cannot be told".to_string()),
+        }
+    }
+
     fn scan_options_for(&mut self, local_path: Option<&str>) -> ScanOptions {
         let (Some(local_path), true) = (local_path, self.design_system_enabled) else {
             return self.base.clone();
@@ -323,6 +347,17 @@ impl<'a> Ctx<'a> {
                 .map(|s| s.to_string());
             if let Some(fp) = fp {
                 if !fp.is_empty() && exists(&fp) {
+                    // Joined, not resolved: `dir/../x.css` through a link is read as the system reads it.
+                    let path = std::path::Path::new(&self.cwd).join(&fp);
+                    let why = if path.is_file() {
+                        self.refused_link(&path)
+                    } else {
+                        Some("it is not a regular file".to_string())
+                    };
+                    if let Some(why) = why {
+                        self.report_local_scan_failure(&fp, &why);
+                        return Ok(Vec::new());
+                    }
                     let opts = self.scan_options_for(Some(&fp));
                     return self.detect_local_file(&fp, &opts);
                 }
@@ -341,7 +376,7 @@ re!(FILE_URL_RE, "^(?i:file):");
 
 /// `fileURLToPath` for the `file:` URLs the CLI accepts; None when it can't map.
 fn file_url_to_local_path(url: &str) -> Option<String> {
-    let rest = url.get(5..)?; // after "file:"
+    let rest = url.get(5..)?.split(['?', '#']).next()?; // after "file:", without the query and the fragment
     let path = if let Some(r) = rest.strip_prefix("//") {
         // file://host/path: only an empty host or localhost maps on posix.
         let (host, p) = match r.find('/') {
@@ -511,6 +546,7 @@ fn detect_cli(args_in: &[String], io: &mut Io, engines: &Engines) -> Result<i32,
         // The `impeccable` binary installs no rule pack; a library caller that
         // does sets this before handing the options to an engine.
         rule_pack: None,
+        scan_root: None,
     };
     let targets: Vec<String> = expand_joined_url_targets(
         args.iter()
@@ -675,6 +711,16 @@ fn scan_targets(
             }
             let url_options = if FILE_URL_RE.is_match(target) {
                 let local = file_url_to_local_path(target);
+                // Folded as a browser folds it. What does not map to a file here, the browser may still find.
+                let path = local.as_ref().map(|p| jsp::resolve(&ctx.cwd, &[p]));
+                let why = match path.filter(|p| exists(p)) {
+                    Some(path) => ctx.refused_link(path.as_ref()),
+                    None => Some("no such file on this machine".to_string()),
+                };
+                if let Some(why) = why {
+                    ctx.report_local_scan_failure(target, &why);
+                    continue;
+                }
                 ctx.scan_options_for(local.as_deref())
             } else {
                 ctx.base.clone()
@@ -703,9 +749,18 @@ fn scan_targets(
             ctx.io.err(&format!("Warning: cannot access {target}\n"));
             continue;
         };
+        if stat.is_file() && should_ignore_detection_file(&resolved, &ctx.cwd, &ctx.config) {
+            continue;
+        }
+        if let Some(why) = ctx.refused_link(resolved.as_ref()) {
+            ctx.report_local_scan_failure(target, &why);
+            continue;
+        }
+        let home = ctx.canonical_home();
+        ctx.base.scan_root = scan_root(ctx.cwd.as_ref(), resolved.as_ref(), home.as_deref());
         if stat.is_dir() {
             if !ctx.json_mode && !ctx.quiet_mode {
-                if let Some(fw) = detect_framework_config(&resolved) {
+                if let Some(fw) = detect_framework_config(&resolved, home.as_deref()) {
                     let probe = is_port_listening(fw.port, Some(fw.fingerprint));
                     let msg = if probe.listening && probe.matched {
                         format!(
@@ -735,7 +790,7 @@ fn scan_targets(
             // Unreadable directories and files are reported, not silently
             // skipped, and each one forces exit 1 (#711).
             let mut walk_failures: Vec<(String, String)> = Vec::new();
-            let files: Vec<String> = walk_dir_reporting(&resolved, &mut |dir, err| {
+            let files: Vec<String> = walk_dir_reporting(&resolved, home.as_deref(), &mut |dir, err| {
                 walk_failures.push((dir.to_string(), node_scan_error(dir, err)));
             })
             .into_iter()
@@ -807,10 +862,6 @@ fn scan_targets(
                 all.extend(file_findings);
             }
         } else if stat.is_file() {
-            let cwd = ctx.cwd.clone();
-            if should_ignore_detection_file(&resolved, &cwd, &ctx.config) {
-                continue;
-            }
             let opts = ctx.scan_options_for(Some(&resolved));
             match ctx.detect_local_file(&resolved, &opts) {
                 Ok(f) => all.extend(f),
@@ -819,6 +870,8 @@ fn scan_targets(
                     ctx.report_local_scan_failure(target, &message);
                 }
             }
+        } else {
+            ctx.report_local_scan_failure(target, "it is not a regular file");
         }
     }
     Ok(())

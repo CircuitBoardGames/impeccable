@@ -21,12 +21,13 @@ use impeccable_core::checks::css_scan::{collect_css_custom_props, css_length_to_
 use impeccable_core::checks::measures::{resolve_var_refs_within, Budget, Resolved, VarValue};
 use impeccable_core::color::parse_any_color;
 use impeccable_common::jsp;
+use impeccable_common::scan_path::project_of;
 use impeccable_core::js;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 static STYLESHEET_REL_RE: Lazy<Regex> =
@@ -113,23 +114,22 @@ fn linked_stylesheet_boundary(dir: &Path, home: Option<&Path>) -> Option<std::pa
     let Some(home) = home else {
         return fallback;
     };
-    let mut nearest_package: Option<&Path> = None;
-    let mut nearest_git: Option<&Path> = None;
-    for ancestor in dir.ancestors() {
-        if ancestor.parent().is_none() || ancestor == home {
-            break;
-        }
-        if ancestor.join(".git").exists() {
-            nearest_git = Some(ancestor);
-            break;
-        }
-        if nearest_package.is_none() && ancestor.join("package.json").exists() {
-            nearest_package = Some(ancestor);
-        }
-    }
-    match nearest_git.or(nearest_package) {
-        Some(marked) if allowed(marked) => Some(marked.to_path_buf()),
+    match project_of(dir, Some(home)) {
+        Some(marked) if allowed(&marked) => Some(marked),
         _ => fallback,
+    }
+}
+
+/// `boundary`, not above the canonical `scan_root` (impeccable#77): a marker between the home and what the user chose
+/// to scan (`~/src/.git`, a stray `~/Downloads/package.json`) belongs to something else. For a page outside the scan
+/// root, which only a link inside the project leads to, it is the page's own directory.
+fn bounded_by_scan_root(boundary: PathBuf, dir: &Path, scan_root: &Path) -> PathBuf {
+    if boundary.starts_with(scan_root) {
+        boundary
+    } else if dir.starts_with(scan_root) {
+        scan_root.to_path_buf()
+    } else {
+        dir.to_path_buf()
     }
 }
 
@@ -139,6 +139,18 @@ enum LinkedStylesheetRefusal {
     /// not tell a scanned page which paths outside its project exist (impeccable#38).
     Unreadable,
     TooLarge,
+    /// Inside the project, and above what was scanned. Told by the path alone, so it does not say whether it exists.
+    AboveScanRoot,
+    /// By the name in the href, so it does not say whether it exists.
+    NotAStylesheet,
+}
+
+/// Whether the path has the name of a stylesheet. A page can link any file as one, and `../.env` or
+/// `../statement.csv` can lie inside of the boundary (impeccable#77).
+fn is_named_as_stylesheet(path: &Path) -> bool {
+    const NAMES: [&str; 8] = ["css", "scss", "sass", "less", "styl", "stylus", "pcss", "postcss"];
+    path.extension()
+        .is_some_and(|ext| NAMES.iter().any(|n| ext.eq_ignore_ascii_case(n)))
 }
 
 /// Read a linked stylesheet only if it resolves, symlinks followed, inside the project root, is a regular file,
@@ -150,7 +162,8 @@ fn read_linked_stylesheet(
     use std::io::Read;
     let target =
         std::fs::canonicalize(css_path).map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
-    if !target.starts_with(boundary) {
+    // The name again, of what a link leads to: `app.css -> ../.env`.
+    if !target.starts_with(boundary) || !is_named_as_stylesheet(&target) {
         return Err(LinkedStylesheetRefusal::Unreadable);
     }
     let file = open_linked_stylesheet(&target).map_err(|_| LinkedStylesheetRefusal::Unreadable)?;
@@ -206,12 +219,13 @@ fn open_linked_stylesheet(target: &Path) -> std::io::Result<std::fs::File> {
 pub fn collect_static_css_text(
     doc: &StaticDocument,
     file_dir: &Path,
+    scan_root: Option<&Path>,
     profile: Option<&dyn ProfileSink>,
     file_path: &str,
     warn: Option<&dyn Fn(&str)>,
 ) -> String {
     let home = std::env::home_dir().and_then(|h| std::fs::canonicalize(h).ok());
-    collect_static_css_text_below(doc, file_dir, home.as_deref(), profile, file_path, warn)
+    collect_static_css_text_below(doc, file_dir, home.as_deref(), scan_root, profile, file_path, warn)
 }
 
 /// `collect_static_css_text` with the home directory given, so a test can bound the marker walk to its own scratch
@@ -220,6 +234,7 @@ fn collect_static_css_text_below(
     doc: &StaticDocument,
     file_dir: &Path,
     home: Option<&Path>,
+    scan_root: Option<&Path>,
     profile: Option<&dyn ProfileSink>,
     file_path: &str,
     warn: Option<&dyn Fn(&str)>,
@@ -236,9 +251,15 @@ fn collect_static_css_text_below(
     // JS-PARITY: the JS resolves hrefs against the lexical dir. Through a symlinked page dir, `../x.css` here is the
     // file beside the REAL dir, and warnings print canonical paths.
     let canonical_dir = std::fs::canonicalize(file_dir).ok();
-    let boundary = canonical_dir
+    let project = canonical_dir
         .as_deref()
         .and_then(|dir| linked_stylesheet_boundary(dir, home));
+    let boundary = match (&project, scan_root, canonical_dir.as_deref()) {
+        (Some(project), Some(root), Some(dir)) => {
+            Some(bounded_by_scan_root(project.clone(), dir, root))
+        }
+        _ => project.clone(),
+    };
     let file_dir = canonical_dir.unwrap_or_else(|| file_dir.to_path_buf());
     let file_dir_str = file_dir.to_string_lossy().into_owned();
     // With no boundary the root-relative search stops at the page's own dir, and every read is refused.
@@ -258,6 +279,15 @@ fn collect_static_css_text_below(
             profile,
             Meta::new("preprocess", "inline-linked-stylesheet", file_path).with_detail(href),
             || match &boundary {
+                _ if !is_named_as_stylesheet(Path::new(&css_path)) => {
+                    Err(LinkedStylesheetRefusal::NotAStylesheet)
+                }
+                Some(boundary)
+                    if !Path::new(&css_path).starts_with(boundary)
+                        && project.as_ref().is_some_and(|p| Path::new(&css_path).starts_with(p)) =>
+                {
+                    Err(LinkedStylesheetRefusal::AboveScanRoot)
+                }
                 Some(boundary) => read_linked_stylesheet(boundary, &css_path),
                 None => Err(LinkedStylesheetRefusal::Unreadable),
             },
@@ -273,11 +303,36 @@ fn collect_static_css_text_below(
                     }
                 }
             }
-            Err(LinkedStylesheetRefusal::Unreadable) => {
+            Err(LinkedStylesheetRefusal::NotAStylesheet) => {
                 if warned_missing_stylesheets.insert(css_path.clone()) {
                     if let Some(warn) = warn {
                         warn(&format!(
-                            "impeccable detect: could not read linked stylesheet {href} (resolved to {css_path}); color and custom-property rules will be incomplete\n"
+                            "impeccable detect: linked stylesheet {href} does not have the name of a stylesheet and was not read; color and custom-property rules will be incomplete\n"
+                        ));
+                    }
+                }
+            }
+            Err(LinkedStylesheetRefusal::AboveScanRoot) => {
+                if warned_missing_stylesheets.insert(css_path.clone()) {
+                    if let Some(warn) = warn {
+                        warn(&format!(
+                            "impeccable detect: linked stylesheet {href} is outside of the scanned directory ({boundary_str}) and was not read; color and custom-property rules will be incomplete. To include it, run the scan from a directory that holds both\n"
+                        ));
+                    }
+                }
+            }
+            Err(LinkedStylesheetRefusal::Unreadable) => {
+                if warned_missing_stylesheets.insert(css_path.clone()) {
+                    if let Some(warn) = warn {
+                        // `/x.css` is looked for from the page up to the boundary, so it says nothing of where it was
+                        // not looked for.
+                        let hint = if href.starts_with('/') && boundary != project {
+                            format!(". It may lie outside of the scanned directory ({boundary_str}): to include it, run the scan from a directory that holds both")
+                        } else {
+                            String::new()
+                        };
+                        warn(&format!(
+                            "impeccable detect: could not read linked stylesheet {href} (resolved to {css_path}); color and custom-property rules will be incomplete{hint}\n"
                         ));
                     }
                 }
@@ -758,6 +813,16 @@ mod linked_stylesheet_tests {
 
     /// The CSS read for a page in `dir` that links `href`, with `home` as the home directory, and its warnings.
     fn css_in(home: &Path, dir: &Path, href: &str) -> (String, Vec<String>) {
+        css_scanned_from(home, None, dir, href)
+    }
+
+    /// `css_in` for a scan that was started for `scan_root`.
+    fn css_scanned_from(
+        home: &Path,
+        scan_root: Option<&Path>,
+        dir: &Path,
+        href: &str,
+    ) -> (String, Vec<String>) {
         let html = format!(
             r#"<html><head><link rel="stylesheet" href="{href}"></head><body></body></html>"#
         );
@@ -765,7 +830,7 @@ mod linked_stylesheet_tests {
         let warnings = std::cell::RefCell::new(Vec::new());
         let warn = |m: &str| warnings.borrow_mut().push(m.to_string());
         let css =
-            collect_static_css_text_below(&doc, dir, Some(home), None, "page.html", Some(&warn));
+            collect_static_css_text_below(&doc, dir, Some(home), scan_root, None, "page.html", Some(&warn));
         (css, warnings.into_inner())
     }
 
@@ -982,6 +1047,72 @@ mod linked_stylesheet_tests {
         assert_eq!(
             exists[0].replace("probe.css", "X"),
             missing[0].replace("probe2.css", "X")
+        );
+    }
+
+    #[test]
+    fn only_a_file_with_the_name_of_a_stylesheet_is_read() {
+        let s = scratch();
+        std::fs::create_dir_all(s.join("repo/.git")).unwrap();
+        let repo = s.join("repo");
+        for name in [".env", "statement.csv", "css", "a.scss", "B.CSS"] {
+            std::fs::write(repo.join(name), "TEXT").unwrap();
+        }
+        std::os::unix::fs::symlink(repo.join(".env"), repo.join("app.css")).unwrap();
+        for name in [".env", "statement.csv", "css", "gone.csv"] {
+            let (css, warnings) = css_of(&s, &repo, "pages", &format!("../{name}"));
+            assert_eq!(css, "", "{name}");
+            assert!(warnings[0].contains("does not have the name of a stylesheet"), "{warnings:?}");
+        }
+        let (css, warnings) = css_of(&s, &repo, "pages", "../app.css");
+        assert_eq!(css, "");
+        assert!(warnings[0].contains("could not read"), "{warnings:?}");
+        for href in ["../a.scss", "../B.CSS?v=2"] {
+            assert_eq!(css_of(&s, &repo, "pages", href).0, "TEXT", "{href}");
+        }
+    }
+
+    #[test]
+    fn a_marker_above_the_scan_root_does_not_count() {
+        // impeccable#77: a downloaded site read its neighbours, by a `.git` or a `package.json` that is not its own.
+        let s = scratch();
+        let home = s.join("home");
+        let site = home.join("src/site");
+        std::fs::create_dir_all(site.join("pages")).unwrap();
+        std::fs::create_dir_all(site.join("css")).unwrap();
+        std::fs::create_dir_all(home.join("src/.git")).unwrap();
+        std::fs::write(home.join("src/work.css"), "WORK-SECRET").unwrap();
+        std::fs::write(site.join("package.json"), "{}").unwrap();
+        std::fs::write(site.join("css/app.css"), ".own{}").unwrap();
+        let pages = site.join("pages");
+        // The control: with no scan root the outer `.git` is the boundary.
+        let (css, _) = css_in(&home, &pages, "../../work.css");
+        assert!(css.contains("WORK-SECRET"), "{css:?}");
+        let (css, warnings) = css_scanned_from(&home, Some(&site), &pages, "../../work.css");
+        assert!(!css.contains("WORK-SECRET"));
+        assert!(warnings[0].contains("outside of the scanned directory"), "{warnings:?}");
+        // The same words for a file that is not there, and by a root-relative href nothing above is found.
+        let (_, missing) = css_scanned_from(&home, Some(&site), &pages, "../../gone.css");
+        assert_eq!(warnings[0].replace("work", "X"), missing[0].replace("gone", "X"));
+        let (css, warnings) = css_scanned_from(&home, Some(&site), &pages, "/work.css");
+        assert!(!css.contains("WORK-SECRET"));
+        let (_, missing) = css_scanned_from(&home, Some(&site), &pages, "/gone.css");
+        assert!(warnings[0].contains("may lie outside of the scanned directory"), "{warnings:?}");
+        assert_eq!(warnings[0].replace("work", "X"), missing[0].replace("gone", "X"));
+        // Inside of the scan root all is as before, also through `/css/app.css`.
+        for href in ["../css/app.css", "/css/app.css"] {
+            let (css, warnings) = css_scanned_from(&home, Some(&site), &pages, href);
+            assert!(css.contains(".own{}"), "{href}: {warnings:?}");
+        }
+        // A project below the scan root still bounds its own pages.
+        std::fs::create_dir_all(site.join(".git")).unwrap();
+        let (css, warnings) = css_scanned_from(&home, Some(&home.join("src")), &pages, "../../work.css");
+        assert!(!css.contains("WORK-SECRET"));
+        assert!(warnings[0].contains("could not read"), "{warnings:?}");
+        // A page outside of the scan root, by a link in the project: its own directory.
+        assert_eq!(
+            bounded_by_scan_root(home.join("src"), &pages, &site.join("css")),
+            pages
         );
     }
 

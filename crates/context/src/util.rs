@@ -144,9 +144,24 @@ pub fn is_file(p: &str) -> bool {
     Path::new(p).is_file()
 }
 
-/// `fs.readFileSync(p, 'utf-8')` or null.
+/// `fs.readFileSync(p, 'utf-8')` or null. Null too for what is not a regular file or is longer than
+/// `MAX_PROJECT_FILE_BYTES`: a checkout can link `PRODUCT.md` to `/dev/zero`, or to `/dev/stdout`, where a read waits for
+/// the process itself (impeccable#79). `/dev/stdin` and `/dev/fd/63` come from whoever called, and
+/// are read, up to that length.
 pub fn safe_read(p: &str) -> Option<String> {
-    std::fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    use impeccable_common::scan_path::{read_at_most, read_project_file, MAX_PROJECT_FILE_BYTES};
+    let path = Path::new(p);
+    let read = if is_a_given_stream(path) {
+        read_at_most(path, MAX_PROJECT_FILE_BYTES)
+    } else {
+        read_project_file(path)
+    };
+    read.ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// A name directly in `/dev` or `/dev/fd`. Not all below `/dev`, as a checkout can lie in `/dev/shm`.
+fn is_a_given_stream(path: &Path) -> bool {
+    path.parent().is_some_and(|dir| dir == Path::new("/dev") || dir == Path::new("/dev/fd"))
 }
 
 /// `JSON.parse(fs.readFileSync(p))` or null.
@@ -333,6 +348,13 @@ pub fn node_read_error(p: &str, err: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_file_in_dev_shm_is_not_a_given_stream() {
+        let given = |p: &str| is_a_given_stream(Path::new(p));
+        assert!(given("/dev/stdin") && given("/dev/fd/63"));
+        assert!(!given("/dev/shm/repo/PRODUCT.md") && !given("/repo/PRODUCT.md") && !given("PRODUCT.md"));
+    }
+
     #[test]
     fn fixed() {
         assert_eq!(to_fixed(2.5, 0), "3");

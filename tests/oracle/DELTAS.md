@@ -191,3 +191,14 @@ ordinary goldens again, not accepted deltas. The new cases
 `live-inject-csp-meta-quote-styles` and `live-inject-csp-meta-quote-styles-remove`
 pin the in-place patch of the raw content value (references kept, inserted
 sources encoded for the quote style) and the round trip.
+
+## Recorded 2026-12-24: a linked stylesheet above the scanned directory is not read
+
+impeccable#77: a page could read stylesheets up to the nearest `.git` or `package.json` above it, also where that marker
+belongs to something else. Now the scan stops at the working directory if the target is below it, else at the target.
+These cases scan `<REPO>/tests/fixtures/antipatterns` from a directory outside of the repo, and `linked-url-patterns.html`
+there links `/fixtures/antipatterns/linked-url-patterns.css`, which resolves at `tests/`. So the sweep loses the findings
+that need that sheet, and says on stderr that it could not be read. The scan of the one file reads it as before
+(`detect-fixture-json-linked-url-patterns-html`).
+
+- Moved: `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-scope-type`, `detect-scope-layout-text`, `detect-scope-both`, `detect-no-advisory-json`, `detect-no-advisory-text`.

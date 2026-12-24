@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+use impeccable_common::scan_path::{found_path_stays_inside, walked_link_stays_inside};
 use once_cell::sync::Lazy;
 use regex::Regex;
 
@@ -57,17 +58,18 @@ pub fn is_html_path(file_path: &str) -> bool {
 /// JS: file-system.mjs#walkDir. Files in `readdirSync` order (the OS order,
 /// which Node does not sort either), recursive; an unreadable dir yields [].
 pub fn walk_dir(dir: &str) -> Vec<String> {
-    walk_dir_reporting(dir, &mut |_, _| {})
+    walk_dir_reporting(dir, None, &mut |_, _| {})
 }
 
 /// JS: file-system.mjs#walkDir(dir, onReadError). An unreadable directory is
 /// reported and skipped rather than silently yielding nothing (#711).
 pub fn walk_dir_reporting(
     dir: &str,
+    home: Option<&std::path::Path>,
     on_read_error: &mut dyn FnMut(&str, &std::io::Error),
 ) -> Vec<String> {
     let root = std::fs::canonicalize(dir).ok();
-    walk_dir_within(dir, root.as_deref(), on_read_error)
+    walk_dir_within(dir, root.as_deref(), home, on_read_error)
 }
 
 /// What a directory entry is, by its own type (a symlink is not followed).
@@ -90,6 +92,7 @@ enum EntryKind {
 fn walk_dir_within(
     dir: &str,
     root: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
     on_read_error: &mut dyn FnMut(&str, &std::io::Error),
 ) -> Vec<String> {
     let mut files = Vec::new();
@@ -129,10 +132,10 @@ fn walk_dir_within(
         }
         let full = jsp::join(&[dir, &name]);
         match kind {
-            EntryKind::Dir => files.extend(walk_dir_within(&full, root, on_read_error)),
+            EntryKind::Dir => files.extend(walk_dir_within(&full, root, home, on_read_error)),
             EntryKind::File if has_scannable_extension(&name) => files.push(full),
             EntryKind::Symlink
-                if has_scannable_extension(&name) && symlink_stays_inside(&full, root) =>
+                if has_scannable_extension(&name) && symlink_stays_inside(&full, root, home) =>
             {
                 files.push(full)
             }
@@ -142,13 +145,33 @@ fn walk_dir_within(
     files
 }
 
-/// Whether the symlink at `path` resolves to a regular file inside `root`. No root (it could not be canonicalized)
-/// admits no symlink.
-fn symlink_stays_inside(path: &str, root: Option<&std::path::Path>) -> bool {
-    let Some(root) = root else {
-        return false;
+/// Whether what the link at `path` leads to is scanned by its own name too, where `path` is by its. `app.css -> .env`
+/// stays in the project, and its name would have the scan read what no scan reads. The other names of a script, a style
+/// or a page are fine (`index.js -> index.cjs`).
+pub fn is_a_link_to_another_kind(path: &std::path::Path) -> bool {
+    const SAME_KIND: [&str; 9] =
+        ["mjs", "cjs", "mts", "cts", "pcss", "postcss", "styl", "stylus", "xhtml"];
+    let scannable =
+        |p: &std::path::Path| p.file_name().is_some_and(|n| has_scannable_extension(&n.to_string_lossy()));
+    let same_kind = |p: &std::path::Path| {
+        p.extension().is_some_and(|ext| SAME_KIND.iter().any(|s| ext.eq_ignore_ascii_case(s)))
     };
-    std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(root) && real.is_file())
+    scannable(path)
+        && std::fs::canonicalize(path)
+            .is_ok_and(|real| real.is_file() && !scannable(&real) && !same_kind(&real))
+}
+
+/// Whether the symlink at `path` resolves to a regular file inside `root`, inside the project it lies in, and of a
+/// kind that is scanned. No root (it could not be canonicalized) admits no symlink.
+fn symlink_stays_inside(
+    path: &str,
+    root: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> bool {
+    let path = std::path::Path::new(path);
+    root.is_some_and(|root| walked_link_stays_inside(root, path, home))
+        && path.is_file()
+        && !is_a_link_to_another_kind(path)
 }
 
 // ─── Import graph ────────────────────────────────────────────────────────────
@@ -341,7 +364,7 @@ pub struct DetectedFramework {
 }
 
 /// JS: file-system.mjs#detectFrameworkConfig
-pub fn detect_framework_config(dir: &str) -> Option<DetectedFramework> {
+pub fn detect_framework_config(dir: &str, home: Option<&std::path::Path>) -> Option<DetectedFramework> {
     let rd = std::fs::read_dir(dir).ok()?;
     let entries: Vec<String> = rd
         .flatten()
@@ -353,7 +376,12 @@ pub fn detect_framework_config(dir: &str) -> Option<DetectedFramework> {
         };
         let config_path = jsp::join(&[dir, matched]);
         let mut port = cfg.default_port;
-        if let Some(content) = read_text(&config_path) {
+        // The name alone tells the framework. The text is read only of a regular file that is not a link out of the
+        // project: a FIFO of that name hangs the scan, and a link reads a file of the user (impeccable#79).
+        let path = std::path::Path::new(&config_path);
+        let readable = path.is_file()
+            && found_path_stays_inside(dir.as_ref(), path, home);
+        if let Some(content) = readable.then(|| read_text(&config_path)).flatten() {
             let re: &Regex = if cfg.port_re == "json" {
                 &JSON_PORT_RE
             } else {
@@ -657,6 +685,28 @@ mod tests {
         let files = walk_dir(&root.to_string_lossy());
         let names: Vec<String> = files.iter().map(|f| jsp::basename(f)).collect();
         assert_eq!(names, ["b.css"], "{files:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_framework_config_is_read_only_inside_the_project() {
+        let s = scratch();
+        let root = s.0.join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(s.0.join("outside.js"), "port: 4444").unwrap();
+        let port = |dir: &std::path::Path| {
+            detect_framework_config(&dir.to_string_lossy(), None).map(|f| (f.name, f.port))
+        };
+        let config = root.join("next.config.js");
+        std::fs::write(&config, "port: 4444").unwrap();
+        assert_eq!(port(&root), Some(("Next.js", 4444)));
+        std::fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(s.0.join("outside.js"), &config).unwrap();
+        assert_eq!(port(&root), Some(("Next.js", 3000)));
+        std::fs::remove_file(&config).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&config).status();
+        assert!(made.is_ok_and(|st| st.success()), "mkfifo is needed");
+        assert_eq!(port(&root), Some(("Next.js", 3000)));
     }
 
     #[test]
