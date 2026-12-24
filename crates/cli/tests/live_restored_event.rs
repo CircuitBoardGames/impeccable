@@ -1952,13 +1952,24 @@ fn what_live_mode_puts_into_a_page_comes_out_again() {
         assert_ne!(changed, patched, "control");
         put(&p.app("page"), &changed);
         let answer = insert();
-        assert!(answer["ok"] == json!(true) && answer["results"][0]["cspNote"].is_string(), "{answer}");
+        let note = answer["results"][0]["cspNote"].as_str().unwrap();
+        assert!(answer["ok"] == json!(true) && note.contains("`default-src 'self'; script-src 'self'`"), "{answer}");
+        assert!(!note.contains("the browser blocks"), "{answer}");
         assert_eq!(read(), changed);
+        // On another port the policy keeps live mode out, and the note says so.
+        let answer = p.json(&["live-inject", "--port", "840"]);
+        assert!(answer["results"][0]["cspNote"].as_str().unwrap().contains("does not allow http://localhost:840, so the browser blocks"), "{answer}");
         let stop = p.run(&["live-server", "stop"]);
         let out = String::from_utf8_lossy(&stop.stdout);
         assert_eq!(out.matches("The Content-Security-Policy of page was changed").count(), 1, "{out}");
         assert_eq!(read(), changed.replace(block, ""), "{add}");
     }
+    // Put back by hand, with the attribute left in: that goes, and the next start adds to the policy as ever.
+    let by_hand = policy.replace("\n  />", " data-impeccable-csp-original=\"ZGVmYXVsdC1zcmMgJ3NlbGYnOyBzY3JpcHQtc3JjICdzZWxmJw==\"\n  />");
+    assert_ne!(by_hand, policy, "control");
+    put(&p.app("page"), &by_hand);
+    assert_eq!(insert()["results"][0]["cspPatched"], json!(true));
+    assert_eq!(read(), patched);
     // An older version added less to it, and that is still taken out.
     let older = patched.replace(" 'wasm-unsafe-eval'", "");
     assert_ne!(older, patched, "control");

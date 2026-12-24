@@ -520,26 +520,27 @@ fn patched_policy(original: &str, origin: &str, q: &str, wasm: bool) -> String {
 }
 
 /// impeccable#121: whether the policy is still what `patch_csp_meta` made of `original`, for any port, in this version or one
-/// from before the WebAssembly detector. The undo writes `original` back: it took out what the user had changed since.
+/// from before the WebAssembly detector, or `original` itself, put back by hand. The undo writes `original` back: it took out
+/// what the user had changed since.
 fn is_patched_policy(now: &Attr, original: &str) -> bool {
     // An older version wrote one space for several.
     let parts = |csp: &str| -> Vec<String> {
         csp.split(';').map(|part| part.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|part| !part.is_empty()).collect()
     };
     let is = parts(&now.value);
-    LIVE_ORIGIN_RE.find_iter(&now.value).any(|origin| {
+    is == parts(original) || LIVE_ORIGIN_RE.find_iter(&now.value).any(|origin| {
         [true, false].into_iter().any(|wasm| parts(&patched_policy(original, origin.as_str(), &now.quote, wasm)) == is)
     })
 }
 
 static LIVE_ORIGIN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"http://localhost:\d+").unwrap());
 
-/// Whether a policy keeps live mode's additions, because it was changed since.
-pub fn keeps_policy(content: &str) -> bool {
-    find_csp_meta_tags(content).iter().any(|tag| {
-        let marked = get_attr(&tag.attrs, CSP_MARKER_ATTR);
-        let (Some(marked), Some(now)) = (marked, get_attr(&tag.attrs, "content")) else { return false };
-        !is_patched_policy(&now, &String::from_utf8_lossy(&base64_decode(&marked.value)))
+/// The first policy that the undo leaves as it is, because it was changed since, and what it was before live mode.
+pub fn kept_policy(content: &str) -> Option<(String, String)> {
+    find_csp_meta_tags(content).iter().find_map(|tag| {
+        let now = get_attr(&tag.attrs, "content")?;
+        let before = String::from_utf8_lossy(&base64_decode(&get_attr(&tag.attrs, CSP_MARKER_ATTR)?.value)).into_owned();
+        (!is_patched_policy(&now, &before)).then_some((now.value, before))
     })
 }
 

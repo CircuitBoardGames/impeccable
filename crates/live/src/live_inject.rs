@@ -5,7 +5,7 @@
 use crate::config::{page_files, validate_config, LiveConfig};
 use crate::gitignore::ensure_live_git_ignores;
 use crate::inject::tag_strategy::{
-    has_own_tag, holds_only_own_tags, insert_tag, keeps_policy, patch_csp_meta, remove_tag, revert_csp_meta, unpatch_tag_file, CSP_MARKER_ATTR,
+    has_own_tag, holds_only_own_tags, insert_tag, kept_policy, patch_csp_meta, remove_tag, revert_csp_meta, unpatch_tag_file, CSP_MARKER_ATTR,
     MARKER_CLOSE_TEXT, MARKER_OPEN_TEXT,
 };
 use crate::inject::{
@@ -161,7 +161,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
                 let _ = write_file(&abs, &updated);
                 result = json!({ "file": rel, "removed": detagged != content, "cspReverted": updated != detagged });
             }
-            results.push(with_csp_note(result, rel, &updated));
+            results.push(with_csp_note(result, rel, &updated, None));
         }
         let (healed, unhealed) = heal_inject_journal(&cwd, &[]);
         add_refused(&mut results, &unhealed);
@@ -307,7 +307,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
         let _ = write_file(&abs, &updated);
         written.push(rel.clone());
         let result = json!({ "file": rel, "inserted": true, "cspPatched": updated != with_tag });
-        results.push(with_csp_note(result, rel, &updated));
+        results.push(with_csp_note(result, rel, &updated, Some(port)));
     }
     let any_inserted = !written.is_empty();
     let mut artifacts: Vec<Value> = planned
@@ -373,12 +373,16 @@ fn read_page(rel: &str, abs: &str, insert: bool) -> Result<String, Value> {
     Ok(content.into_owned())
 }
 
-/// Says so if the page has a policy of live mode's that was changed since, and so stays as it is.
-fn with_csp_note(mut result: Value, rel: &str, content: &str) -> Value {
-    if keeps_policy(content) {
-        let note = format!(
-            "The Content-Security-Policy of {rel} was changed after live mode had added to it, so live mode leaves it alone. Take out by hand what is live mode's, http://localhost:<port>, 'wasm-unsafe-eval', blob: and the attribute {CSP_MARKER_ATTR}; the next start adds it again."
+/// Says so if the page has a policy of live mode's that was changed since, and so stays as it is. `port` is of an insert.
+fn with_csp_note(mut result: Value, rel: &str, content: &str, port: Option<i64>) -> Value {
+    if let Some((now, before)) = kept_policy(content) {
+        let mut note = format!(
+            "The Content-Security-Policy of {rel} was changed after live mode had added to it, so live mode leaves it alone. Before live mode it was `{before}`. To have it as you want it without live mode, make the change in that text, put it in place of the policy, and take out the attribute {CSP_MARKER_ATTR}."
         );
+        let allows = |origin: &str| now.split([' ', ';', '\n', '\t']).any(|source| source == origin);
+        if let Some(origin) = port.map(|port| format!("http://localhost:{port}")).filter(|origin| !allows(origin)) {
+            note += &format!(" It does not allow {origin}, so the browser blocks live mode on this page until then.");
+        }
         result["cspNote"] = json!(crate::instructions::one_line(&note));
     }
     result
