@@ -17,7 +17,7 @@ use impeccable_context::context::resolve_target_selection;
 use impeccable_context::surface_briefs::resolve_surface_brief;
 use serde_json::{json, Map, Value};
 
-const GIT_IGNORE_NOTE: &str = "This project's .gitignore is a link that leads out of it, or to nothing, so nothing was written to it: git does not ignore live mode's own files here, server.json with its token among them. Tell the user not to commit .impeccable/live.";
+const GIT_IGNORE_NOTE: &str = "This project's .gitignore is a link that leads out of it, or to nothing, so nothing was written to it: git does not ignore live mode's own files here, server.json with its token among them. Tell the user to keep .impeccable/live/server.json out of every commit.";
 
 const HELP: &str = "Usage: impeccable live
 

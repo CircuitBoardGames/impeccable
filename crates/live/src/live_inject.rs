@@ -44,7 +44,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
 /// a link there, and that write would go to what it leads to, so a link has an answer of its own.
 fn no_config(error: &str, message: Option<String>, path: &str) -> Value {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
-        return json!({ "ok": false, "error": "config_is_a_link", "message": "The live config is a link, and what it leads to is missing or no live config. Write nothing at this path: it would go to where the link leads. Tell the user; if they agree, remove the link itself and then set live mode up.", "path": path });
+        let why = message.unwrap_or_else(|| "there is no such file".to_string());
+        let text = format!("The live config is a link, and what it leads to cannot be used: {why}. Write nothing at this path: it would go to where the link leads. Tell the user. If the link is theirs, they can correct that file; if not, remove the link itself and then set live mode up.");
+        return json!({ "ok": false, "error": "config_is_a_link", "message": text, "path": path });
     }
     match message {
         Some(message) => json!({ "ok": false, "error": error, "message": message, "path": path }),

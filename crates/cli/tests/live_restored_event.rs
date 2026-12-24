@@ -1671,6 +1671,8 @@ fn a_config_that_is_a_link_is_not_called_missing_or_bad() {
         let inject = p.run(&["live-inject", "--port", "8400"]);
         let said = String::from_utf8_lossy(&inject.stderr).into_owned();
         assert!(inject.status.code() == Some(1) && !said.contains("config_missing"), "{target}: {said}");
+        let why = p.json(&boot)["message"].as_str().unwrap().contains("there is no such file");
+        assert_eq!(why, target == "victim/new.json", "it says what is wrong");
         let generate = p.json(&["live-generate", "--boot", "--selector", "h1", "--action", "bolder"]);
         assert!(generate["_instructions"].as_str().unwrap().contains("ask before you remove anything"), "{generate}");
         std::fs::remove_file(&config).unwrap();
