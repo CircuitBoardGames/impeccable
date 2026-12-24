@@ -118,7 +118,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
 
     if has("--remove") {
         if let (true, Some(r)) = (is_adapter, resolved.as_ref()) {
-            let adapter_result = adapter_remove(r, &cwd, Some(&config));
+            let adapter_result = adapter_remove(r, &cwd);
             let ok = !(adapter_result
                 .get("error")
                 .map(crate::inject::detect_utils::truthy)
@@ -224,7 +224,7 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     }
 
     if let (true, Some(r)) = (is_adapter, resolved.as_ref()) {
-        let adapter_result = adapter_apply(r, &cwd, port, token.as_deref(), Some(&config));
+        let adapter_result = adapter_apply(r, &cwd, port, token.as_deref());
         let ok = !(adapter_result
             .get("error")
             .map(crate::inject::detect_utils::truthy)

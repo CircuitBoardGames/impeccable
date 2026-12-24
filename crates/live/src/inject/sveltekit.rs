@@ -76,16 +76,15 @@ pub fn detect_sveltekit_project(
     })
 }
 
-/// JS: applySvelteKitLiveAdapter({ cwd, port, token, config })
+/// JS: applySvelteKitLiveAdapter({ cwd, port, token, config }), for the project that was detected
 pub fn apply_sveltekit_live_adapter(
     cwd: &str,
     port: i64,
     token: Option<&str>,
-    config: Option<&LiveConfig>,
+    detected: &SvelteKitProject,
 ) -> Value {
-    let Some(detected) = detect_sveltekit_project(cwd, config) else {
-        return Value::Null;
-    };
+    // impeccable#112: not detected again. The heal of a committed journal can delete the layout that was checked, and a second
+    // look then finds another.
     ensure_svelte_live_root_component(cwd, port, token);
     let layout_rel = detected.layout_file.clone();
     let layout_abs = jsp::join(&[cwd, &layout_rel]);
@@ -107,11 +106,8 @@ pub fn apply_sveltekit_live_adapter(
     })
 }
 
-/// JS: removeSvelteKitLiveAdapter({ cwd, config })
-pub fn remove_sveltekit_live_adapter(cwd: &str, config: Option<&LiveConfig>) -> Value {
-    let Some(detected) = detect_sveltekit_project(cwd, config) else {
-        return Value::Null;
-    };
+/// JS: removeSvelteKitLiveAdapter({ cwd, config }), for the project that was detected
+pub fn remove_sveltekit_live_adapter(cwd: &str, detected: &SvelteKitProject) -> Value {
     let layout_abs = jsp::join(&[cwd, &detected.layout_file]);
     let mut removed = false;
     if exists(&layout_abs) {

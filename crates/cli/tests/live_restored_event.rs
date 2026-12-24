@@ -1757,18 +1757,24 @@ fn an_adapter_touches_no_file_outside_the_project() {
             let insert = |port: &str| p.json(&["live-inject", "--port", port]);
             let first = insert("8400");
             assert!(first["ok"] == json!(true) && first["adapter"] == json!(adapter), "control: {first}");
-            // What live mode wrote is now elsewhere, so that an insert for another port and a removal would both change it.
+            // What live mode wrote is now elsewhere, so that a removal would change it, and an insert for another port what
+            // holds the port: all but the layout and the root route.
             let other = p.tmp.join("other");
             std::fs::create_dir(&other).unwrap();
-            std::fs::rename(p.app(link), other.join("target")).unwrap();
-            std::os::unix::fs::symlink(other.join("target"), p.app(link)).unwrap();
+            let there = other.join(Path::new(link).file_name().unwrap());
+            std::fs::rename(p.app(link), &there).unwrap();
+            std::os::unix::fs::symlink(&there, p.app(link)).unwrap();
             let before = tree(&other);
             let is_file = link == file;
             if own_repo && !(is_file && made) {
                 // A monorepo may keep them beside the app.
-                assert_eq!(insert("8401")["ok"], json!(true), "{adapter} {link}");
-                assert_eq!(p.json(&["live-inject", "--remove"])["ok"], json!(true), "{adapter} {link}");
-                assert!(!tree(&other).iter().any(|(_, text)| text.contains("mpeccable")), "{adapter} {link}");
+                let has_code = || tree(&other).iter().any(|(_, text)| text.contains("mpeccable"));
+                for _ in 0..2 {
+                    assert_eq!(p.json(&["live-inject", "--remove"])["ok"], json!(true), "{adapter} {link}");
+                    assert!(!has_code(), "{adapter} {link}");
+                    assert_eq!(insert("8401")["ok"], json!(true), "{adapter} {link}");
+                    assert!(has_code(), "{adapter} {link}");
+                }
                 continue;
             }
             let error = if own_repo { "file_is_a_link" } else { "file_outside_project" };
@@ -1781,9 +1787,42 @@ fn an_adapter_touches_no_file_outside_the_project() {
             refused(p.json(&["live-inject", "--remove"]));
             // Nor is a file made there.
             if is_file && made {
-                std::fs::remove_file(other.join("target")).unwrap();
+                std::fs::remove_file(&there).unwrap();
                 assert_eq!(insert("8401")["results"][0]["error"], json!("file_outside_project"), "a link to nothing");
                 assert!(tree(&other).is_empty(), "{adapter} {link}");
+            }
+        }
+    }
+    // A committed journal has the ordinary layout deleted by another name. The next one that SvelteKit would take is a link out.
+    let p = Project::new("adapter-second-look");
+    sveltekit(&p);
+    put(&p.tmp.join("other/layout.svelte"), "<slot />\n");
+    std::fs::create_dir_all(p.app("src/routes/(app)")).unwrap();
+    std::os::unix::fs::symlink(p.tmp.join("other/layout.svelte"), p.app("src/routes/(app)/+layout.svelte")).unwrap();
+    std::os::unix::fs::symlink("src", p.app("alias")).unwrap();
+    let record = json!({ "kind": "created", "path": "alias/routes/+layout.svelte", "marker": "<slot" });
+    put(&p.app(".impeccable/live/inject-journal.json"), &json!({ "version": 1, "artifacts": [record] }).to_string());
+    p.json(&["live-inject", "--port", "8400"]);
+    assert_eq!(std::fs::read_to_string(p.tmp.join("other/layout.svelte")).unwrap(), "<slot />\n");
+    // A file that is patched is read as text and written back: no database, by a link or not, and no file of another kind.
+    let blob = b"SQLite\xff\xfe\x00".to_vec();
+    for (n, (make, file)) in [(&sveltekit as &dyn Fn(&Project), layout), (&tanstack, route)].into_iter().enumerate() {
+        for (m, (target, content, error)) in
+            [("dev.db", blob.clone(), "file_is_a_link"), (".env", b"KEY=1\n".to_vec(), "file_is_a_link"), ("", blob.clone(), "file_not_text")].into_iter().enumerate()
+        {
+            let p = Project::new(&format!("adapter-kind-{n}{m}"));
+            make(&p);
+            let at = if target.is_empty() { p.app(file) } else { p.app(target) };
+            std::fs::write(&at, &content).unwrap();
+            if !target.is_empty() {
+                std::fs::remove_file(p.app(file)).unwrap();
+                std::os::unix::fs::symlink(&at, p.app(file)).unwrap();
+            }
+            for args in [&["live-inject", "--port", "8400"][..], &["live-inject", "--remove"]] {
+                let answer = p.json(args);
+                assert_eq!(answer["results"][0]["error"], json!(error), "{file} {target}: {answer}");
+                assert!(answer["results"][0]["hint"].as_str().unwrap().contains(file), "{answer}");
+                assert_eq!(std::fs::read(&at).unwrap(), content, "{file} {target}");
             }
         }
     }

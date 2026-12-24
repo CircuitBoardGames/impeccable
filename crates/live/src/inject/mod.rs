@@ -222,38 +222,46 @@ pub fn undo_patch(patch: &str, content: &str) -> Option<String> {
 
 /// impeccable#112: an adapter writes, patches and deletes files at fixed paths, and a checkout can commit a link there. Each
 /// of its files must be one that `may_name` allows, as the pages of the config must. One that live mode makes and deletes is
-/// no link itself either: it would go over whatever file the link leads to, an untracked one of the project too. If one file
-/// is refused, none is touched.
-fn adapter_refusal(resolved: &ResolvedFramework, cwd: &str) -> Option<Value> {
-    describe_inject_artifacts(Some(resolved), &[]).iter().find_map(|artifact| {
+/// no link itself either: it would go over whatever file the link leads to, an untracked one of the project too. One that it
+/// patches may be a link to a file of its own kind, and is text: what is written back is what was read as text. If one file
+/// is refused, the adapter touches none. `left` says what that means for the insert or the removal.
+fn adapter_refusal(resolved: &ResolvedFramework, cwd: &str, left: &str) -> Option<Value> {
+    let artifacts = describe_inject_artifacts(Some(resolved), &[]);
+    let files: Vec<&str> = artifacts.iter().filter_map(|a| a["path"].as_str()).collect();
+    artifacts.iter().find_map(|artifact| {
         let file = artifact["path"].as_str()?;
-        let is_link = || std::fs::symlink_metadata(jsp::join(&[cwd, file])).is_ok_and(|m| m.is_symlink());
+        let at = jsp::join(&[cwd, file]);
+        let is_link = std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_symlink());
+        let other_kind = || std::fs::canonicalize(&at).map_or(true, |to| to.extension() != std::path::Path::new(file).extension());
+        let not_text = || std::fs::read_to_string(&at).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
         let (error, why) = if !crate::source_search::may_name(file, cwd) {
             ("file_outside_project", "leads out of the project and its git repository, or to nothing")
-        } else if artifact["kind"] == "created" && is_link() {
-            ("file_is_a_link", "is a link, and live mode makes and deletes a file of its own there")
+        } else if is_link && (artifact["kind"] == "created" || other_kind()) {
+            ("file_is_a_link", "is a link where live mode needs a file of its own, or leads to a file of another kind")
+        } else if artifact["kind"] == "patched" && not_text() {
+            ("file_not_text", "cannot be read as UTF-8 text")
         } else {
             return None;
         };
-        let hint = format!("{file} {why}. No file was changed. If an older version of live mode wrote through the link, take that out by hand.");
+        // The checkout names some of them.
+        let hint = crate::instructions::one_line(&format!("{file} {why}. {left}: {}.", files.join(", ")));
         Some(json!({ "file": file, "adapter": resolved.name.as_str(), "error": error, "hint": hint }))
     })
 }
 
 /// JS: framework.inject.apply(...) for adapters. `Value::Null` mirrors an
-/// adapter returning null (SvelteKit when detection no longer holds).
+/// adapter returning null.
 pub fn adapter_apply(
     resolved: &ResolvedFramework,
     cwd: &str,
     port: i64,
     token: Option<&str>,
-    config: Option<&LiveConfig>,
 ) -> Value {
-    if let Some(refusal) = adapter_refusal(resolved, cwd) {
+    if let Some(refusal) = adapter_refusal(resolved, cwd, "None of the adapter's files was written") {
         return refusal;
     }
     match &resolved.project {
-        Project::SvelteKit(_) => sveltekit::apply_sveltekit_live_adapter(cwd, port, token, config),
+        Project::SvelteKit(p) => sveltekit::apply_sveltekit_live_adapter(cwd, port, token, p),
         Project::Nuxt(p) => nuxt::apply_nuxt_live_adapter(cwd, port, token, p),
         Project::TanStack(p) => tanstack::apply_tanstack_live_adapter(cwd, port, token, p),
         Project::Generic(_) => Value::Null,
@@ -264,13 +272,12 @@ pub fn adapter_apply(
 pub fn adapter_remove(
     resolved: &ResolvedFramework,
     cwd: &str,
-    config: Option<&LiveConfig>,
 ) -> Value {
-    if let Some(refusal) = adapter_refusal(resolved, cwd) {
+    if let Some(refusal) = adapter_refusal(resolved, cwd, "The adapter took nothing out. Live mode's code may still be in these files, and is to be taken out by hand") {
         return refusal;
     }
     match &resolved.project {
-        Project::SvelteKit(_) => sveltekit::remove_sveltekit_live_adapter(cwd, config),
+        Project::SvelteKit(p) => sveltekit::remove_sveltekit_live_adapter(cwd, p),
         Project::Nuxt(p) => nuxt::remove_nuxt_live_adapter(cwd, p),
         Project::TanStack(p) => tanstack::remove_tanstack_live_adapter(cwd, p),
         Project::Generic(_) => Value::Null,
