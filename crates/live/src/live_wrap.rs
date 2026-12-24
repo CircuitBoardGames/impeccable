@@ -208,8 +208,14 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
         1
     };
 
+    let written = match crate::live_accept::wrapper_to_replace(&id, &lines, &target_file, false, defer_source_write, io) {
+        Ok(written) => written,
+        Err(code) => return code,
+    };
     let m: ElementMatch;
-    if let Some(text) = &text {
+    if let Some(w) = &written {
+        m = w.range;
+    } else if let Some(text) = &text {
         let mut candidates: Vec<ElementMatch> = Vec::new();
         for q in &queries {
             for c in find_all_elements(&lines, q, tag.as_deref()) {
@@ -286,10 +292,14 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
     let is_jsx = comment_syntax.0 == "{/*";
     let indent = leading_ws(&lines[start_line]);
 
-    let mut original_lines: Vec<String> = lines[start_line..=end_line].to_vec();
+    let mut original_lines: Vec<String> = match written.as_ref().and_then(|w| w.original.clone()) {
+        Some(original) => original,
+        None => lines[start_line..=end_line].to_vec(),
+    };
 
     // Buffer-aware original.
-    let pending_entries = read_buffer(&cwd, &env).entries;
+    // The original in a wrapper has the staged edits already.
+    let pending_entries = if written.is_some() { Vec::new() } else { read_buffer(&cwd, &env).entries };
     let target_abs = jsp::resolve(&cwd, &[&target_file]);
     if page_url.is_none() {
         let affecting = pending_entries
@@ -377,7 +387,7 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
     };
     let original_indented = reindent_original("    ");
     let rel_target_file = jsp::to_posix(&jsp::relative("/", &cwd, &target_abs));
-    let use_svelte_component = resolve_source_traits(&target_file).preview == "component"
+    let use_svelte_component = written.is_none() && resolve_source_traits(&target_file).preview == "component"
         && should_use_svelte_component_injection(&target_file, &env);
 
     let style_contents = if is_jsx {
@@ -496,6 +506,10 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
         out.insert("wrapperBlock".into(), Value::String(block.clone()));
         out.insert("replaceStartLine".into(), json!(rs));
         out.insert("replaceEndLine".into(), json!(re));
+        if let Some(w) = &written {
+            out.insert("replacesWrapper".into(), Value::Bool(true));
+            out.insert("variantsWritten".into(), json!(w.variants));
+        }
     }
     if let Some(session) = &svelte_session {
         out.insert(

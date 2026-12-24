@@ -26,6 +26,12 @@ fn s(v: Option<&Value>) -> Option<String> {
     }
 }
 
+/// An element's text as the verbs compare it: whitespace collapsed first, and then the first 80 characters. The other way round, the
+/// indentation of the source took up most of the 80, and two siblings looked the same (impeccable#100).
+pub fn locator_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect()
+}
+
 fn normalize_target(target: &Map<String, Value>) -> Target {
     let classes = match target.get("classes") {
         Some(Value::Array(a)) => a
@@ -41,7 +47,7 @@ fn normalize_target(target: &Map<String, Value>) -> Target {
         _ => String::new(),
     };
     let text = match target.get("textContent") {
-        Some(Value::String(t)) => t.trim().chars().take(80).collect::<String>(),
+        Some(Value::String(t)) => locator_text(t),
         _ => String::new(),
     };
     Target {
@@ -216,6 +222,8 @@ pub fn error_code(error: &str) -> &'static str {
         "file_is_generated",
         "manual_edit_buffer_apply_failed",
         "missing_page_url_with_pending_edits",
+        "session_wrapper_exists",
+        "session_wrapper_unclear",
     ]
     .into_iter()
     .find(|code| error.starts_with(&format!("{{\"error\":\"{}\"", code)))

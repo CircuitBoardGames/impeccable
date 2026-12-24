@@ -24,6 +24,16 @@ describe('live-browser source contracts', () => {
     assert.match(body, /anchor, anchorMatches,/);
   });
 
+  it('cuts the text of the picked element after its indentation is gone, and keeps its lines', () => {
+    const text = SOURCE.match(/function extractContext\(el\) \{[\s\S]*?textContent: (.*),\n/)?.[1];
+    assert.ok(text);
+    const of = (textContent) => runInNewContext(text, { el: { textContent } });
+    const pad = '\r\n' + ' '.repeat(600);
+    assert.equal(of(`${pad}Starter  plan${pad}\t${pad}$9 a month${pad}`), 'Starter plan\n$9 a month');
+    assert.equal(of('x'.repeat(600)).length, 500);
+    assert.equal(of(null), '');
+  });
+
   for (const annotated of [false, true]) {
     for (const outcome of ['created', 'failed', 'superseded']) {
       it(`${annotated ? 'annotated' : 'plain'} generation checkpoints only its acknowledged current session (${outcome})`, async () => {

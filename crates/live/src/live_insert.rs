@@ -254,7 +254,14 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
         }
     };
     let lines: Vec<String> = content.split('\n').map(String::from).collect();
-    let resolved = resolve_element_match(&lines, &queries, tag.as_deref(), text.as_deref());
+    let written = match crate::live_accept::wrapper_to_replace(&id, &lines, &target_file, true, defer_source_write, io) {
+        Ok(written) => written,
+        Err(code) => return code,
+    };
+    let resolved = match &written {
+        Some(w) => Resolved::Match(w.range),
+        None => resolve_element_match(&lines, &queries, tag.as_deref(), text.as_deref()),
+    };
     let m = match resolved {
         Resolved::Ambiguous(candidates) => {
             eprintln(
@@ -283,7 +290,7 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
     let comment_syntax = detect_comment_syntax(&target_file);
     let style_mode = detect_style_mode(&target_file);
     let is_jsx = comment_syntax.0 == "{/*";
-    let splice_index = if position == "before" {
+    let splice_index = if position == "before" || written.is_some() {
         start_line
     } else {
         end_line + 1
@@ -292,7 +299,7 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
 
     // impeccable#85: a session root that resolves outside the project is not written to; the insert falls back to
     // the in-source wrapper, as with IMPECCABLE_LIVE_SVELTE_COMPONENT=0. Its session directory too (#87).
-    if should_use_svelte_component_injection(&target_file, &env) && session_dir_inside(&cwd, &id) {
+    if written.is_none() && should_use_svelte_component_injection(&target_file, &env) && session_dir_inside(&cwd, &id) {
         let anchor_end = end_line.min(lines.len() - 1);
         let session = scaffold_svelte_component_insert_session(
             &id,
@@ -347,7 +354,7 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
 
     let mut deferred: Option<(String, usize, usize)> = None;
     if defer_source_write {
-        deferred = Some((wrapper_lines.join("\n"), splice_index + 1, splice_index));
+        deferred = Some((wrapper_lines.join("\n"), splice_index + 1, written.as_ref().map_or(splice_index, |w| w.range.end_line + 1)));
     } else {
         let mut new_lines: Vec<String> = Vec::new();
         new_lines.extend_from_slice(&lines[..splice_index.min(lines.len())]);
@@ -366,6 +373,10 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
         out.insert("wrapperBlock".into(), Value::String(block.clone()));
         out.insert("replaceStartLine".into(), json!(rs));
         out.insert("replaceEndLine".into(), json!(re));
+        if let Some(w) = &written {
+            out.insert("replacesWrapper".into(), Value::Bool(true));
+            out.insert("variantsWritten".into(), json!(w.variants));
+        }
     }
     out.insert("insertLine".into(), json!(insert_line + 1));
     out.insert("commentSyntax".into(), comment_syntax_value(comment_syntax));

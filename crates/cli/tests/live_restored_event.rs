@@ -1534,6 +1534,85 @@ fn the_tag_gets_no_token_of_another_project() {
     assert!(page.contains("/live.js") && !page.contains("hidden") && !page.contains(&token), "{page}");
 }
 
+/// impeccable#96: a session restored after a restart was scaffolded inside its own wrapper, and the agent put a second one in there.
+#[test]
+fn a_session_restored_after_a_restart_keeps_one_wrapper() {
+    for (kind, event) in [("replace", generate()), ("insert", insert()), ("jsx", generate()), ("jsx-insert", insert())] {
+        let mut p = Project::html(&format!("again-{kind}"));
+        if kind.starts_with("jsx") {
+            std::fs::remove_file(p.app("index.html")).unwrap();
+            put(&p.app("src/Page.jsx"), "export default function Page() {\n  return (\n    <main>\n      <h1 id=\"hero\">Hi</h1>\n    </main>\n  );\n}\n");
+        }
+        // The agent's one edit: a variant that has the id of the original, at the marker.
+        let edit = |p: &Project, event: &Value, variants: usize| {
+            let scaffold = &event["scaffold"];
+            assert_eq!(scaffold["sourceWritten"], json!(false), "{kind}: {event}");
+            let file = p.app(scaffold["file"].as_str().unwrap());
+            let source = std::fs::read_to_string(&file).unwrap();
+            let lines: Vec<&str> = source.split('\n').collect();
+            let at = |key: &str| scaffold[key].as_u64().unwrap() as usize;
+            let mut block = Vec::new();
+            for line in scaffold["wrapperBlock"].as_str().unwrap().split('\n') {
+                block.push(line);
+                if line.contains("insert below this line") {
+                    // In JSX with a `>` in an attribute, which ends no tag.
+                    let html = "<h1 id=\"hero\">Hi, bolder</h1>";
+                    let jsx = "<h1 id=\"hero\">Hi, bolder<div className=\"veil\" onClick={() => close()} /></h1>";
+                    for start in ["<div data-impeccable-variant=\"1\">", "<div data-impeccable-variant=\"2\">", "<div data-impeccable-variant=\"3\">"].iter().take(variants) {
+                        block.extend([*start, if kind.starts_with("jsx") { jsx } else { html }, "</div>"]);
+                    }
+                }
+            }
+            let new = [&lines[..at("replaceStartLine") - 1], &block, &lines[at("replaceEndLine")..]].concat().join("\n");
+            std::fs::write(&file, &new).unwrap();
+            new
+        };
+        let first = p.restored(&event);
+        assert!(first["scaffold"].get("replacesWrapper").is_none(), "{kind}: {first}");
+        let once = edit(&p, &first, 1);
+        assert_eq!(once.matches(&format!("impeccable-variants-start {ID}")).count(), 1, "control: {kind}: {once}");
+        p.kill();
+        p.start();
+        let again = p.poll();
+        assert_eq!(again["scaffold"]["replacesWrapper"], json!(true), "{kind}: {again}");
+        assert!(text(&again).contains("a wrapper of this session") && !text(&again).contains("NOT in source yet"), "{kind}: {again}");
+        assert_eq!(again["scaffold"]["variantsWritten"], json!(1), "{kind}: {again}");
+        assert_eq!(edit(&p, &again, 1), once, "{kind}");
+        // By hand the verb writes nothing where a wrapper is, and says why. The other verb does not take it for its own.
+        let verbs: [&[&str]; 2] = [&["live-wrap"], &["live-insert", "--position", "after"]];
+        for (n, verb) in verbs.iter().enumerate() {
+            let out = p.run(&[verb, &["--id", ID, "--element-id=hero"][..]].concat());
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            let own = (n == 1) == kind.contains("insert");
+            assert!(out.status.code() == Some(1) && said.contains(if own { "session_wrapper_exists" } else { "session_wrapper_unclear" }), "{kind} {verb:?}: {said}");
+        }
+        assert_eq!(std::fs::read_to_string(p.app(again["scaffold"]["file"].as_str().unwrap())).unwrap(), once, "{kind}");
+        // With all variants there, only the reply was lost.
+        edit(&p, &again, 3);
+        p.kill();
+        p.start();
+        let done = p.poll();
+        assert!(done["scaffold"]["variantsWritten"] == json!(3) && text(&done).contains("with all its variants"), "{kind}: {done}");
+    }
+}
+
+/// impeccable#100: the indentation of the source took up the 80 characters that tell two siblings apart.
+#[test]
+fn an_indented_text_still_tells_two_siblings_apart() {
+    let mut p = Project::html("siblings");
+    let card = |name: &str| format!("<p class=\"card\">The same start\n{}{name}\n</p>\n", " ".repeat(100));
+    put(&p.app("index.html"), &format!("<html>\n<body>\n{}{}</body>\n</html>\n", card("first"), card("second")));
+    let element = |name: &str| json!({ "tagName": "p", "id": "", "classes": ["card"], "textContent": format!("The same start\n{}{name}\n", " ".repeat(100)), "outerHTML": card(name) });
+    p.start();
+    for (id, name, line) in [(ID, "second", 6), ("cafe0123", "first", 3)] {
+        let answer = p.request("POST", "/events", &with(generate(), json!({ "id": id, "element": element(name) })));
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let event = p.poll();
+        assert_eq!((&event["id"], &event["scaffold"]["replaceStartLine"]), (&json!(id), &json!(line)), "{event}");
+        assert!(p.run(&["live-poll", "--reply", id, "error", "next"]).status.success());
+    }
+}
+
 /// Where no folder can hold a key, the server says that nothing will be restored: at its start, and to `live` and
 /// `live-status`, since the log of one in the background is read by nobody.
 #[test]

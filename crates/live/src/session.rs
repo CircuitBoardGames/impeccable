@@ -1270,7 +1270,8 @@ fn write_snapshot(
     payload.insert(META_NEXT_SEQ.to_string(), json!(next_seq));
     let body = serde_json::to_string(&payload).unwrap_or_default();
     payload.insert(META_MAC.to_string(), json!(signer.sign("snapshot", id, &body)));
-    let _ = crate::util::write_file(
+    // Replaced, not written over: a reader finds the old one or the new one, never half of it (impeccable#101).
+    let _ = crate::util::write_file_atomic(
         path,
         &format!("{}\n", crate::util::json_pretty(&Value::Object(payload))),
     );
@@ -1341,6 +1342,22 @@ mod tests {
             Some("discarded")
         );
         assert!(!has_diag(&snap, "carbonize_cleanup_required"));
+    }
+
+    /// impeccable#101: a reader could find a snapshot that was half written. It is another file each time.
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_is_replaced_and_not_written_over() {
+        use std::os::unix::fs::MetadataExt;
+        let p = Proj::new();
+        std::fs::create_dir_all(p.sessions()).unwrap();
+        let path = p.sessions().join("abc.snapshot.json");
+        let write = |n: i64| write_snapshot(&path.to_string_lossy(), "abc", &Map::new(), n, n, &Signer::new(&p.cwd(), &p.env(), true));
+        write(1);
+        let first = std::fs::File::open(&path).unwrap();
+        write(2);
+        assert_ne!(first.metadata().unwrap().ino(), std::fs::metadata(&path).unwrap().ino());
+        assert_eq!(std::fs::read_dir(p.sessions()).unwrap().count(), 1, "nothing is left beside it");
     }
 
     /// impeccable#89: a project in a temp directory, removed when the test ends.

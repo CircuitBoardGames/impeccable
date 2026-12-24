@@ -112,9 +112,12 @@ export function makeProcId() {
  * @param {string} [opts.procId] match `IMPECCABLE_TEST_PROC_ID=<procId>` exactly.
  * @param {string} [opts.repo]   a checkout path; matched as its `repoMarker()`
  *                               hash, never as the path itself.
+ * @param {boolean} [opts.anyCommand] every process with the marker, not only live
+ *                               servers. For the reaper of one dead test process:
+ *                               its dev servers were left running (impeccable#101).
  * @returns {{pid:number, command:string}[]}
  */
-export function findLiveServers({ runId, procId, repo } = {}) {
+export function findLiveServers({ runId, procId, repo, anyCommand = false } = {}) {
   const markers = [];
   if (runId) markers.push(`${RUN_ID_ENV}=${assertMarkerValue(runId)}`);
   if (procId) markers.push(`${PROC_ID_ENV}=${assertMarkerValue(procId)}`);
@@ -130,7 +133,7 @@ export function findLiveServers({ runId, procId, repo } = {}) {
   for (const pid of matched) {
     if (pid === process.pid) continue;
     const command = commands.get(pid);
-    if (!command || !LIVE_SERVER_RE.test(command)) continue;
+    if (!command || !(anyCommand || LIVE_SERVER_RE.test(command))) continue;
     out.push({ pid, command });
   }
   return out.sort((a, b) => a.pid - b.pid);

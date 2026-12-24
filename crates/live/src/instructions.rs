@@ -90,9 +90,8 @@ fn locator_flags(el: Option<&Value>) -> String {
         Some(v) if truthy(Some(v)) => js_str(Some(v)),
         _ => String::new(),
     };
-    // As the verbs compare it: whitespace collapsed, the first 80 characters.
     let text = el.and_then(|e| e.get("textContent")).and_then(|t| t.as_str()).map(one_line).unwrap_or_default();
-    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+    let text = crate::preflight::locator_text(&text);
     [("element-id", get("id")), ("classes", get("classes")), ("tag", get("tagName")), ("text", text)]
         .iter()
         .map(|(flag, v)| format!(" --{}=\"{}\"", flag, quoted_value(v)))
@@ -148,7 +147,24 @@ pub fn instructions_for_event(event: &Map<String, Value>, self_cmd: &str) -> Opt
                 .get("_completionAck")
                 .and_then(|a| a.get("ok"))
                 == Some(&Value::Bool(true));
-            Some(if ack_ok {
+            // The poll acknowledges a discard that failed too, as an error.
+            let result = |key: &str| event.get("_acceptResult").and_then(|r| r.get(key));
+            let failed = result("handled") == Some(&Value::Bool(false));
+            Some(if failed && result("mode").and_then(Value::as_str) == Some("fallback") {
+                format!(
+                    "The session lived in a generated file: remove its temporary wrapper from `_acceptResult.file`, run {} --id {} --discarded, then poll again.",
+                    script_cmd(self_cmd, "live-complete"),
+                    id
+                )
+            } else if failed {
+                format!(
+                    "The original was NOT restored: `_acceptResult.error` says why. Run {} --id {} --discard again. When it answers handled: true, or no marker of this session is left in the source, run {} --id {} --discarded; otherwise tell the user. Then poll again.",
+                    script_cmd(self_cmd, "live-accept"),
+                    id,
+                    script_cmd(self_cmd, "live-complete"),
+                    id
+                )
+            } else if ack_ok {
                 "Original restored and durable completion acknowledged; nothing to do. Poll again.".to_string()
             } else {
                 format!(
@@ -298,14 +314,29 @@ fn deferred_wrapper_instructions(event: &Map<String, Value>, scaffold: &Value) -
         ),
         _ => String::new(),
     };
+    let there = wrapper_from_before(event, scaffold).unwrap_or_else(|| "The wrapper is NOT in source yet.".to_string());
     format!(
-        "The wrapper is NOT in source yet. In ONE edit to {}: splice preview CSS plus all {} variants into scaffold.wrapperBlock at the \"Variants: insert below this line\" marker, then replace lines {}-{}{} with the result. Two separate writes reload the framework mid-publish and strand the browser at 0/N. Author CSS per the returned cssAuthoring contract; each variant div holds exactly ONE top-level element (same tag as the original); first visible, others display: none. On JSX/TSX wrap the <style> content in a template literal and use className / style={{{{...}}}}.",
+        "{} In ONE edit to {}: splice preview CSS plus all {} variants into scaffold.wrapperBlock at the \"Variants: insert below this line\" marker, then replace lines {}-{}{} with the result. Two separate writes reload the framework mid-publish and strand the browser at 0/N. Author CSS per the returned cssAuthoring contract; each variant div holds exactly ONE top-level element (same tag as the original); first visible, others display: none. On JSX/TSX wrap the <style> content in a template literal and use className / style={{{{...}}}}.",
+        there,
         js_str(scaffold.get("file")),
         js_str(event.get("count")),
         js_str(scaffold.get("replaceStartLine")),
         js_str(scaffold.get("replaceEndLine")),
         insert_note
     )
+}
+
+/// What the agent is told where the file has a wrapper of the session already, from before a restart (impeccable#96). With all of its
+/// variants there, only the reply can have been lost.
+fn wrapper_from_before(event: &Map<String, Value>, scaffold: &Value) -> Option<String> {
+    let written = crate::util::js_number(scaffold.get("variantsWritten"))?;
+    let all = crate::util::js_number(event.get("count")).is_some_and(|count| written >= count);
+    let lines = format!("lines {}-{} of {}", js_str(scaffold.get("replaceStartLine")), js_str(scaffold.get("replaceEndLine")), js_str(scaffold.get("file")));
+    Some(if all {
+        format!("The file has a wrapper of this session from before the restart, {lines}, with all its variants. If they are complete and answer the request, change nothing and go on to the reply. Only if not:")
+    } else {
+        format!("The file has a wrapper of this session from before the restart: {lines} are all of it, with what was written in it.")
+    })
 }
 
 fn insert_scaffold_instructions(event: &Map<String, Value>, self_cmd: &str) -> String {
@@ -337,6 +368,16 @@ fn insert_scaffold_instructions(event: &Map<String, Value>, self_cmd: &str) -> S
     }
     if let Some(s) = scaffold {
         if s.get("sourceWritten") == Some(&Value::Bool(false)) {
+            if let Some(there) = wrapper_from_before(event, s) {
+                return format!(
+                    "{} {} Splice your variants into scaffold.wrapperBlock at the marker and replace lines {}-{} of {} with the result in ONE edit.",
+                    base,
+                    there,
+                    js_str(s.get("replaceStartLine")),
+                    js_str(s.get("replaceEndLine")),
+                    js_str(s.get("file"))
+                );
+            }
             return format!(
                 "{} Splice your variants into scaffold.wrapperBlock at the marker and insert the result at line {} of {} in ONE edit.",
                 base,
@@ -467,6 +508,19 @@ mod tests {
             m.insert("origin".into(), json!(o));
         }
         m
+    }
+
+    #[test]
+    fn a_discard_that_failed_is_not_called_restored() {
+        let of = |result: Value| {
+            let event = json!({ "id": "ab12cd34", "type": "discard", "_acceptResult": result, "_completionAck": { "ok": true } });
+            instructions_for_event(event.as_object().unwrap(), "impeccable").unwrap()
+        };
+        let said = |handled: bool| of(json!({ "handled": handled, "error": "source_locked" }));
+        let generated = of(json!({ "handled": false, "mode": "fallback" }));
+        assert!(generated.contains("remove its temporary wrapper") && !generated.contains("live-accept"), "{generated}");
+        assert!(said(true).contains("nothing to do"), "{}", said(true));
+        assert!(said(false).contains("NOT restored") && said(false).contains("live-accept --id ab12cd34 --discard "), "{}", said(false));
     }
 
     #[test]

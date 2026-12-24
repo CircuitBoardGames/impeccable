@@ -1005,7 +1005,9 @@
       tagName: el.tagName.toLowerCase(), id: el.id || null,
       classes: [...el.classList],
       anchor, anchorMatches,
-      textContent: (el.textContent || '').slice(0, 500),
+      // Its indentation goes before it is cut: deep, that was all that was left of it (impeccable#100). The line ends stay, as a
+      // copy edit finds its context by the lines.
+      textContent: (el.textContent || '').slice(0, 20000).replace(/[^\S\n]+/g, ' ').replace(/ ?\n\s*/g, '\n').trim().slice(0, 500),
       outerHTML: sanitizedContextOuterHTML(el, 10000),
       computedStyles: {
         'font-family': cs.fontFamily, 'font-size': cs.fontSize,
@@ -3717,7 +3719,9 @@
       classes: el.classList ? [...el.classList].filter((cls) => cls.indexOf('impeccable-') !== 0) : [],
       originalText,
       newText,
-      textContent: (el.textContent || '').slice(0, 500),
+      // Its indentation goes before it is cut: deep, that was all that was left of it (impeccable#100). The line ends stay, as a
+      // copy edit finds its context by the lines.
+      textContent: (el.textContent || '').slice(0, 20000).replace(/[^\S\n]+/g, ' ').replace(/ ?\n\s*/g, '\n').trim().slice(0, 500),
       outerHTML: sanitizedContextOuterHTML(el, 3000) || null,
     };
   }
