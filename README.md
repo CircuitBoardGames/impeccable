@@ -446,6 +446,10 @@ Live mode edits a local checkout through a development server or local static HT
 
 Use live mode only in projects you trust to run locally. Applying copy edits automatically runs `package.json`'s optional `scripts["impeccable:manual-edit-validate"]` command in a shell, with your user permissions; review that script before using live mode in an unfamiliar checkout.
 
+Live mode also loads two packages from the project's own `node_modules`, and their code runs with your user permissions: `@babel/parser`, to check an edited `.ts`, `.tsx` or `.jsx` file after an Apply, and `svelte/compiler`, when it wraps, checks or accepts a variant in a Svelte project. A checkout that ships its own copy of either one runs that copy.
+
+Do not use live mode on a machine that other people can log in to. The page carries the token of the local helper, and any user of that machine can read it from the page. With it they can read files of the project, and stage and apply edits to its source.
+
 For production inspection, use `npx impeccable detect https://example.com` or the browser extension. These inspect the rendered page; they do not provide live variant editing or write changes back to your source.
 
 ## CLI

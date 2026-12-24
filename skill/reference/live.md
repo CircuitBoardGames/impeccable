@@ -6,6 +6,8 @@ A running dev server with HMR (Vite, Next.js, Bun, etc.), OR a static HTML file 
 
 Live editing requires a local checkout; injection into deployed production sites (including HTTPS) is unsupported. For production inspection, use `{{scripts_path}}/impeccable detect <url>` or the browser extension, not the live helper. Do not disable browser security or weaken production CSP to enable live mode.
 
+Live mode is not for a machine that other people can log in to: any user of it can read the helper's token from the page, and with it read project files and apply edits. If you know or see that the machine is shared, tell the user this before you run `live`.
+
 <codex>
 Codex: run live helper commands, the app dev server, and any dependency-installing setup with `sandbox_permissions: "require_escalated"` from the start; live mode depends on localhost and package-manager network access that the sandbox blocks.
 </codex>
