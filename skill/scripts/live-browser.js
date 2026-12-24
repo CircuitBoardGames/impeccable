@@ -4270,7 +4270,7 @@
   function notRolledBackText(rollback) {
     const files = (rollback?.rollbackFailures || []).map((failure) => failure.file).join(', ');
     if (!files) return '';
-    return 'Not rolled back: ' + files + (rollback.keptIn ? '. The text from before is in ' + rollback.keptIn : '');
+    return 'Not rolled back: ' + files + (rollback.keptIn ? '. What could be read of the text from before is in ' + rollback.keptIn : '');
   }
 
   // The server has nothing (more) to roll back or to repair: says so and closes the decision. False for any other error.

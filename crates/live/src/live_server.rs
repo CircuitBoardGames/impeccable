@@ -221,7 +221,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             let named = |f: &Value| f["file"].as_str().map(String::from);
             let left: Vec<String> = undone.iter().flat_map(|u| u["rollbackFailures"].as_array()).flatten().filter_map(named).collect();
             let left = crate::instructions::one_line(&left.join(", "));
-            let place = kept.map(|kept| format!("; the text from before is in {kept}")).unwrap_or_default();
+            let place = kept.map(|kept| format!("; what could be read of the text from before is in {kept}")).unwrap_or_default();
             io.err(&format!("[impeccable] an apply of copy edits that was cut short is not undone in {left}{place}.\n"));
         } else if let Some(kept) = kept {
             io.err(&format!("[impeccable] an apply of copy edits was cut short, and its edits are not staged any more: nothing is rolled back, and the text from before is in {kept}.\n"));

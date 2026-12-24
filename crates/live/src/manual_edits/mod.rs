@@ -15,12 +15,12 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-/// A file before an apply: whether it is there, and what it holds. Only "not found" says that it is not there: a rollback removes
-/// such a file, so one that cannot be read or looked for counts as there, without content.
+/// A file before an apply: whether it is there, and what it holds. A rollback removes one that was not there, so one that cannot be
+/// read or looked for counts as there, without content. Under a file there is nothing.
 fn before_an_apply(path: &str) -> (bool, Option<Vec<u8>>) {
     match std::fs::read(path) {
         Ok(bytes) => (true, Some(bytes)),
-        Err(e) => (e.kind() != std::io::ErrorKind::NotFound, None),
+        Err(e) => (!matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory), None),
     }
 }
 

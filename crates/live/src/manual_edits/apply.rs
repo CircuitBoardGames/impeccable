@@ -1372,14 +1372,10 @@ pub fn rollback_manual_apply_transaction(
     }
     let mut rolled: Vec<String> = Vec::new();
     let mut failures: Vec<Value> = Vec::new();
-    // Whether the transaction may hold the only copy of what could not be written back.
-    let mut only_copy = false;
     for item in arr(transaction.get("files")) {
-        let has_text = super::content_to_restore(item).is_some();
         let Some(rel) = normalize_project_file(item.get("file"), cwd) else {
             // It was the project's when the apply began; a link has come in the way since.
             failures.push(json!({ "file": item.get("file"), "reason": "outside_project" }));
-            only_copy |= has_text;
             continue;
         };
         let abs = jsp::resolve(cwd, &[&rel]);
@@ -1398,13 +1394,13 @@ pub fn rollback_manual_apply_transaction(
         match res {
             Ok(()) => rolled.push(rel),
             Err(e) => {
-                failures.push(json!({ "file": rel, "reason": "restore_failed", "message": e }));
-                only_copy |= has_text;
+                failures.push(json!({ "file": rel, "reason": "restore_failed", "message": e }))
             }
         }
     }
-    let kept = if only_copy { keep_manual_apply_transaction(cwd, env, None) } else { None };
-    if !only_copy {
+    // It may hold the only copy of what could not be written back.
+    let kept = if failures.is_empty() { None } else { keep_manual_apply_transaction(cwd, env, None) };
+    if failures.is_empty() {
         clear_manual_apply_transaction(cwd, env, tid_str.as_deref());
     }
     failures.extend(changed_beside_the_project(&transaction, cwd));
@@ -2169,15 +2165,16 @@ mod link_tests {
         put(true);
         rollback_apply_snapshot(&batch, &snapshot, &[], cwd);
         same("snapshot");
-        // One that cannot be read (a folder), or not even be looked for (under a file), is there and has no content.
+        // One that cannot be read (a folder), or not even be looked for (its name is too long), is there and has no content.
         std::fs::create_dir(app.join("web")).unwrap();
-        let unread = ["web", "index.html/a.html", "gone.html"];
+        let long = format!("{}.html", "a".repeat(300));
+        let unread = ["web", &long, "gone.html", "index.html/a.html"];
         let ops = unread.map(|file| json!({ "ref": "h1", "sourceHint": { "file": file } }));
         let batch = json!({ "entries": [{ "id": "e1", "ops": ops }] });
         let transaction = write_manual_apply_transaction(cwd, &env, &json!("/"), &batch).unwrap();
-        let expected = json!([{ "file": "web", "exists": true }, { "file": "index.html/a.html", "exists": true }, { "file": "gone.html", "exists": false, "content": "" }]);
+        let expected = json!([{ "file": "web", "exists": true }, { "file": long, "exists": true }, { "file": "gone.html", "exists": false, "content": "" }, { "file": "index.html/a.html", "exists": false, "content": "" }]);
         assert_eq!(transaction["files"], expected);
-        // It is neither removed nor emptied, and is named. A transaction without its text is not kept for it.
+        // It is neither removed nor emptied, and is named, and `live-status` goes on saying so by the transaction that is kept.
         let snapshot = snapshot_apply_event_files(&batch, cwd);
         std::fs::remove_dir(app.join("web")).unwrap();
         std::fs::write(app.join("web"), "theirs").unwrap();
@@ -2189,7 +2186,7 @@ mod link_tests {
             assert_eq!(result["rollbackFailures"][0]["message"], json!(NOT_READ), "{how}");
             assert_eq!(std::fs::read_to_string(app.join("web")).unwrap(), "theirs", "{how}");
         }
-        assert!(result["keptIn"].is_null() && !std::path::Path::new(&manual_apply_transaction_path(cwd, &env)).exists());
+        assert!(app.join(result["keptIn"].as_str().unwrap()).is_file(), "{result}");
         same("unread");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
