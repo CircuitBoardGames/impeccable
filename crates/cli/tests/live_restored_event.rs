@@ -1101,7 +1101,7 @@ fn a_rollback_restores_a_file_that_reads_as_generated_now() {
     }
 }
 
-/// impeccable#62, #107: an apply that fails, or that the end of the server cuts short, gives a Latin-1 page back as it was.
+/// impeccable#62: an apply that fails gives a Latin-1 page back as it was.
 #[test]
 fn a_rollback_gives_back_a_page_that_is_not_utf8() {
     let mut p = Project::html("latin");

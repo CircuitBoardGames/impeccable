@@ -88,11 +88,11 @@ pub struct AgentTargetPending {
     pub resolve_grace_until: Option<i64>,
 }
 
-/// One pre-apply file snapshot entry (`{ exists, content }`).
+/// One pre-apply file snapshot entry (`{ exists, content }`). No content: the file could not be read.
 #[derive(Clone, Debug)]
 pub struct FileSnapshot {
     pub exists: bool,
-    pub content: Vec<u8>,
+    pub content: Option<Vec<u8>>,
 }
 
 pub struct ApplyDeferred {

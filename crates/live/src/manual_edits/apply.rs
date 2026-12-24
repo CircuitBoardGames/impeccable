@@ -1093,27 +1093,15 @@ pub fn split_manual_apply_batch(batch: &Value, max_ops: usize) -> Vec<ApplyChunk
         .collect()
 }
 
+const NOT_READ: &str = "could not be read before the apply";
+
 /// JS: snapshotApplyEventFiles(batch, cwd)
 pub fn snapshot_apply_event_files(batch: &Value, cwd: &str) -> Vec<(String, FileSnapshot)> {
     let mut out = Vec::new();
     for rel in collect_manual_apply_files(batch, &[], cwd) {
         let abs = jsp::resolve(cwd, &[&rel]);
-        let ex = exists(&abs);
-        let content = if ex {
-            match std::fs::read(&abs) {
-                Ok(b) => b,
-                Err(_) => continue,
-            }
-        } else {
-            Vec::new()
-        };
-        out.push((
-            rel,
-            FileSnapshot {
-                exists: ex,
-                content,
-            },
-        ));
+        let (exists, content) = super::before_an_apply(&abs);
+        out.push((rel, FileSnapshot { exists, content }));
     }
     out
 }
@@ -1137,10 +1125,11 @@ pub fn rollback_apply_snapshot(
         let abs = jsp::resolve(cwd, &[&rel]);
         let res: Result<(), String> = (|| {
             if before.exists {
+                let content = before.content.as_ref().ok_or(NOT_READ)?;
                 if let Some(parent) = std::path::Path::new(&abs).parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                std::fs::write(&abs, &before.content).map_err(|e| e.to_string())?;
+                std::fs::write(&abs, content).map_err(|e| e.to_string())?;
             } else if exists(&abs) {
                 std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
             }
@@ -1287,12 +1276,11 @@ pub fn write_manual_apply_transaction(
         .iter()
         .map(|rel| {
             let abs = jsp::resolve(cwd, &[rel]);
-            let ex = exists(&abs);
-            let mut entry = json!({ "file": rel, "exists": ex });
+            let (exists, content) = super::before_an_apply(&abs);
+            let mut entry = json!({ "file": rel, "exists": exists });
             // One that cannot be read has no content here, and the rollback says so in place of emptying it.
-            let bytes = if ex { std::fs::read(&abs).ok() } else { Some(Vec::new()) };
-            if let Some(bytes) = bytes {
-                entry.as_object_mut().unwrap().extend(super::content_to_keep(&bytes));
+            if !exists || content.is_some() {
+                entry.as_object_mut().unwrap().extend(super::content_to_keep(&content.unwrap_or_default()));
             }
             entry
         })
@@ -1384,19 +1372,23 @@ pub fn rollback_manual_apply_transaction(
     }
     let mut rolled: Vec<String> = Vec::new();
     let mut failures: Vec<Value> = Vec::new();
+    // Whether the transaction may hold the only copy of what could not be written back.
+    let mut only_copy = false;
     for item in arr(transaction.get("files")) {
+        let has_text = super::content_to_restore(item).is_some();
         let Some(rel) = normalize_project_file(item.get("file"), cwd) else {
             // It was the project's when the apply began; a link has come in the way since.
             failures.push(json!({ "file": item.get("file"), "reason": "outside_project" }));
+            only_copy |= has_text;
             continue;
         };
         let abs = jsp::resolve(cwd, &[&rel]);
         let res: Result<(), String> = (|| {
             if truthy(item.get("exists")) {
+                let content = super::content_to_restore(item).ok_or(NOT_READ)?;
                 if let Some(parent) = std::path::Path::new(&abs).parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let content = super::content_to_restore(item).ok_or("could not be read before the apply")?;
                 std::fs::write(&abs, content).map_err(|e| e.to_string())?;
             } else if exists(&abs) {
                 std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
@@ -1406,13 +1398,13 @@ pub fn rollback_manual_apply_transaction(
         match res {
             Ok(()) => rolled.push(rel),
             Err(e) => {
-                failures.push(json!({ "file": rel, "reason": "restore_failed", "message": e }))
+                failures.push(json!({ "file": rel, "reason": "restore_failed", "message": e }));
+                only_copy |= has_text;
             }
         }
     }
-    // It may hold the only copy of what could not be written back.
-    let kept = if failures.is_empty() { None } else { keep_manual_apply_transaction(cwd, env, None) };
-    if failures.is_empty() {
+    let kept = if only_copy { keep_manual_apply_transaction(cwd, env, None) } else { None };
+    if !only_copy {
         clear_manual_apply_transaction(cwd, env, tid_str.as_deref());
     }
     failures.extend(changed_beside_the_project(&transaction, cwd));
@@ -2177,11 +2169,27 @@ mod link_tests {
         put(true);
         rollback_apply_snapshot(&batch, &snapshot, &[], cwd);
         same("snapshot");
-        // One that could not be read is not emptied.
-        let unread = json!({ "id": "t1", "pageUrl": "/", "entryIds": ["e1"], "files": [{ "file": "index.html", "exists": true }] });
-        std::fs::write(manual_apply_transaction_path(cwd, &env), sign(&unread, cwd, &env)).unwrap();
+        // One that cannot be read (a folder), or not even be looked for (under a file), is there and has no content.
+        std::fs::create_dir(app.join("web")).unwrap();
+        let unread = ["web", "index.html/a.html", "gone.html"];
+        let ops = unread.map(|file| json!({ "ref": "h1", "sourceHint": { "file": file } }));
+        let batch = json!({ "entries": [{ "id": "e1", "ops": ops }] });
+        let transaction = write_manual_apply_transaction(cwd, &env, &json!("/"), &batch).unwrap();
+        let expected = json!([{ "file": "web", "exists": true }, { "file": "index.html/a.html", "exists": true }, { "file": "gone.html", "exists": false, "content": "" }]);
+        assert_eq!(transaction["files"], expected);
+        // It is neither removed nor emptied, and is named. A transaction without its text is not kept for it.
+        let snapshot = snapshot_apply_event_files(&batch, cwd);
+        std::fs::remove_dir(app.join("web")).unwrap();
+        std::fs::write(app.join("web"), "theirs").unwrap();
         let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test");
-        assert_eq!(result.unwrap()["rollbackFailures"][0]["reason"], json!("restore_failed"));
+        let result = result.unwrap();
+        for (how, result) in [("transaction", &result), ("snapshot", &rollback_apply_snapshot(&batch, &snapshot, &[], cwd))] {
+            let failed: Vec<&Value> = arr(result.get("rollbackFailures")).iter().map(|f| &f["file"]).collect();
+            assert_eq!(json!(failed), json!(unread[..2]), "{how}: {result}");
+            assert_eq!(result["rollbackFailures"][0]["message"], json!(NOT_READ), "{how}");
+            assert_eq!(std::fs::read_to_string(app.join("web")).unwrap(), "theirs", "{how}");
+        }
+        assert!(result["keptIn"].is_null() && !std::path::Path::new(&manual_apply_transaction_path(cwd, &env)).exists());
         same("unread");
         std::fs::remove_dir_all(&tmp).unwrap();
     }

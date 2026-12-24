@@ -15,6 +15,15 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+/// A file before an apply: whether it is there, and what it holds. Only "not found" says that it is not there: a rollback removes
+/// such a file, so one that cannot be read or looked for counts as there, without content.
+fn before_an_apply(path: &str) -> (bool, Option<Vec<u8>>) {
+    match std::fs::read(path) {
+        Ok(bytes) => (true, Some(bytes)),
+        Err(e) => (e.kind() != std::io::ErrorKind::NotFound, None),
+    }
+}
+
 /// What a rollback keeps of a file: its text as `content`, and for one that is not UTF-8 also its `bytes` in base64, which the
 /// text cannot give back (impeccable#62).
 fn content_to_keep(bytes: &[u8]) -> Map<String, Value> {
