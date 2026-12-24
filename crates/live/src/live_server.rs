@@ -184,6 +184,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             pending_apply_deferreds: Vec::new(),
             last_poll_at: 0,
             timed_out_apply_ids: Vec::new(),
+            discarded_applies: Vec::new(),
             next_poll_id: 1,
             next_client_id: 1,
             next_apply_timer_gen: 0,
@@ -2351,10 +2352,12 @@ fn handle_manual_edit_route(
                     (buffer.entries.clone(), n)
                 }
             };
+            let undone = transaction_rollback.as_ref().filter(|r| r.get("skipped").is_none());
+            st.discarded_applies.extend(undone.and_then(|r| r["id"].as_str()).map(String::from));
             let canceled = manual_apply::cancel_pending_events(
                 &mut st,
                 page_url.as_deref(),
-                "manual_edit_discarded",
+                manual_apply::DISCARDED,
             );
             let (total, per_page) = manual_buffer::count_by_page(&cwd, &env);
             let mut details = Map::new();
@@ -2668,9 +2671,11 @@ fn handle_manual_edit_commit(
     if let Some(t) = &transaction {
         let id = t.get("id").and_then(|v| v.as_str());
         let keep = result.get("needsManualDecision") == Some(&Value::Bool(true));
-        // It is there wherever the commit undid the whole apply.
+        // The commit undid the whole apply.
         if result.get("rolledBackFiles").is_some() {
             manual_apply::snapshots_from_before(&mut lock(shared), t);
+        } else if result["applied"].as_array().is_some_and(|a| !a.is_empty()) {
+            manual_apply::snapshots_after(&mut lock(shared), t);
         }
         let some = |key: &str| result[key].as_array().is_some_and(|a| !a.is_empty());
         if some("failed") && !some("applied") && !keep {

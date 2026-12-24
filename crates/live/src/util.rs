@@ -353,6 +353,7 @@ pub fn write_file_no_mkdir(path: &str, content: &str) -> std::io::Result<()> {
 /// rename it over `path`. `std::fs::write` truncates first, so a write that
 /// fails partway (disk full, quota, EIO) leaves the file cut short; here a
 /// failed write leaves `path` exactly as it was and removes the temp file.
+/// Where no temp file can be made or renamed, an existing file is written in its place: see [`write_over`].
 /// A symlink is followed, so its target is replaced, as `fs::write` would,
 /// and an existing file keeps its permissions.
 pub fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
@@ -371,17 +372,23 @@ pub fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
 }
 
 /// Writes a file in its place, and puts the old text back if that fails: the disk can be full. So nothing is cut off before the new
-/// text is there, and the old one still has its room. A crash half way still leaves half of it.
+/// text is there, and on most file systems the old one still has its room. Where it has not (copy on write), and after a crash half
+/// way, the file is a mix of both; the error of the first says so.
 fn write_over(target: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
     use std::io::{Seek, Write};
     let before = std::fs::read(target)?;
     let mut file = std::fs::OpenOptions::new().write(true).open(target)?;
     let written = file.write_all(content).and_then(|()| file.set_len(content.len() as u64)).and_then(|()| file.sync_all());
-    if written.is_err() {
-        let _ = file.rewind().and_then(|()| file.write_all(&before));
-        let _ = file.set_len(before.len() as u64);
+    let Err(e) = written else {
+        return Ok(());
+    };
+    let back = file.rewind().and_then(|()| file.write_all(&before));
+    // Also when that stopped: what comes after it was never written over.
+    let _ = file.set_len(before.len() as u64);
+    if back.is_err() && std::fs::read(target).ok().as_ref() != Some(&before) {
+        return Err(std::io::Error::other(format!("{e}, and the text from before could not be put back: the file is a mix of both")));
     }
-    written
+    Err(e)
 }
 
 /// impeccable#116: write `<root>/<rel>`, a file of the live state. A checkout can commit a link there, or on a folder of

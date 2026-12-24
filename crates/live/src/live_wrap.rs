@@ -465,7 +465,7 @@ fn wrap_cli(args: &[String], io: &mut Io) -> i32 {
         // JS: writeFileSync throws (uncaught) -> exit 1 with the error on
         // stderr. Never print the success JSON for a wrap that is not on
         // disk: the agent would insert variants at an insertLine that does
-        // not exist. A write that fails leaves the source as it was.
+        // not exist. A write that fails leaves the source as it was, or says so.
         if let Err(e) = write_file_atomic(&target_abs, &new_lines.join("\n")) {
             eprintln(io, &format!("Error: {}, write '{}'", e, target_file));
             return 1;

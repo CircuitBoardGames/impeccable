@@ -151,6 +151,8 @@ pub struct ServerState {
     pub hide_live_bar: bool,
     pub last_poll_at: i64,
     pub timed_out_apply_ids: Vec<(String, TimedOutApply)>,
+    /// The transactions of applies that the user discarded on the way: nothing more of them goes to the agent.
+    pub discarded_applies: Vec<String>,
     pub next_poll_id: u64,
     pub next_client_id: u64,
     pub next_apply_timer_gen: u64,

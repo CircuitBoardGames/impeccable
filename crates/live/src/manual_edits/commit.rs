@@ -9,6 +9,7 @@ use crate::manual_edits::evidence::{
     arr, build_manual_edit_evidence_value, collapse_ws, count_ops, ins, js_string_or_empty,
     utf16_len,
 };
+use crate::manual_edits::apply::DISCARDED;
 use crate::manual_edits::is_generated_file;
 use crate::util::{exists, jsp, Env};
 use serde_json::{json, Map, Value};
@@ -1224,7 +1225,8 @@ fn clear_applied_entries(cwd: &str, env: &Env, applied_entry_ids: &[Value]) -> R
 
 /// The edits are in the source and still staged: whoever applies again must be told (impeccable#65).
 fn still_staged(message: String) -> Value {
-    json!({ "reason": "applied_edits_still_staged", "message": format!("The edits are in the source, but they could not be taken off the list: {message}. Discard them before the next Apply; if the page cannot, `impeccable live-discard-manual-edits` can.") })
+    // The page shows the first 300 characters.
+    json!({ "reason": "applied_edits_still_staged", "message": format!("The edits are in the source and still on the list. Discard them before the next Apply. If the page cannot, `impeccable live-discard-manual-edits` empties the list of all pages. The cause: {message}") })
 }
 
 /// JS: snapshotRollbackFiles(cwd, files)
@@ -1616,7 +1618,8 @@ struct RepairArgs<'a> {
     repair_failures: Vec<Value>,
 }
 
-fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Value {
+/// An error is only that the user discarded the edits on the way.
+fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Result<Value, String> {
     let RepairArgs {
         batch,
         cwd,
@@ -1662,6 +1665,7 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Value {
 
         let repair_result = match agent.run(&build_repair_batch(batch, Value::Object(repair))) {
             Ok(v) => v,
+            Err(message) if message == DISCARDED => return Err(message),
             Err(message) => {
                 current_failures = vec![json!({
                     "reason": "repair_agent_failed",
@@ -1741,7 +1745,7 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Value {
         for (k, v) in counts {
             m.insert(k, v);
         }
-        return Value::Object(m);
+        return Ok(Value::Object(m));
     }
 
     let decision_failed_entries: Vec<Value> = if !current_applied_ids.is_empty() {
@@ -1810,7 +1814,7 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Value {
     for (k, v) in count_by_page_value(cwd, env) {
         m.insert(k, v);
     }
-    Value::Object(m)
+    Ok(Value::Object(m))
 }
 
 // ---------------------------------------------------------------------------
@@ -1889,35 +1893,40 @@ fn run_commit(
         agent.run(&batch)
     };
 
+    let undone = |message: String| -> Result<Value, String> {
+        // A repair began with half an apply in the files: its snapshot is not from before. The discard gave them back.
+        let (rolled_back_files, rollback_failures) = if repair_only {
+            (vec![], vec![])
+        } else {
+            rollback_changed_files(cwd, &rollback_snapshot, &[], &base_rollback_scope)
+        };
+        let failed: Vec<Value> = get_arr(&batch, "entries")
+            .iter()
+            .map(|entry| {
+                let mut m = Map::new();
+                ins(&mut m, "id", entry.get("id").cloned());
+                m.insert("reason".into(), json!(message));
+                m.insert(
+                    "candidates".into(),
+                    Value::Array(candidates_for_entry(&batch, entry.get("id"))),
+                );
+                Value::Object(m)
+            })
+            .collect();
+        let mut m = base_result(vec![], failed, vec![], 0, count, &page_url);
+        m.insert(
+            "rolledBackFiles".into(),
+            Value::Array(to_values(&rolled_back_files)),
+        );
+        m.insert("rollbackFailures".into(), Value::Array(rollback_failures));
+        for (k, v) in count_by_page_value(cwd, env) {
+            m.insert(k, v);
+        }
+        Ok(Value::Object(m))
+    };
     let result = match result {
         Ok(v) => v,
-        Err(message) => {
-            let (rolled_back_files, rollback_failures) =
-                rollback_changed_files(cwd, &rollback_snapshot, &[], &base_rollback_scope);
-            let failed: Vec<Value> = get_arr(&batch, "entries")
-                .iter()
-                .map(|entry| {
-                    let mut m = Map::new();
-                    ins(&mut m, "id", entry.get("id").cloned());
-                    m.insert("reason".into(), json!(message));
-                    m.insert(
-                        "candidates".into(),
-                        Value::Array(candidates_for_entry(&batch, entry.get("id"))),
-                    );
-                    Value::Object(m)
-                })
-                .collect();
-            let mut m = base_result(vec![], failed, vec![], 0, count, &page_url);
-            m.insert(
-                "rolledBackFiles".into(),
-                Value::Array(to_values(&rolled_back_files)),
-            );
-            m.insert("rollbackFailures".into(), Value::Array(rollback_failures));
-            for (k, v) in count_by_page_value(cwd, env) {
-                m.insert(k, v);
-            }
-            return Ok(Value::Object(m));
-        }
+        Err(message) => return undone(message),
     };
 
     let result_files = arr(result.get("files"));
@@ -2072,7 +2081,7 @@ fn run_commit(
         .collect();
 
     if !reported_applied_ids.is_empty() && reported_files.is_empty() {
-        return Ok(repair_post_apply_validation(
+        return repair_post_apply_validation(
             RepairArgs {
                 batch: &batch,
                 cwd,
@@ -2094,7 +2103,8 @@ fn run_commit(
                 ),
             },
             agent,
-        ));
+        )
+        .or_else(undone);
     }
 
     let mut verified_applied_ids: Vec<Value> = Vec::new();
@@ -2218,7 +2228,7 @@ fn run_commit(
     }
 
     if !verification_failed.is_empty() {
-        return Ok(repair_post_apply_validation(
+        return repair_post_apply_validation(
             RepairArgs {
                 batch: &batch,
                 cwd,
@@ -2235,7 +2245,8 @@ fn run_commit(
                 repair_failures: verification_failed.clone(),
             },
             agent,
-        ));
+        )
+        .or_else(undone);
     }
 
     let post_check_files = unique_strings(&result_files);
@@ -2268,7 +2279,7 @@ fn run_commit(
         };
         let mut warnings = result_warnings.clone();
         warnings.extend(arr(post_checks.get("warnings")));
-        return Ok(repair_post_apply_validation(
+        return repair_post_apply_validation(
             RepairArgs {
                 batch: &batch,
                 cwd,
@@ -2285,7 +2296,8 @@ fn run_commit(
                 repair_failures: arr(post_checks.get("failures")),
             },
             agent,
-        ));
+        )
+        .or_else(undone);
     }
 
     let mut warnings = result_warnings;

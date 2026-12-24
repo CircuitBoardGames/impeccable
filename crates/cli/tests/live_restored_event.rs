@@ -1165,6 +1165,24 @@ fn a_late_answer_after_a_discard() {
     late_answer("discard");
 }
 
+/// Of two edits, where the first is in the page. The commit then found it missing, and sent both to the agent for a repair.
+#[test]
+fn a_discarded_edit_is_not_sent_again() {
+    late_answer("discard of two");
+}
+
+/// The same while the repair waits for its answer: it was sent once more.
+#[test]
+fn a_discarded_edit_is_not_repaired() {
+    late_answer("discard in repair");
+}
+
+/// The user tried again and it went well. The late answer to the first try took both edits out.
+#[test]
+fn a_late_answer_leaves_a_second_try_alone() {
+    late_answer("second try");
+}
+
 /// The first edit is in the page and off the list: only the second is undone.
 #[test]
 fn a_late_answer_leaves_what_was_applied() {
@@ -1179,15 +1197,15 @@ fn late_answer(case: &str) {
     let edit = |id: &str, ops: &[Value]| json!({ "id": id, "pageUrl": "/", "ops": ops });
     let (one, two) = (op(1, "h1", "One", "Eins"), op(2, "p", "Two", "Zwei"));
     // An edit in two chunks fails as a whole. Of two edits the first can stay.
-    let whole = !["decision", "kept"].contains(&case);
+    let whole = ["undone", "another apply", "discard", "second try"].contains(&case);
     let entries = if whole { vec![edit("e1", &[one, two])] } else { vec![edit("e1", &[one]), edit("e2", &[two])] };
     let list = p.app(".impeccable/live/pending-manual-edits.json");
     put(&list, &json!({ "version": 1, "entries": entries }).to_string());
     p.start_with(&[
         ("IMPECCABLE_LIVE_COPY_AGENT", "chat"),
         ("IMPECCABLE_LIVE_MANUAL_EDIT_CHUNK_SIZE", "1"),
-        ("IMPECCABLE_LIVE_APPLY_EVENT_HARD_TIMEOUT_MS", "5000"),
-        ("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS", "1"),
+        ("IMPECCABLE_LIVE_APPLY_EVENT_HARD_TIMEOUT_MS", "8000"),
+        ("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS", if case == "discard in repair" { "2" } else { "1" }),
     ]);
     let write = |text: &str| std::fs::write(p.app("index.html"), text).unwrap();
     let on_disk = || std::fs::read_to_string(p.app("index.html")).unwrap();
@@ -1210,17 +1228,15 @@ fn late_answer(case: &str) {
     let first = p.poll();
     assert_eq!((&first["type"], &first["chunk"]["total"]), (&json!("manual_edit_apply"), &json!(2)), "{first}");
     // Not the text of the edit in one case, so that the apply needs a repair.
-    let half = page.replace("One", if case == "decision" { "Einz" } else { "Eins" });
+    let half = page.replace("One", if ["decision", "discard in repair"].contains(&case) { "Einz" } else { "Eins" });
     write(&half);
     let answer = reply(&first["id"], "e1");
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-    let mut second = p.poll();
-    for _ in 0..5 {
-        if second["type"] == "manual_edit_apply" && second["id"] != first["id"] {
-            break;
-        }
-        second = p.poll();
-    }
+    let after = |earlier: &Value| {
+        let next = (0..6).map(|_| p.poll()).find(|e| e["type"] == "manual_edit_apply" && e["id"] != earlier["id"]);
+        next.unwrap_or_else(|| panic!("{case}: no event after {earlier}"))
+    };
+    let mut second = after(&first);
     assert_eq!(second["chunk"]["index"], json!(2), "{second}");
     // The agent is slow with the second one, and the apply ends without it.
     match case {
@@ -1230,16 +1246,39 @@ fn late_answer(case: &str) {
             let answer = p.request("POST", "/manual-edit-repair-decision", &json!({ "action": "rollback", "pageUrl": "/" }));
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         }
-        "discard" => {
+        "discard" | "discard of two" | "discard in repair" => {
+            if case == "discard in repair" {
+                let data = json!({ "status": "error", "appliedEntryIds": [], "failed": [{ "entryId": "e2", "reason": "no" }], "files": [], "notes": [] });
+                let answer = p.request("POST", "/poll", &json!({ "id": second["id"], "type": "done", "data": data }));
+                assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+                second = after(&second);
+                assert_eq!(second["repair"]["attempt"], json!(1), "{second}");
+            }
             let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
             assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"canceledApplyEvents\":[{"), "{answer}");
+            // The next thing that it does: nothing was sent in between.
             ended("manual_edit_commit_done");
+            assert!(p.request("GET", "/status", &json!({})).contains("\"pendingEvents\":[]"));
         }
         _ => ended("manual_edit_commit_done"),
     }
-    let expected = if case == "kept" { half.as_str() } else { page };
+    let mut expected = if case == "kept" { half.clone() } else { page.to_string() };
     assert_eq!(on_disk(), expected, "control, {case}");
     let late = half.replace("Two", "Zwei");
+    if case == "second try" {
+        let answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1", &json!({}));
+        assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+        let mut earlier = second.clone();
+        for text in [&half, &late] {
+            earlier = after(&earlier);
+            write(text);
+            let answer = reply(&earlier["id"], "e1");
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        }
+        ended("manual_edit_commit_done");
+        assert_eq!(std::fs::read_to_string(&list).unwrap().matches("e1").count(), 0, "control");
+        expected = late.clone();
+    }
     write(&late);
     if case == "another apply" {
         // Of the same file and undone too: what it gives back is from after the agent wrote.

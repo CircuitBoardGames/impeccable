@@ -1458,6 +1458,9 @@ fn tombstone(st: &mut crate::server_state::ServerState, event_id: &str, details:
     }
 }
 
+/// How an apply ends whose edits the user discarded on the way.
+pub const DISCARDED: &str = "manual_edit_discarded";
+
 /// JS: pushApplyEventAndWait(batch, pageUrl, chunk, repair): mints the
 /// event, dispatches, and blocks until the agent replies (Ok(result)) or the
 /// hard timeout / a cancel rejects (Err(reason)).
@@ -1471,6 +1474,9 @@ pub fn push_apply_event_and_wait(
 ) -> Result<Value, String> {
     let (rx, event_id, cwd, env, hard_timeout) = {
         let mut st = lock(shared);
+        if transaction.is_some_and(|id| st.discarded_applies.iter().any(|gone| gone == id)) {
+            return Err(DISCARDED.into());
+        }
         let cwd = st.cwd.clone();
         let env = st.env.clone();
         let event_id = random_id8();
@@ -1649,6 +1655,7 @@ pub fn push_batch_in_chunks_and_wait(
             transaction,
         ) {
             Ok(r) => normalize_apply_chunk_result(&r),
+            Err(e) if e == DISCARDED => return Err(e),
             Err(e) => {
                 let reason = if e.is_empty() {
                     "chat_agent_error".to_string()
@@ -1853,6 +1860,27 @@ pub fn snapshots_from_before(st: &mut crate::server_state::ServerState, transact
     }
 }
 
+/// For an apply that is in the source. A late answer to an earlier one, that was undone, must not take it out again: for the files
+/// that this one changed, before is what it left.
+pub fn snapshots_after(st: &mut crate::server_state::ServerState, transaction: &Value) {
+    let cwd = st.cwd.clone();
+    let id = transaction.get("id").and_then(Value::as_str);
+    for item in arr(transaction.get("files")) {
+        let Some(file) = item["file"].as_str() else {
+            continue;
+        };
+        let (exists, content) = super::before_an_apply(&jsp::resolve(&cwd, &[file]));
+        let was = truthy(item.get("exists")).then(|| super::content_to_restore(item)).flatten();
+        if content.is_none() || content == was {
+            continue;
+        }
+        let earlier = st.timed_out_apply_ids.iter_mut().filter(|(_, e)| e.transaction.as_deref() != id);
+        for (_, before) in earlier.flat_map(|(_, e)| &mut e.rollback_snapshot).filter(|(rel, _)| rel == file) {
+            *before = FileSnapshot { exists, content: content.clone() };
+        }
+    }
+}
+
 /// JS: rollbackTimedOutReply(msg)
 pub fn rollback_timed_out_reply(
     st: &mut crate::server_state::ServerState,
@@ -1927,6 +1955,7 @@ pub fn cancel_pending_events(
             continue;
         };
         let (_, deferred) = st.pending_apply_deferreds.remove(pos);
+        st.discarded_applies.extend(deferred.transaction.clone());
         let rollback = rollback_apply_snapshot(
             &deferred.batch,
             &deferred.rollback_snapshot,
