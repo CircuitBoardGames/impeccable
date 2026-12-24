@@ -1,18 +1,18 @@
-//! impeccable#153: `:has` in the page's own CSS recurses once for each level, so a file nested deep enough ended the process.
+//! What recurses once for each level of a file must not end the process when the file is nested deep: `:has` in the page's own CSS
+//! (impeccable#153), and brackets in the CSS (impeccable#156).
 
 use impeccable_html::{detect_html_source, DetectHtmlOptions};
 use std::path::Path;
 use std::process::Command;
 
-/// What the test in the child prints at its end. A pass alone does not say that it ran.
+/// What a test in the child prints at its end. A pass alone does not say that it ran.
 const SCANNED: &str = "scanned in the child process";
 
 /// A stack that overflows ends its process, so the scan is in a child. Its stack is of a fixed size: without the limit for the depth it
 /// overflows in a release build too, whatever `RUST_MIN_STACK` is here.
-#[test]
-fn a_deep_file_with_has_in_its_css_is_scanned() {
+fn passes_in_a_child(test: &str) {
     let out = Command::new(std::env::current_exe().expect("the test binary"))
-        .args(["in_child", "--exact", "--ignored", "--nocapture"])
+        .args([test, "--exact", "--ignored", "--nocapture"])
         .env("RUST_MIN_STACK", (1024 * 1024).to_string())
         .output()
         .expect("run the test binary");
@@ -20,20 +20,113 @@ fn a_deep_file_with_has_in_its_css_is_scanned() {
     assert!(out.status.success() && stdout.contains(SCANNED), "{}\n{stdout}{}", out.status, String::from_utf8_lossy(&out.stderr));
 }
 
+/// The rules that a page with this CSS breaks. Its one text has a low contrast.
+fn scan(css: &str, link: &str, spans: usize, dir: &Path) -> (Vec<String>, usize) {
+    let open = "<span>".repeat(spans);
+    let html = format!(
+        "<!doctype html><html><head><style>{css}</style>{link}</head><body>{open}\
+         <p style='color:#777777;background-color:#888888'>some text that is long enough</p></body></html>"
+    );
+    let warnings = std::cell::Cell::new(0);
+    let warn = |_: &str| warnings.set(warnings.get() + 1);
+    let options = DetectHtmlOptions { warn: Some(&warn), ..Default::default() };
+    let found = detect_html_source(&html, &dir.join("x.html"), &options);
+    (found.into_iter().map(|finding| finding.antipattern).collect(), warnings.get())
+}
+
+#[test]
+fn a_deep_file_with_has_in_its_css_is_scanned() {
+    passes_in_a_child("deep_html");
+}
+
 #[test]
 #[ignore = "run by a_deep_file_with_has_in_its_css_is_scanned"]
-fn in_child() {
-    let scan = |depth: usize| {
-        let open = "<span>".repeat(depth);
-        let html = format!(
-            "<!doctype html><html><head><style>span:has(p){{color:red}}</style></head><body>{open}\
-             <p style='color:#777777;background-color:#888888'>some text that is long enough</p></body></html>"
-        );
-        let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &DetectHtmlOptions::default());
-        found.into_iter().map(|finding| finding.antipattern).collect::<Vec<_>>()
-    };
+fn deep_html() {
+    let scan = |depth: usize| scan("span:has(p){color:red}", "", depth, Path::new("/nonexistent")).0;
     let shallow = scan(3);
     assert!(shallow.contains(&"low-contrast".to_string()), "{shallow:?}");
     assert_eq!(scan(10_000), shallow, "what is too deep is still looked at");
     println!("{SCANNED}");
+}
+
+#[test]
+fn a_file_with_deep_css_is_scanned() {
+    passes_in_a_child("deep_css");
+}
+
+#[test]
+#[ignore = "run by a_file_with_deep_css_is_scanned"]
+fn deep_css() {
+    // The first is just not too deep: it is read, and has to fit on this stack.
+    const DEPTHS: [(usize, usize); 2] = [(64, 0), (50_000, 1)];
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("deep-css-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (plain, _) = scan("", "", 1, &dir);
+    assert!(plain.contains(&"low-contrast".to_string()), "{plain:?}");
+    let shapes: [fn(usize) -> String; 6] = [
+        |n| format!("{}p{}{{margin:0}}", ":is(".repeat(n), ")".repeat(n)),
+        |n| format!("{}p{}{{margin:0}}", ":not(".repeat(n), ")".repeat(n)),
+        |n| format!("{}p{{margin:0}}{}", "@media screen{".repeat(n - 1), "}".repeat(n - 1)),
+        |n| format!("p{{margin:{}0{}}}", "(".repeat(n - 1), ")".repeat(n - 1)),
+        |n| format!("p{{margin:{}0{}}}", "calc(".repeat(n - 1), ")".repeat(n - 1)),
+        |n| format!("p{}", "{margin:".repeat(n)),
+    ];
+    // A long row of combinators, with as many elements to match. Only the last element is a `.z`, so it is tried once.
+    let row = |steps: usize, element: &str| {
+        let selector = format!("i{}+i.z", "+i".repeat(steps - 1));
+        scan(&format!("{selector}{{margin:0}}"), &format!("</head>{}<i class=z></i>", element.repeat(steps)), 1, &dir)
+    };
+    for steps in [128, 5_000] {
+        assert_eq!(row(steps, "<i></i>"), (plain.clone(), 0), "{steps} steps");
+    }
+    // Selectors that are nested deep, though the style sheet is not: an escaped quote misleads the split of the list, and a scanner of the
+    // text takes a string, or a `style` attribute, for a rule. Escaped, `:is` is not taken out before the parse.
+    let deep = |is: &str| format!("{}p{}", is.repeat(50_000), ")".repeat(50_000));
+    let rule = format!("}}{}{{background:repeating-linear-gradient(red,red 1px)", deep(":\\69s("));
+    let split = format!(".a\\\"[b=\",{}\"]{{color:red}}", deep(":is("));
+    assert_eq!(scan(&split, "", 1, &dir), (plain.clone(), 0));
+    for (css, link) in [(format!("a{{content:\"{rule}}}\"}}"), String::new()), (String::new(), format!("</head><body><p style='{rule}'>"))] {
+        let (found, _) = scan(&css, &link, 1, &dir);
+        assert!(found.contains(&"repeating-stripes-gradient".to_string()), "the scanner has seen the rule: {found:?}");
+    }
+    // css-tree and cssparser do not end these `url(` at the same place: for the first, all that follows is in it, or in a string.
+    for css in [
+        format!(":contains(url(a \\)):is({}){{margin:0}}", deep(":is(")),
+        format!(":contains(u\\72l(a'b)):is({}')){{margin:0}}", deep(":is(")),
+        format!("{}p{}{{margin:0}}", ":is(:contains(\0url(()))".repeat(50_000), ")".repeat(50_000)),
+    ] {
+        std::fs::write(dir.join("x.css"), &css).unwrap();
+        for (css, link) in [(css.as_str(), ""), ("", "<link rel=stylesheet href=x.css>")] {
+            assert_eq!(scan(css, link, 1, &dir).0, plain, "{:?}", &css[..css.len().min(30)]);
+        }
+    }
+    // All limits at once, and it matches: 62 `:is` with two steps each, and in them a `:has` that goes down 500 levels.
+    let chain = format!("{}b:has(u){}", ":is(".repeat(62), ")+i+i".repeat(62));
+    let body = format!("</head><body><b>{}<u></u>{}</b>{}<i>some other text of enough length</i>", "<span>".repeat(500), "</span>".repeat(500), "<i></i>".repeat(123));
+    let low = |css: &str| scan(css, &body, 1, &dir).0.iter().filter(|rule| *rule == "low-contrast").count();
+    assert_eq!((low(""), low(&format!("{chain}{{color:#777777;background-color:#888888}}"))), (1, 2));
+    for (depth, warnings) in DEPTHS {
+        for shape in shapes {
+            let css = shape(depth);
+            let start = &css[..30];
+            assert_eq!(scan(&css, "", 1, &dir), (plain.clone(), warnings), "{depth} in the page: {start}");
+            std::fs::write(dir.join("x.css"), &css).unwrap();
+            assert_eq!(scan("", "<link rel=stylesheet href=x.css>", 1, &dir), (plain.clone(), warnings), "{depth} linked: {start}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    println!("{SCANNED}");
+}
+
+/// impeccable#155: the parser takes the square of the depth for `<div>`. The time that it may take is a budget, so this is not in a child.
+#[test]
+fn a_file_of_nested_div_is_read_as_far_as_the_budget_goes() {
+    let warnings = std::cell::RefCell::new(Vec::new());
+    let warn = |m: &str| warnings.borrow_mut().push(m.to_string());
+    let options = DetectHtmlOptions { warn: Some(&warn), ..Default::default() };
+    let html = format!("<!doctype html><html><body><p style='color:#777777;background-color:#888888'>some text that is long enough</p>{}", "<div>".repeat(200_000));
+    let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &options);
+    assert!(found.iter().any(|finding| finding.antipattern == "low-contrast"), "the start is checked");
+    let warnings = warnings.into_inner();
+    assert!(warnings.len() == 1 && warnings[0].contains("only the start of the file was parsed"), "{warnings:?}");
 }

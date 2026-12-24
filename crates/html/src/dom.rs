@@ -37,14 +37,13 @@
 
 use crate::select::{El, Selector, SelectorError};
 use ego_tree::{NodeId, NodeRef};
-use html5ever::tendril::TendrilSink;
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::ParseOpts;
 use impeccable_core::color::Rgba;
 use impeccable_core::js;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use scraper::{Html, HtmlTreeSink, Node};
+use scraper::{Html, Node};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -53,6 +52,8 @@ use crate::cascade::StyleValues;
 /// The parsed document plus everything the cascade attaches to its nodes.
 pub struct StaticDocument {
     pub html: Html,
+    /// The parser gave up before the end of the source (impeccable#155).
+    pub(crate) cut: bool,
     styles: HashMap<NodeId, StyleValues>,
     hover_styles: HashMap<NodeId, StyleValues>,
     placeholder_styles: HashMap<NodeId, StyleValues>,
@@ -82,6 +83,11 @@ impl std::fmt::Debug for StaticDocument {
 /// to `<body>` as bare text, which the JS never sees; raw text inside the
 /// (non-rendered) `noscript` element is the closer match.
 pub fn parse_html(source: &str) -> Html {
+    parse_html_within_budget(source).0
+}
+
+/// And whether the end of the source was left out, as the parser would have been busy for minutes.
+fn parse_html_within_budget(source: &str) -> (Html, bool) {
     let opts = ParseOpts {
         tree_builder: TreeBuilderOpts {
             scripting_enabled: true,
@@ -89,12 +95,11 @@ pub fn parse_html(source: &str) -> Html {
         },
         ..Default::default()
     };
-    let sink = HtmlTreeSink::new(Html::new_document());
-    let mut html = html5ever::parse_document(sink, opts).one(source);
+    let (mut html, cut) = crate::parse::parse_within_budget(source, opts);
     flatten_fragments(&mut html);
     unwrap_synthesized_wrappers(&mut html, source);
     limit_depth(&mut html);
-    html
+    (html, cut)
 }
 
 /// The deepest level that an element can be on, where `<html>` is on level 1. It is the one of Chrome's HTML parser: 512 below `<html>`
@@ -202,6 +207,7 @@ impl StaticDocument {
     pub fn new(html: Html) -> Self {
         StaticDocument {
             html,
+            cut: false,
             styles: HashMap::new(),
             hover_styles: HashMap::new(),
             placeholder_styles: HashMap::new(),
@@ -216,7 +222,8 @@ impl StaticDocument {
 
     /// Parse and wrap.
     pub fn parse(source: &str) -> Self {
-        Self::new(parse_html(source))
+        let (html, cut) = parse_html_within_budget(source);
+        StaticDocument { cut, ..Self::new(html) }
     }
 
     fn root(&self) -> NodeRef<'_, Node> {
@@ -235,7 +242,7 @@ impl StaticDocument {
         StaticElement { doc: self, node }
     }
 
-    /// Compile (and cache) a selector; `Err` where css-select throws. The
+    /// Compile (and cache) a selector; `Err` where `Selector::parse` refuses it. The
     /// first failure of each selector text is recorded for the parity report.
     pub fn compile(&self, selector: &str) -> Result<Selector, SelectorError> {
         if let Some(r) = self.selector_cache.borrow().get(selector) {

@@ -210,6 +210,9 @@ pub fn detect_html_source(
         Meta::new("parse-html", "parse-document", fp),
         || StaticDocument::parse(html),
     );
+    if let Some(warn) = options.warn.filter(|_| doc.cut) {
+        warn(&format!("impeccable detect: the elements of {fp} are nested so deep that only the start of the file was parsed; the checks of elements and styles saw nothing after it\n"));
+    }
     let refusals_before = measures::refusals();
     let css_text = collect_static_css_text(&doc, &file_dir, options.scan_root, profile, fp, options.warn);
     build_static_style_map(&mut doc, css_text.as_str(), profile, fp);

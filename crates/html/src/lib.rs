@@ -10,6 +10,7 @@ pub mod cascade;
 pub mod dom;
 pub mod engine;
 pub mod page;
+mod parse;
 pub mod profile;
 pub mod quality;
 pub mod select;

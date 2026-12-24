@@ -8,6 +8,7 @@
 //! the static document never had, so in the static path they were dead
 //! (`customPropMap` is `null`, `overrides` is `null`).
 
+use super::csstree::tokenizer::{nesting, MAX_NESTING};
 use super::{
     apply_static_declaration, collect_static_css_rules, compare_static_priority,
     is_static_inherited_prop, make_default_style, normalize_resolved_css_value,
@@ -242,8 +243,20 @@ fn collect_static_css_text_below(
     let mut style_texts: Vec<String> = Vec::new();
     let mut warned_missing_stylesheets: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let too_deep = |what: &str| {
+        if let Some(warn) = warn {
+            warn(&format!(
+                "impeccable detect: {what} has brackets nested more than {MAX_NESTING} deep and was skipped; color and custom-property rules will be incomplete\n"
+            ));
+        }
+    };
     for style_el in doc.query_selector_all("style") {
-        style_texts.push(style_el.text_content());
+        let text = style_el.text_content();
+        if nesting(&text) <= MAX_NESTING {
+            style_texts.push(text);
+        } else {
+            too_deep(&format!("a <style> of {file_path}"));
+        }
     }
     // Canonical first: a `..` in file_dir (a hook or library caller passes it through) must not make the boundary
     // walk land on a directory that is not an ancestor of the page (review of impeccable#38). A dir that cannot be
@@ -293,7 +306,14 @@ fn collect_static_css_text_below(
             },
         );
         match read {
-            Ok(bytes) => style_texts.push(String::from_utf8_lossy(&bytes).into_owned()),
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if nesting(&text) <= MAX_NESTING {
+                    style_texts.push(text);
+                } else if warned_missing_stylesheets.insert(css_path.clone()) {
+                    too_deep(&format!("linked stylesheet {href}"));
+                }
+            }
             Err(LinkedStylesheetRefusal::TooLarge) => {
                 if warned_missing_stylesheets.insert(css_path.clone()) {
                     if let Some(warn) = warn {
@@ -339,7 +359,13 @@ fn collect_static_css_text_below(
             }
         }
     }
-    style_texts.join("\n")
+    // What one sheet leaves open goes on in the next one, so together they can be deeper than each.
+    let all = style_texts.join("\n");
+    if style_texts.len() > 1 && nesting(&all) > MAX_NESTING {
+        too_deep(&format!("the CSS of {file_path}, taken together,"));
+        return String::new();
+    }
+    all
 }
 
 static PSEUDO_RULE_RE: Lazy<Regex> = Lazy::new(|| {
@@ -814,6 +840,44 @@ mod linked_stylesheet_tests {
     /// The CSS read for a page in `dir` that links `href`, with `home` as the home directory, and its warnings.
     fn css_in(home: &Path, dir: &Path, href: &str) -> (String, Vec<String>) {
         css_scanned_from(home, None, dir, href)
+    }
+
+    /// impeccable#156: what is too deep is skipped with a warning, and the other sheets stay.
+    #[test]
+    fn css_with_too_many_brackets_in_brackets_is_skipped() {
+        let deep = |n: usize| format!("{}p{}{{color:red}}", ":is(".repeat(n), ")".repeat(n));
+        assert_eq!(nesting(&deep(7)), 7);
+        assert_eq!(nesting("a[b]{c:d(e)} @media x{f{g:h}}"), 2);
+        assert_eq!(nesting("(}(}("), 3, "closed by its own kind only");
+        assert_eq!(nesting("/*(((*/ a::before{content:'((('} b{background:url(x)}"), 1, "not in a comment, a string or a url");
+        let d = scratch();
+        let read = |sheets: &[String]| {
+            let styles: String = sheets.iter().map(|css| format!("<style>{css}</style>")).collect();
+            let doc = StaticDocument::parse(&format!("<html><head>{styles}</head><body></body></html>"));
+            let warnings = std::cell::RefCell::new(Vec::new());
+            let warn = |m: &str| warnings.borrow_mut().push(m.to_string());
+            let css = collect_static_css_text_below(&doc, &d, Some(d.home()), None, None, "page.html", Some(&warn));
+            (css, warnings.into_inner())
+        };
+        let (most, more, other) = (deep(MAX_NESTING), deep(MAX_NESTING + 1), "b{color:blue}".to_string());
+        assert_eq!(read(&[most.clone(), other.clone()]), (format!("{most}\n{other}"), vec![]));
+        let (css, warnings) = read(&[more.clone(), other.clone()]);
+        assert_eq!(css, other);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("a <style> of page.html has brackets nested more than 64 deep"), "{warnings:?}");
+        std::fs::write(d.join("deep.css"), &more).unwrap();
+        let (css, warnings) = css_in(d.home(), &d, "deep.css");
+        assert_eq!(css, "");
+        assert!(warnings.len() == 1 && warnings[0].contains("linked stylesheet deep.css has brackets nested"), "{warnings:?}");
+        let twice = r#"<link rel="stylesheet" href="deep.css">"#.repeat(2);
+        let warned = std::cell::Cell::new(0);
+        let warn = |_: &str| warned.set(warned.get() + 1);
+        collect_static_css_text_below(&StaticDocument::parse(&twice), &d, Some(d.home()), None, None, "page.html", Some(&warn));
+        assert_eq!(warned.get(), 1, "once for each file");
+        // Each is shallow, but none closes what it opens.
+        let (css, warnings) = read(&vec!["@media x{".to_string(); MAX_NESTING + 1]);
+        assert_eq!(css, "");
+        assert!(warnings.len() == 1 && warnings[0].contains("taken together"), "{warnings:?}");
     }
 
     /// `css_in` for a scan that was started for `scan_root`.

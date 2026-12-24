@@ -16,9 +16,12 @@
 //!   is a parse error, exactly where css-select throws, so the callers skip
 //!   the rule the same way `try { selectAll } catch {}` does in JS.
 //!
+//! One difference: a selector that is nested too deep or has too many steps is an error here (impeccable#156).
+//!
 //! Selector parse errors are recorded by the callers (see
 //! `StaticDocument::unsupported_selectors`) for the parity report.
 
+use crate::cascade::csstree::tokenizer::{nesting, MAX_NESTING};
 use cssparser::{match_ignore_ascii_case, CowRcStr, Parser as CssParser, SourceLocation, ToCss};
 use ego_tree::NodeRef;
 use html5ever::Namespace;
@@ -28,7 +31,7 @@ use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstrain
 use selectors::bloom::BloomFilter;
 use selectors::context::MatchingContext;
 use selectors::parser::{
-    self, NonTSPseudoClass as NonTSPseudoClassTrait, ParseRelative,
+    self, Component, NonTSPseudoClass as NonTSPseudoClassTrait, ParseRelative,
     PseudoElement as PseudoElementTrait, SelectorList, SelectorParseErrorKind,
 };
 use selectors::{matching, Element, OpaqueElement};
@@ -244,13 +247,44 @@ impl<'i> parser::Parser<'i> for SelParser {
     }
 }
 
+/// Whether `text` could have cssparser, which reads the selectors, inside of too many brackets. `nesting` reads it as css-tree does, and the
+/// two do not end each `url(` at the same place. They differ only where one of these is in the text: then each `(` counts, open or not.
+fn too_deep(text: &str) -> bool {
+    let read_alike = !text.contains(['\\', '\0', '"', '\'']) && !text.contains("/*") && !text.to_ascii_lowercase().contains("url(");
+    let depth = if read_alike { nesting(text) } else { text.matches('(').count() };
+    depth > MAX_NESTING
+}
+
+/// Matching calls itself once for each combinator, so a selector of some thousand of them ended the process (impeccable#156).
+const MAX_STEPS: usize = 128;
+
+/// The most combinators that a selector of the list has in a row, with those of a selector in it (`:is`, `:not`, `:has` and the like).
+fn steps(list: &[parser::Selector<Impl>]) -> usize {
+    let of = |selector: &parser::Selector<Impl>| {
+        let (mut own, mut inner) = (0, 0);
+        for component in selector.iter_raw_match_order() {
+            inner = inner.max(match component {
+                Component::Combinator(_) => {
+                    own += 1;
+                    0
+                }
+                Component::Is(list) | Component::Where(list) | Component::Negation(list) => steps(list.slice()),
+                Component::Has(list) => list.iter().map(|relative| steps(std::slice::from_ref(&relative.selector))).max().unwrap_or(0),
+                _ => 0,
+            });
+        }
+        own + inner
+    };
+    list.iter().map(of).max().unwrap_or(0)
+}
+
 /// A parsed selector list.
 #[derive(Debug, Clone)]
 pub struct Selector {
     list: SelectorList<Impl>,
 }
 
-/// A selector that css-select would refuse to compile.
+/// A selector that css-select would refuse to compile, or one that is nested too deep or has too many steps for a scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectorError(pub String);
 
@@ -263,13 +297,19 @@ impl fmt::Display for SelectorError {
 impl std::error::Error for SelectorError {}
 
 impl Selector {
-    /// Parse a selector group; `Err` where css-select would throw.
+    /// Parse a selector group; `Err` where css-select would throw, and where it is nested too deep or has too many steps.
     pub fn parse(text: &str) -> Result<Selector, SelectorError> {
+        // Asked here too, and not of the style sheets alone: a selector also comes from a string, a `style` attribute, or a wrong split.
+        if too_deep(text) {
+            return Err(SelectorError(text.to_string()));
+        }
         let mut input = cssparser::ParserInput::new(text);
         let mut p = CssParser::new(&mut input);
         SelectorList::parse(&SelParser, &mut p, ParseRelative::No)
+            .ok()
+            .filter(|list| steps(list.slice()) <= MAX_STEPS)
             .map(|list| Selector { list })
-            .map_err(|_| SelectorError(text.to_string()))
+            .ok_or_else(|| SelectorError(text.to_string()))
     }
 
     /// Whether `el` matches any selector in the group.
@@ -534,6 +574,25 @@ mod tests {
 
     #[test]
     fn pseudo_surface() {
+        // impeccable#156: not too many steps, those of a selector in it included. A list is not longer for it.
+        let row = |n: usize| format!("i{}", "+i".repeat(n));
+        assert!(Selector::parse(&row(128)).is_ok() && Selector::parse(&row(129)).is_err());
+        assert!(Selector::parse(&vec![row(100); 9].join(",")).is_ok());
+        for (open, more) in [(":is(", 0), (":where(", 0), (":not(", 0), (":has(", 1)] {
+            let nested = |n: usize| format!("{} b{open}{})", row(27), row(n));
+            assert!(Selector::parse(&nested(100 - more)).is_ok(), "{open}");
+            assert!(Selector::parse(&nested(101 - more)).is_err(), "{open}");
+        }
+        let deep = |n: usize| format!("{}i{}", ":is(".repeat(n), ")".repeat(n));
+        assert!(Selector::parse(&deep(64)).is_ok() && Selector::parse(&deep(65)).is_err());
+        // Side by side they are not deep, but where the text can be read in two ways each counts.
+        let side_by_side = |more: &str| Selector::parse(&format!("i{more}{}", ":not(b)".repeat(65)));
+        assert!(side_by_side("").is_ok());
+        for more in ["\\69", "\0", "[a='b']", "[a=\"b\"]", "/**/", ":contains(URL(a))"] {
+            assert!(side_by_side(more).is_err(), "{more}");
+        }
+        assert!(Selector::parse(".w-\\[calc\\(1px\\)\\]:not([a='b'])").is_ok());
+        assert!(Selector::parse(":nth-child(2n of i)").is_err(), "else `steps` has to look into it");
         assert!(Selector::parse("a:hover").is_ok());
         assert!(Selector::parse("a:focus").is_err());
         assert!(Selector::parse("a::before").is_err());
