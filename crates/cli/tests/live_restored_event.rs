@@ -1195,6 +1195,18 @@ fn a_discard_of_two_applies_leaves_nothing_of_the_first() {
     late_answer("two applies");
 }
 
+/// The discard comes while the project's own check runs, and then the user writes. The check fails, and what they wrote stays.
+#[test]
+fn a_discard_during_the_check_leaves_what_the_user_wrote_since() {
+    late_answer("discard in the check");
+}
+
+/// The slow agent writes its edit while the check of the first one runs.
+#[test]
+fn a_late_answer_undoes_what_was_written_during_the_check() {
+    late_answer("kept, written in the check");
+}
+
 /// The user tried again and it went well. The late answer to the first try took both edits out.
 #[test]
 fn a_late_answer_leaves_a_second_try_alone() {
@@ -1219,12 +1231,26 @@ fn late_answer(case: &str) {
     let entries = if whole { vec![edit("e1", &[one, two])] } else { vec![edit("e1", &[one]), edit("e2", &[two])] };
     let list = p.app(".impeccable/live/pending-manual-edits.json");
     put(&list, &json!({ "version": 1, "entries": entries }).to_string());
+    if case.ends_with("in the check") {
+        let end = if case.starts_with("kept") { 0 } else { 1 };
+        let check = format!("touch ran; for i in $(seq 200); do [ -e go ] && exit {end}; sleep 0.1; done; exit 9");
+        put(&p.app("package.json"), &json!({ "name": "app", "scripts": { "impeccable:manual-edit-validate": check } }).to_string());
+    }
     p.start_with(&[
         ("IMPECCABLE_LIVE_COPY_AGENT", "chat"),
         ("IMPECCABLE_LIVE_MANUAL_EDIT_CHUNK_SIZE", "1"),
         ("IMPECCABLE_LIVE_APPLY_EVENT_HARD_TIMEOUT_MS", "8000"),
         ("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS", if case == "discard in repair" { "2" } else { "1" }),
     ]);
+    let in_the_check = || {
+        for _ in 0..200 {
+            if p.app("ran").exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("{case}: no check");
+    };
     let write = |text: &str| std::fs::write(p.app("index.html"), text).unwrap();
     let on_disk = || std::fs::read_to_string(p.app("index.html")).unwrap();
     let reply = |id: &Value, edit: &str| {
@@ -1273,6 +1299,30 @@ fn late_answer(case: &str) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             panic!("{}", on_disk());
+        }
+        "discard in the check" => {
+            write(&half.replace("Two", "Zwei"));
+            let answer = reply(&second["id"], "e2");
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            in_the_check();
+            let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            assert_eq!(on_disk(), page, "control");
+            write("<h1>Mine</h1>\n");
+            std::fs::write(p.app("go"), "").unwrap();
+            ended("manual_edit_commit_done");
+            assert_eq!(on_disk(), "<h1>Mine</h1>\n");
+            return;
+        }
+        "kept, written in the check" => {
+            in_the_check();
+            write(&half.replace("Two", "Zwei"));
+            std::fs::write(p.app("go"), "").unwrap();
+            ended("manual_edit_commit_done");
+            let answer = reply(&second["id"], "e2");
+            assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+            assert_eq!(on_disk(), half);
+            return;
         }
         "discard of a moved apply" | "discard that cannot write" => {
             let copies = || {
