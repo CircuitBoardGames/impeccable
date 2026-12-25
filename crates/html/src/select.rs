@@ -787,6 +787,20 @@ mod tests {
             .matches(&first(&html, "body")));
     }
 
+    /// impeccable#159: a list in `:is()` has no walk that ends it, so with no steps left each look at something long has to say no by itself.
+    #[test]
+    fn nothing_long_is_looked_at_without_steps() {
+        let html = Html::parse_document("<html><body><i class='a b'></i></body></html>");
+        let (i, _counted) = (first(&html, "i"), Counted);
+        for (selector, spent) in [(".b", false), (":empty", false), ("[class~=b]", false), ("i", true)] {
+            let selector_of = Selector::parse(selector).unwrap();
+            LEFT.set(100);
+            assert!(selector_of.matches(&i), "{selector}");
+            LEFT.set(0);
+            assert_eq!(selector_of.matches(&i), spent, "{selector}");
+        }
+    }
+
     /// impeccable#159: what a query may ask the tree is bounded, whichever way the selector goes through it.
     #[test]
     fn a_query_ends_when_its_steps_do() {
@@ -833,9 +847,6 @@ mod tests {
             (&list(".q", 100), below(&format!("class='{classes}'"))),
             (&format!(".{long}b i"), below(&format!("class='{}'", (0..80).map(|i| format!("{}{:02} ", &long[1..], i)).collect::<String>()))),
             ("i:empty", format!("<i>{}</i>", " ".repeat(2_000_000))),
-            // At one element, where no walk ends the list: without a look at what is left these two take minutes.
-            (&format!(":is({}q)", ":empty,".repeat(20_000)), format!("<p>{}x</p>", " ".repeat(2_000_000))),
-            (&format!(":is({}q)", ".q,".repeat(20_000)), format!("<p class='{}'>", (0..100_000).map(|i| format!(" c{i}")).collect::<String>())),
             ("i:lang(q)", below(&format!("lang='{long}'"))),
             ("[a~=q]", below(&format!("a='{}'", "a ".repeat(1_000_000)))),
             ("[a*=q]", below(&format!("a='{}'", "a".repeat(2_000_000)))),
