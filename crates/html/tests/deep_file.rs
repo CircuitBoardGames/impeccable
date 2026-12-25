@@ -187,7 +187,8 @@ fn a_slow_selector_of_many_rules_counts_in_all_of_them() {
 
 /// impeccable#160: the selectors of a rule share its declarations, and what they set together is bounded. The rule after them still counts.
 #[test]
-fn a_long_list_with_many_declarations_ends_soon() {
+fn a_long_list_with_many_declarations_is_read() {
+    // That it takes no gigabytes is for `the_selectors_of_a_list_share_their_declarations`: with enough memory this passes without that too.
     const LOW: &str = "{color:#777777;background-color:#888888}";
     // How many texts have a low contrast, and the numbers of the warnings: rules and `style` attributes.
     let scan = |css: &str, body: &str| {
