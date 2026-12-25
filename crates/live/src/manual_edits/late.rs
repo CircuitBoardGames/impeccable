@@ -25,14 +25,17 @@ const LONG_ENOUGH: usize = 4;
 
 /// An edit, its texts without gaps, and the lines of the file, from 0, that have its text. None if that is not known: the text is in
 /// more than one place, or it is an edit of another file.
+#[derive(Clone)]
 struct Edit {
     from: Vec<char>,
     to: Vec<char>,
     place: Option<(usize, usize)>,
     /// Whether the element goes with all that is in it, and not its text alone.
     removes: bool,
-    /// The tag of the element in the browser.
+    /// The element in the browser: its tag, its id and its classes, and the line that it is said to be on.
     tag: String,
+    names: Vec<String>,
+    hint: Option<usize>,
 }
 
 impl Edit {
@@ -96,21 +99,34 @@ fn without_the_edits_in(mut cells: usize, ops: &[Value], file: &str, before: &[u
     };
     let lines: Vec<String> = old.iter().map(|line| String::from_utf8_lossy(line).into_owned()).collect();
     let around: Vec<Vec<(usize, usize)>> = removed.iter().map(|place| elements_around(&lines, *place)).collect();
-    // The elements to remove themselves, if each is known by its tag.
-    let is_its_tag = |line: usize, edit: &Edit| crate::wrap_common::opener_tag(&lines[line]).is_some_and(|tag| tag.eq_ignore_ascii_case(&edit.tag));
-    let targets: Option<Vec<(usize, usize)>> =
-        removals.iter().zip(&around).map(|((edit, _), around)| around.iter().copied().find(|(first, _)| is_its_tag(*first, edit))).collect();
-    // Whether these lines have more in them than what was to be removed, and what is empty without it.
-    let has_more = |gone: &[(usize, usize)]| {
-        let rest = |but: &[(usize, usize)]| -> Vec<&[u8]> {
-            (0..old.len()).filter(|line| is_in(gone, *line) && !is_in(&removed, *line) && !is_in(but, *line)).map(|line| old[line]).collect()
-        };
-        // A tag that nothing closes shows something by itself: an image, a field, a component. A comment is somebody's too.
-        let has_single_tag = |targets: &Vec<(usize, usize)>| {
-            let tags = text_and_tags(&rest(targets)).1;
-            tags.len() != 2 * tags.iter().filter(|tag| tag.starts_with(&['<', '/'])).count()
-        };
-        !visible(&rest(&[])).is_empty() || targets.as_ref().is_some_and(has_single_tag)
+    // The elements to remove themselves, as far as they are known. A search may take the widest that can be meant; what is said not.
+    let targets: Vec<Target> = removals.iter().zip(&around).filter_map(|((edit, _), around)| target(edit, &old, &lines, around)).collect();
+    let likely: Vec<(usize, usize)> = targets.iter().map(|target| target.element).collect();
+    let widest: Vec<(usize, usize)> = targets.iter().map(|target| target.widest).collect();
+    let sure: Vec<(usize, usize)> = targets.iter().filter(|target| target.is_sure).map(|target| target.element).collect();
+    // Whether these lines have more in them than those elements, and what is empty without them. The first are for what is text.
+    let has_more = |gone: &[(usize, usize)], texts: &[(usize, usize)], likely: &[(usize, usize)]| {
+        let rest = |but: &[(usize, usize)]| -> Vec<usize> { (0..old.len()).filter(|line| is_in(gone, *line) && !is_in(&removed, *line) && !is_in(but, *line)).collect() };
+        let text: Vec<&[u8]> = rest(texts).iter().map(|line| old[*line]).collect();
+        if !visible(&text).is_empty() {
+            return true;
+        }
+        if likely.len() < removals.len() {
+            return false;
+        }
+        // Above what was to go there are only tags that open, and below it those that close them. Any other tag shows something by
+        // itself: an image, a field, an icon, a component. A comment is somebody's too.
+        let (mut opened, mut closed) = (0, 0);
+        for run in rest(likely).chunk_by(|line, next| line + 1 == *next) {
+            let run: Vec<&[u8]> = run.iter().map(|line| old[*line]).collect();
+            let closes: Vec<bool> = text_and_tags(&run).1.iter().map(|tag| tag.starts_with(&['<', '/'])).collect();
+            if closes.windows(2).any(|two| !two[0] && two[1]) {
+                return true;
+            }
+            closed += closes.iter().filter(|closes| **closes).count();
+            opened += closes.iter().filter(|closes| !**closes).count();
+        }
+        opened != closed
     };
     let mut gone: Vec<(usize, usize)> = Vec::new();
     // First each for itself: what is around two of them explains the lines of both, and can still be there.
@@ -128,7 +144,7 @@ fn without_the_edits_in(mut cells: usize, ops: &[Value], file: &str, before: &[u
                 // Not the best of some: the one that was not tried can be the one around this.
                 let Some(undone) = try_without(&with_it) else { return nothing() };
                 // With more in it, it is not the one to remove. It is only if that explains all: the user can have changed the rest.
-                if undone.unexplained < best.unexplained && (undone.unexplained == 0 || !has_more(&[*element])) {
+                if undone.unexplained < best.unexplained && (undone.unexplained == 0 || !has_more(&[*element], &widest, &widest)) {
                     (best, gone) = (undone, with_it);
                 }
             }
@@ -136,7 +152,7 @@ fn without_the_edits_in(mut cells: usize, ops: &[Value], file: &str, before: &[u
     }
     if best.unexplained == 0 {
         // The user can have taken out what else was in it.
-        return (best.text, has_more(&gone));
+        return (best.text, has_more(&gone, &sure, &likely));
     }
     // With what was around it alone (`{open && (`), or the lines of an object. The user can have taken out a line there, so it is said.
     let known = if gone.is_empty() { &removed } else { &gone };
@@ -199,7 +215,7 @@ fn undo<'a>(edits: &[Edit], gone: &[(usize, usize)], old: Lines<'a>, new: Lines)
         .filter(|edit| !(edit.removes && edit.place.is_some_and(|(first, _)| is_in(gone, first))))
         .map(|edit| {
             let place = edit.place.and_then(|(first, last)| Some((left.binary_search(&first).ok()?, left.binary_search(&last).ok()?)));
-            Edit { from: edit.from.clone(), to: edit.to.clone(), place, removes: edit.removes, tag: edit.tag.clone() }
+            Edit { place, ..edit.clone() }
         })
         .collect();
     let old: Vec<&[u8]> = left.iter().map(|line| old[*line]).collect();
@@ -278,9 +294,11 @@ fn edits(ops: &[Value], file: &str, old: Lines) -> Vec<Edit> {
         let from = text(op, "originalText").filter(|t| !t.is_empty())?;
         let to = text(op, "newText").unwrap_or_default();
         let tag = op["tag"].as_str().unwrap_or_default().to_string();
+        let names = op["classes"].as_array().into_iter().flatten().chain([&op["elementId"]]).filter_map(Value::as_str).filter(|name| !name.is_empty());
+        let names: Vec<String> = names.map(String::from).collect();
         let hint = &op["sourceHint"];
         if hint["file"].as_str().is_some_and(|f| f.trim_start_matches("./") != file) {
-            return Some(Edit { from, to, place: None, removes: false, tag });
+            return Some(Edit { from, to, place: None, removes: false, tag, names, hint: None });
         }
         // The new text where an earlier try had put it there. Only in the file of the hint: in another one it can be the user's.
         let mut found = places(&seen, &from);
@@ -299,7 +317,7 @@ fn edits(ops: &[Value], file: &str, old: Lines) -> Vec<Edit> {
             on_it.or_else(|| found.iter().find(|(first, _)| (line..line + 20).contains(first))).copied()
         };
         let place = hinted.and_then(near).or(if found.len() == 1 { found.first().copied() } else { None });
-        Some(Edit { from, to, place, removes, tag })
+        Some(Edit { from, to, place, removes, tag, names, hint: hinted })
     };
     ops.iter().filter_map(edit).collect()
 }
@@ -323,6 +341,42 @@ fn elements_around(lines: &[String], place: (usize, usize)) -> Vec<(usize, usize
         tags[end + 1..].iter().all(|rest| rest.trim().is_empty()).then_some((first, last))
     };
     (above..=place.0).rev().filter_map(of).take(8).collect()
+}
+
+/// The element that an edit removes.
+struct Target {
+    element: (usize, usize),
+    is_sure: bool,
+    /// If it is not sure, the widest one that can be meant.
+    widest: (usize, usize),
+}
+
+/// Which of the elements `around` the text the edit removes, and whether that is sure: the one on the line of the hint, if it has the
+/// tag or is a component; the only one that can have the tag, the id and the classes; else the innermost one that fits best.
+fn target(edit: &Edit, old: Lines, lines: &[String], around: &[(usize, usize)]) -> Option<Target> {
+    let tag = |element: &(usize, usize)| crate::wrap_common::opener_tag(&lines[element.0]).unwrap_or_default();
+    let is_its = |element: &&(usize, usize)| tag(element).eq_ignore_ascii_case(&edit.tag);
+    let is_component = |element: &(usize, usize)| tag(element).starts_with(|c: char| c.is_ascii_uppercase());
+    let is_part = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    let opener = |element: &(usize, usize)| -> String {
+        let (first, last) = *element;
+        text_and_tags(&old[first..=last.min(first + 20)]).1.into_iter().next().unwrap_or_default().into_iter().collect()
+    };
+    let has_names = |element: &&(usize, usize)| {
+        let opener = opener(element);
+        let has = |name: &String| opener.match_indices(name.as_str()).any(|(at, _)| !opener[..at].ends_with(is_part) && !opener[at + name.len()..].starts_with(is_part));
+        !edit.names.is_empty() && edit.names.iter().all(has)
+    };
+    if let Some(hinted) = around.iter().find(|element| Some(element.0) == edit.hint && (is_its(element) || is_component(element))) {
+        return Some(Target { element: *hinted, is_sure: true, widest: *hinted });
+    }
+    let its: Vec<&(usize, usize)> = around.iter().filter(is_its).collect();
+    let named = its.iter().position(&has_names);
+    // What is computed in a tag can be the same names.
+    let is_only = |at: usize| its.iter().enumerate().all(|(other, element)| other == at || !has_names(element) && !opener(element).contains('{'));
+    let is_sure = named.is_some_and(is_only);
+    let element = **its.get(named.unwrap_or(0))?;
+    Some(Target { element, is_sure, widest: if is_sure { element } else { **its.last()? } })
 }
 
 /// A character that a page shows, its line, and whether it is the first after a gap or a tag.
@@ -806,10 +860,54 @@ mod tests {
         let before = page("<div class=\"card\">\n  <h2>Fast builds</h2>\n  <p>Old words</p>\n</div>\n");
         let mine = |heading: &str| page(&format!("<div class=\"mine\">\n{heading}  <p>My words</p>\n</div>\n"));
         assert_eq!(undone(&[removal_of("h2", "Fast builds", 3)], &before, &mine("")), (mine("  <h2>Fast builds</h2>\n"), true));
-        for other in ["<img src=\"mine.png\">", "<input name=\"mail\">", "<Chart data={sales} />", "<!-- my note -->", "<!-- one --><!-- two -->"] {
+        for other in ["<img src=\"mine.png\">", "<input name=\"mail\">", "<Chart data={sales} />", "<!-- my note -->", "<!-- one --><!-- two -->", "<i class=\"icon\"></i>", "<iframe src=\"/mine\"></iframe>"] {
             let before = page(&format!("<div>\n  {other}\n  <h2>Fast builds</h2>\n</div>\n"));
             assert_eq!(undone(&[removal_of("h2", "Fast builds", 4)], &before, &page("")), (before.clone(), true), "{other}");
             assert_eq!(undone(&[removal_of("div", "Fast builds", 2)], &before, &page("")), (before.clone(), false), "{other}: all of it was to go");
+        }
+    }
+
+    /// What is in the element itself is no reason to leave it out, whatever it is: by the line of the hint, or by its names.
+    #[test]
+    fn a_removed_element_is_known_by_its_line_or_its_names() {
+        let page = |inner: &str, end: &str| format!("<main>\n{inner}<p>{end}</p>\n</main>\n");
+        let nested = "<div class=\"card big\">\n  <img src=\"x.png\">\n  <div class=\"card-body\">\n    <h2>Fast builds</h2>\n  </div>\n</div>\n";
+        let by_id = nested.replace("class=\"card big\"", "id=\"card\"");
+        let elements = [
+            ("li", json!(null), json!([]), "<li onClick={() => open(1)}>\n  Fast builds\n</li>\n"),
+            ("div", json!(null), json!([]), "<div>\n  {open && (\n    <h2>Fast builds</h2>\n  )}\n</div>\n"),
+            ("section", json!(null), json!([]), "<Card>\n  <hr>\n  {open && (\n    <h2>Fast builds</h2>\n  )}\n</Card>\n"),
+            ("div", json!(null), json!(["big", "card"]), nested),
+            ("div", json!("card"), json!([]), by_id.as_str()),
+        ];
+        for (tag, id, classes, element) in elements {
+            let mut op = removal_of(tag, "Fast builds", 2);
+            (op["classes"], op["elementId"]) = (classes, id);
+            let mut unhinted = op.clone();
+            unhinted["sourceHint"] = json!(null);
+            let has_names = op["classes"] != json!([]) || op["elementId"].is_string();
+            for (op, is_sure) in [(op, true), (unhinted, has_names)] {
+                if !is_sure && tag == "section" {
+                    continue; // Nothing says that it is the component.
+                }
+                assert_eq!(undone(std::slice::from_ref(&op), &page(element, "x"), &page("", "x")), (page(element, "x"), !is_sure), "{op}");
+                assert_eq!(undone(std::slice::from_ref(&op), &page(element, "x"), &page("", "Mine")), (page(element, "Mine"), true), "{op}");
+            }
+        }
+    }
+
+    /// Two that fit: the one or the other comes back, and what else does is said.
+    #[test]
+    fn a_removed_element_that_can_be_another_one_is_said() {
+        let page = |inner: &str| format!("<main>\n{inner}<p>x</p>\n</main>\n");
+        for inner in ["<div class=\"flex\">", "<div onClick={() => go()} class=\"flex\">", "<div class={row}>"] {
+            let before = page(&format!("<div class=\"flex\">\n  <p>Keep</p>\n  {inner}\n    Fast builds\n  </div>\n</div>\n"));
+            let mut op = removal_of("div", "Fast builds", 4);
+            (op["classes"], op["sourceHint"]) = (json!(["flex"]), json!(null));
+            assert_eq!(undone(std::slice::from_ref(&op), &before, &page("")), (before.clone(), true), "{inner}");
+            // The outer one explains it better, so it is that one.
+            let end = |text: &str| text.replace("<p>x</p>", "<p>Mine</p>");
+            assert_eq!(undone(&[op], &before, &end(&page(""))), (end(&before), true), "{inner}");
         }
     }
 
