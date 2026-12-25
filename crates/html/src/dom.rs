@@ -116,7 +116,7 @@ fn parse_html_within_budget(source: &str) -> (Html, bool) {
 
 type ByName = HashMap<String, Vec<NodeId>>;
 
-/// The pairs of a selector of the page and an element that are looked at: some seconds. And this many more for each byte of the page.
+/// The pairs of a selector of the page and an element that are looked at, a long selector for some: some seconds. And this many more for each byte of the page.
 const MAX_PAIRS: usize = 60_000_000;
 const PAIRS_A_BYTE: usize = 30;
 
@@ -329,7 +329,7 @@ impl StaticDocument {
         let before = self.work.get();
         // Most rules of a long style sheet are for some elements and not for the others (impeccable#160).
         let elements = compiled.name().map_or(&all[..], |name| by_name.get(&name).map_or(&[], Vec::as_slice));
-        let pairs = elements.len().saturating_mul(compiled.len());
+        let pairs = elements.len().saturating_mul(compiled.looks());
         let found = (pairs <= self.pairs.get()).then(|| {
             self.pairs.set(self.pairs.get() - pairs);
             compiled.query(elements.iter().filter_map(|id| self.html.tree.get(*id)).map(El), false, Some(&self.work))
@@ -736,8 +736,8 @@ mod tests {
         let doc = StaticDocument::parse("<body><P class='a b a' id=x>1<svg><linearGradient class=B></svg><i class=b></i><p id=X class='c'><b></b><p>");
         let start = doc.pairs.get();
         for (selector, pairs) in [
-            (".a", 1), (".b", 2), (".B", 1), ("#x", 1), ("#X", 1), ("p", 3), ("P", 3), ("LINEARGRADIENT", 1), ("p.b", 2), ("p#x.b:not(.c)", 1), ("body > .b", 2),
-            ("p b", 1), (":is(p) b", 1), (".none", 0), ("none", 0), ("*", 8), (":not(p)", 8), ("[id]", 8), (":is(.a)", 8), ("p, .b", 16), ("|p", 3), ("p:has(b)", 3),
+            (".a", 1), (".b", 2), (".B", 1), ("#x", 1), ("#X", 1), ("p", 3), ("P", 3), ("LINEARGRADIENT", 1), ("p.b", 2), ("p#x.b:not(.c)", 2), ("body > .b", 2),
+            ("p b", 1), (":is(p) b", 1), (".none", 0), ("none", 0), ("*", 8), (":not(p)", 8), ("[id]", 8), (":is(.a)", 8), ("p, .b", 16), ("|p", 3), ("p:has(b)", 6), (":not(.q):not(.r):not(.s):not(.t)", 32),
         ] {
             let before = doc.pairs.get();
             let ids = |found: Vec<StaticElement>| found.iter().map(|el| el.id()).collect::<Vec<_>>();

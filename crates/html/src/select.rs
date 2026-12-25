@@ -393,8 +393,9 @@ impl Selector {
             .ok_or_else(|| SelectorError(text.to_string()))
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.list.slice().len()
+    /// What it takes to ask it of one element, where a short selector of a list counts as one.
+    pub(crate) fn looks(&self) -> usize {
+        self.prices.iter().map(|(own, _)| (*own).max(1)).sum()
     }
 
     /// The name that an element must have to match, as [`names`] gives it: the id, a class or the tag. None for a list, or without one.
