@@ -22,17 +22,26 @@ pub mod comp_spec;
 pub mod displacement;
 mod map_inspection;
 pub mod font_match;
+mod state_links;
 mod util;
 
 use impeccable_common::Io;
 
 /// `impeccable comp-spec ...`
 pub fn run_comp_spec(argv: &[String], io: &mut Io) -> i32 {
+    if let Some(why) = state_links::refusal(io, "comp-spec") {
+        io.err(&why);
+        return 2;
+    }
     comp_spec::run(argv, io)
 }
 
 /// `impeccable comp-diff ...`
 pub fn run_comp_diff(argv: &[String], io: &mut Io) -> i32 {
+    if let Some(why) = state_links::refusal(io, "comp-diff") {
+        io.err(&why);
+        return 2;
+    }
     comp_diff::run(argv, io)
 }
 
@@ -40,6 +49,10 @@ pub fn run_comp_diff(argv: &[String], io: &mut Io) -> i32 {
 /// specimen rendering; pass [`font_match::NoRenderer`] where no browser is
 /// available (the catalog/shortlist path owns the ranking then).
 pub fn run_font_match(argv: &[String], io: &mut Io, renderer: &mut dyn font_match::FontRenderer) -> i32 {
+    if let Some(why) = state_links::refusal(io, "font-match") {
+        io.err(&why);
+        return 2;
+    }
     font_match::run(argv, io, renderer)
 }
 

@@ -3460,6 +3460,12 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
         return 1;
     }
     let cmd = cmd.unwrap();
+    // `completion` answers a hook in JSON: a linked state is no state to it.
+    let refused = crate::state_links::refusal(io, "build-phase");
+    if let Some(why) = refused.as_ref().filter(|_| cmd != "completion") {
+        io.err(why);
+        return 2;
+    }
     if cmd == "check-plate" {
         let Some(id) = argv.get(1).filter(|id| !id.starts_with('-')) else {
             io.err("usage: build-phase check-plate <region-id> --candidate <png> [--json]\n");
@@ -3496,7 +3502,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
         return code;
     }
     if cmd == "completion" {
-        let state = load_state(io);
+        let state = if refused.is_some() { None } else { load_state(io) };
         let session_id = arg(argv, "session-id").or_else(|| io.env("IMPECCABLE_SESSION_ID"))
             .or_else(|| io.env("CODEX_THREAD_ID"));
         let report = crate::completion::report(&io.cwd, state.as_ref(), session_id);

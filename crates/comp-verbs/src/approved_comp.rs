@@ -44,7 +44,7 @@ pub fn pixel_sha256(img: &Image) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn resolve(io: &Io, p: &str) -> PathBuf {
+pub(crate) fn resolve(io: &Io, p: &str) -> PathBuf {
     let path = Path::new(p);
     if path.is_absolute() { path.to_path_buf() } else { io.cwd.join(path) }
 }
@@ -247,6 +247,9 @@ pub fn restore(io: &Io) -> (String, i32) {
         return (format!("build-phase: restore-comp found no approved copy ({RECORD_PATH} is missing): restore the approved comp from its original source.\n"), 1);
     };
     let comp = record["comp"].as_str().unwrap_or("").to_string();
+    if let Some(why) = crate::state_links::unfit_comp(io, &comp) {
+        return (format!("build-phase: restore-comp refused, nothing restored: {} {why}. {RECORD_PATH} names that path, and a checkout can hold such a record to have a file of the user replaced. Do not copy anything there yourself: tell the user, and ask where the approved comp belongs.\n", impeccable_context::links::quoted(&comp)), 2);
+    }
     let expected = record["pixelSha256"].as_str().unwrap_or("").to_string();
     let Some(copy) = copy_intact(io, &record) else {
         return (format!("build-phase: restore-comp refused: the kept copy {} no longer decodes to the approved pixel sha256 {expected}; restore the approved comp from its original source.\n", record["copy"].as_str().unwrap_or("(none)")), 2);
