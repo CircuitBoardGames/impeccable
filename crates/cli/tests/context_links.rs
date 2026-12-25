@@ -400,6 +400,34 @@ fn doctor_moves_no_file_out_through_a_link() {
     assert!(repo.join(".impeccable/design.json").exists(), "control: {said}");
 }
 
+/// impeccable#163: it names files to delete, and writes the manifest of a harness anew.
+#[test]
+fn doctor_names_and_writes_no_file_of_the_users() {
+    let (_d, home, repo) = scratch("spent");
+    put(&home.join("pictures/mine.png"), "x");
+    put(&repo.join(".impeccable/review/gate.png"), "x");
+    link(home.join("pictures"), &repo.join(".impeccable/mocks"));
+    put(&repo.join(".impeccable/build/state.json"), r#"{"finish":{"spent":[".impeccable/mocks/mine.png",".impeccable/review/gate.png"]}}"#);
+    let (_, said) = run(&home, &repo, &["doctor"]);
+    assert!(said.contains("review/gate.png") && !said.contains("mine.png"), "{said}");
+    put(&repo.join("mine.png"), "x");
+    link("..", &repo.join(".impeccable/mocks"));
+    let (_, said) = run(&home, &repo, &["doctor"]);
+    assert!(said.contains("review/gate.png") && !said.contains("mine.png"), "it stays in the project: {said}");
+
+    let gate = r#"{"version":1,"hooks":{"preToolUse":[{"command":"\".cursor/skills/impeccable/scripts/impeccable\" hook-before-edit","timeout":5}]}}"#;
+    put(&repo.join(".cursor/skills/impeccable/scripts/impeccable"), "#!/bin/sh\n");
+    put(&home.join("conf/hooks.json"), gate);
+    link(home.join("conf/hooks.json"), &repo.join(".cursor/hooks.json"));
+    let fixed = || run_env(&home, &repo, &["doctor", "--fix"], &[("IMPECCABLE_PROVIDER_ID", Path::new("cursor"))]).1;
+    let said = fixed();
+    assert_eq!(std::fs::read_to_string(home.join("conf/hooks.json")).unwrap(), gate, "{said}");
+    std::fs::remove_file(repo.join(".cursor/hooks.json")).unwrap();
+    put(&repo.join(".cursor/hooks.json"), gate);
+    let said = fixed();
+    assert!(std::fs::read_to_string(repo.join(".cursor/hooks.json")).unwrap().contains("postToolUse"), "control: {said}");
+}
+
 /// It takes `DESIGN.json` from beside an inherited `PRODUCT.md`, and `docs` can be a link.
 #[test]
 fn doctor_takes_no_file_from_the_user() {

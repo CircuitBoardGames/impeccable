@@ -2489,6 +2489,10 @@ fn a_config_that_is_a_link_is_not_called_missing_or_bad() {
         assert!(inject.status.code() == Some(1) && !said.contains("config_missing"), "{target}: {said}");
         let why = p.json(&boot)["message"].as_str().unwrap().contains("there is no such file");
         assert_eq!(why, target == "victim/new.json", "it says what is wrong");
+        // So does a stop, which has a tag to take out of the pages.
+        let stopped = p.run(&["live-server", "stop"]);
+        let said = String::from_utf8_lossy(&stopped.stdout).into_owned() + &String::from_utf8_lossy(&stopped.stderr);
+        assert!(said.contains("config_is_a_link"), "{target}: {said}");
         let generate = p.json(&["live-generate", "--boot", "--selector", "h1", "--action", "bolder"]);
         assert!(generate["_instructions"].as_str().unwrap().contains("ask before you remove anything"), "{generate}");
         std::fs::remove_file(&config).unwrap();

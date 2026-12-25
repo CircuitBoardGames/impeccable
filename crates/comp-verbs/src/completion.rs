@@ -15,17 +15,42 @@ pub fn artifact_path(root: &Path, state: &Value) -> Option<PathBuf> {
     absolute.starts_with(&root).then_some(absolute)
 }
 
+fn hex(hash: [u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The bytes of a file that the state names. A checkout can commit the state and links, and a Stop hook asks for the report
-/// unasked: a read of `/dev/zero` never ends (impeccable#79). The limit is that of `input_hash`, as an asset can be large.
-fn bound_bytes(path: &Path) -> Option<Vec<u8>> {
-    if !std::fs::metadata(path).ok()?.is_file() { return None; }
-    impeccable_common::scan_path::read_at_most(path, 256 * 1024 * 1024).ok()
+/// unasked: a read of `/dev/zero` never ends (impeccable#79). All of them together are held to the limit of `input_hash`, as an
+/// asset can be large and a state can name one ten thousand times (impeccable#163).
+struct Bound {
+    left: u64,
+}
+
+const MAX_INPUTS: usize = 10_000;
+const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+
+impl Bound {
+    fn new() -> Bound {
+        Bound { left: MAX_INPUT_BYTES }
+    }
+
+    /// The hash of the file, or `None` inside for one that cannot be read. `None` when it is too much to tell.
+    fn hash(&mut self, path: &Path) -> Option<Option<[u8; 32]>> {
+        let Some(meta) = std::fs::metadata(path).ok().filter(|m| m.is_file()) else { return Some(None) };
+        if meta.len() > self.left { return None; }
+        match impeccable_common::scan_path::read_at_most(path, self.left) {
+            Ok(bytes) => {
+                self.left -= bytes.len() as u64;
+                Some(Some(Sha256::digest(bytes).into()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
+            Err(_) => Some(None),
+        }
+    }
 }
 
 pub fn artifact_hash(root: &Path, state: &Value) -> Option<String> {
-    let path = artifact_path(root, state)?;
-    let bytes = bound_bytes(&path)?;
-    Some(format!("{:x}", Sha256::digest(bytes)))
+    Bound::new().hash(&artifact_path(root, state)?)?.map(hex)
 }
 
 /// Conservative local frontend input signature for the screenshot fallback.
@@ -39,7 +64,7 @@ pub fn input_hash(root: &Path) -> Option<String> {
             let kind=entry.file_type().ok()?;
             if kind.is_symlink() { return None; }
             if kind.is_dir() {collect(root,&path,paths)?;}
-            else if matches!(path.extension().and_then(|v|v.to_str()),
+            else if kind.is_file() && matches!(path.extension().and_then(|v|v.to_str()),
                 Some("html"|"htm"|"css"|"scss"|"sass"|"less"|"js"|"mjs"|"cjs"|"ts"|"tsx"|"jsx"|"vue"|"svelte"|"astro"|"json"|"svg"|"png"|"jpg"|"jpeg"|"webp"|"avif"|"gif"|"woff"|"woff2"|"ttf"|"otf"|"mp4"|"webm")) {
                 paths.push(path.strip_prefix(root).ok()?.to_path_buf());
                 if paths.len()>10000 {return None;}
@@ -61,9 +86,11 @@ pub fn input_hash(root: &Path) -> Option<String> {
 /// The files the final native capture bound (its `inputs.json` manifest), as
 /// `finish` recorded them. Returns the recorded paths whose bytes differ now (a
 /// deleted file counts as changed), or `None` when nothing was recorded or a
-/// recorded path is not a plain project-relative path.
+/// recorded path is not a plain project-relative path, or when it is too much to
+/// read.
 pub fn changed_capture_inputs(root: &Path, state: &Value) -> Option<Vec<String>> {
-    let files = state.pointer("/finish/captureInputs")?.as_array()?;
+    let files = state.pointer("/finish/captureInputs")?.as_array().filter(|files| files.len() <= MAX_INPUTS)?;
+    let mut bound = Bound::new();
     let root = root.canonicalize().ok()?;
     let mut changed = Vec::new();
     for file in files {
@@ -73,7 +100,7 @@ pub fn changed_capture_inputs(root: &Path, state: &Value) -> Option<Vec<String>>
         if relative.is_empty() || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
             return None;
         }
-        let current = bound_bytes(&root.join(path)).map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        let current = bound.hash(&root.join(path))?.map(hex);
         if current.as_deref() != Some(recorded) {
             changed.push(relative.to_string());
         }
@@ -88,6 +115,8 @@ pub fn bound_fingerprint(root: &Path, state: &Value) -> Option<String> {
     let mut hasher = Sha256::new();
     hasher.update(artifact_hash(root, state)?.as_bytes());
     if let Some(files) = state.pointer("/finish/captureInputs").and_then(Value::as_array) {
+        if files.len() > MAX_INPUTS { return None; }
+        let mut bound = Bound::new();
         let root = root.canonicalize().ok()?;
         for file in files {
             let relative = file.get("path").and_then(Value::as_str).unwrap_or("");
@@ -95,7 +124,7 @@ pub fn bound_fingerprint(root: &Path, state: &Value) -> Option<String> {
             hasher.update([0]);
             hasher.update(relative.as_bytes());
             if !relative.is_empty() && path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-                if let Some(bytes) = bound_bytes(&root.join(path)) { hasher.update(Sha256::digest(bytes)); }
+                if let Some(hash) = bound.hash(&root.join(path))? { hasher.update(hash); }
             }
         }
     }
@@ -133,7 +162,8 @@ pub fn report(root: &Path, state: Option<&Value>, session_id: Option<&str>) -> V
     if state.pointer("/finish/captureInputs").is_some() {
         unchanged = match (unchanged, changed_capture_inputs(root, state)) {
             (entry, Some(changed)) => {
-                for path in changed { if !changed_inputs.contains(&path) { changed_inputs.push(path); } }
+                let mut named: std::collections::HashSet<String> = changed_inputs.iter().cloned().collect();
+                changed_inputs.extend(changed.into_iter().filter(|path| named.insert(path.clone())));
                 // A deleted entry has no hash, but the manifest still names it as changed.
                 if !changed_inputs.is_empty() { Some(false) } else { entry }
             }
@@ -202,6 +232,45 @@ mod tests {
         ] } });
         assert_eq!(changed_capture_inputs(&root, &state), Some(vec!["b.css".to_string()]));
         assert!(bound_fingerprint(&root, &state).is_some());
+
+        // `/dev/zero` ends at the limit, and only later. To open a FIFO that nobody writes to does not end.
+        let fifo = root.join("c.css");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let state = json!({ "artifact": "index.html", "finish": { "captureInputs": [{ "path": "c.css", "sha256": "0" }] } });
+        let (send, answer) = std::sync::mpsc::channel();
+        let of = root.clone();
+        std::thread::spawn(move || send.send((changed_capture_inputs(&of, &state), input_hash(&of).is_none())));
+        let got = answer.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(got, Ok((Some(vec!["c.css".to_string()]), true)), "b.css is a link, so there is no hash of all inputs");
+        std::fs::remove_file(root.join("b.css")).unwrap();
+        let (send, answer) = std::sync::mpsc::channel();
+        let of = root.clone();
+        std::thread::spawn(move || send.send(input_hash(&of).is_some()));
+        assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(20)), Ok(true), "a FIFO is no input");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// impeccable#163: a state can name one large file ten thousand times.
+    #[test]
+    fn the_bound_inputs_together_have_a_limit() {
+        let root = std::env::temp_dir().join(format!("impeccable-bound-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.html"), "<p>x</p>").unwrap();
+        // Sparse, so it takes no room.
+        std::fs::File::create(root.join("large.mp4")).unwrap().set_len(MAX_INPUT_BYTES + 1).unwrap();
+        let mut bound = Bound { left: 15 };
+        let mut hash = || bound.hash(&root.join("index.html"));
+        assert_eq!((hash().is_some(), hash()), (true, None), "8 bytes, and 8 more");
+        let state = |path: &str, times: usize| {
+            let input = json!({ "path": path, "sha256": "0" });
+            json!({ "artifact": "index.html", "finish": { "captureInputs": vec![input; times] } })
+        };
+        for (path, times, is_told) in [("large.mp4", 1, false), ("gone.css", MAX_INPUTS, true), ("gone.css", MAX_INPUTS + 1, false)] {
+            let state = state(path, times);
+            assert_eq!(changed_capture_inputs(&root, &state).is_some(), is_told, "{path} {times}");
+            assert_eq!(bound_fingerprint(&root, &state).is_some(), is_told, "{path} {times}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

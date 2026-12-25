@@ -294,7 +294,7 @@ Then run `impeccable live-complete --id SESSION_ID` and verify `phase: "complete
 
 ## Handle `discard`
 
-Event: `{id, _acceptResult, _completionAck}`. The poll script already restored the original and acknowledged `discarded`. Nothing to do unless `_completionAck.ok !== true`; then `impeccable live-complete --id EVENT_ID --discarded` and poll again. `_acceptResult.handled: false` with `mode: "fallback"`: the session lived in a generated file; remove your temporary wrapper, then run `live-complete` as above. Any other `handled: false`: the original was NOT restored, `error` says why. Run `impeccable live-accept --id EVENT_ID --discard` again; when it answers `handled: true`, or no marker of the session is left in the source, run `live-complete` as above, otherwise tell the user.
+Event: `{id, _acceptResult, _completionAck}`. The poll script already restored the original and acknowledged `discarded`. Nothing to do unless `_completionAck.ok !== true`; then `impeccable live-complete --id EVENT_ID --discarded` and poll again. `_acceptResult.handled: false` with `mode: "fallback"`: the session lived in a generated file; remove your temporary wrapper, then run `live-complete` as above. Any other `handled: false`: the original was NOT restored, `error` says why. Do what `_instructions` says, and run `live-complete` only once no marker of the session is left in the source.
 
 ## Handle `steer`
 

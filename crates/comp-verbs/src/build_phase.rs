@@ -136,8 +136,12 @@ fn spent_runtime_output(io: &Io, state: &Value) -> Vec<String> {
         }
     }
     let mut spent = Vec::new();
-    walk(io, MOCKS_DIR, &mut spent);
-    walk(io, ".impeccable/review", &mut spent);
+    for root in [MOCKS_DIR, ".impeccable/review"] {
+        // A checkout can put a link there, to a folder of the user's or to its own source, and what is recorded here is named to be deleted.
+        if !impeccable_common::git::through_a_link(&abs(io, root)) {
+            walk(io, root, &mut spent);
+        }
+    }
     // `start --comp` records the path as given (absolute, `./`), so match files, not spellings.
     spent.retain(|f| !f.starts_with(".impeccable/review/native/") && !kept.iter().any(|k| crate::approved_comp::same_file(io, k, f)));
     spent.sort();
@@ -3052,6 +3056,27 @@ mod transparency_guidance_tests {
         assert_eq!(std::fs::read_to_string(&ignore).unwrap(), expected);
         assert!(dir.join(".impeccable/mocks/.gitignore").is_file() && dir.join(".impeccable/review/.gitignore").is_file());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn spent_runtime_output_lists_nothing_of_the_users() {
+        let base = std::env::temp_dir().join(format!("impeccable-spent-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        for dir in ["pictures", "project/.git", "project/.impeccable/review"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::fs::write(base.join("pictures/mine.png"), "x").unwrap();
+        std::fs::write(project.join(".impeccable/review/gate.png"), "x").unwrap();
+        std::os::unix::fs::symlink("../../pictures", project.join(".impeccable/mocks")).unwrap();
+        let (io, _) = Io::captured("", project.clone(), std::collections::HashMap::new());
+        assert_eq!(spent_runtime_output(&io, &json!({})), [".impeccable/review/gate.png"]);
+        std::fs::remove_file(project.join(".impeccable/mocks")).unwrap();
+        std::fs::write(project.join("app.css"), "x").unwrap();
+        std::os::unix::fs::symlink("..", project.join(".impeccable/mocks")).unwrap();
+        assert_eq!(spent_runtime_output(&io, &json!({})), [".impeccable/review/gate.png"], "a link that stays in the project");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

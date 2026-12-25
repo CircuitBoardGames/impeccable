@@ -3,7 +3,7 @@
 
 use ego_tree::NodeId;
 use impeccable_core::color::Rgba;
-use impeccable_html::background::{colored_ancestor, faded_from, resolve_background_info, resolve_font_size_px, resolve_gradient_stops};
+use impeccable_html::background::{colored_ancestor, faded_from, resolve_background_info, resolve_font_size_px, resolve_gradient_stops, resolve_text_gradient_stops, resolve_text_surface};
 use impeccable_html::cascade::make_default_style;
 use impeccable_html::dom::{StaticDocument, StaticElement};
 use impeccable_html::page::check_page_layout;
@@ -54,6 +54,32 @@ fn colors_lie_over_each_other_from_the_top_down() {
         assert_eq!(resolve_background_info(&at(&doc, id), None).color.as_ref().map(rgb), Some([64.0, 0.0, 128.0]), "{id}");
     }
     assert_eq!(resolve_background_info(&at(&doc, "a"), None).color.as_ref().map(rgb), Some([128.0, 0.0, 0.0]));
+}
+
+/// What is kept for one text is the answer for another only if nothing else was asked: neither another size, nor with an image left out.
+#[test]
+fn a_text_gets_the_surface_that_it_asks_for() {
+    let line = [("backgroundImage", "linear-gradient(#000000, #000000)"), ("backgroundSize", "100% 12px"), ("backgroundRepeat", "no-repeat")];
+    let icon = [("backgroundImage", "url(x.png)")];
+    let doc = page(
+        "<div id=a><div id=b><div id=c><p id=d>x</p><p id=e>y</p></div></div></div>",
+        &[("body", &[("backgroundColor", "rgb(255, 255, 255)")]), ("a", &[RED]), ("b", &line), ("c", &icon), ("d", &[BLUE])],
+    );
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|id| at(&doc, id).id());
+    let ask = |id: &str, icons: &[NodeId], size: f64| {
+        let surface = resolve_text_surface(&at(&doc, id), None, icons, size);
+        let fills: Vec<NodeId> = surface.overlays.iter().map(|(id, _)| *id).collect();
+        (surface.info.color.as_ref().map(rgb), surface.host, fills, surface.skipped_images.iter().copied().collect::<Vec<_>>())
+    };
+    let (body, red) = (at(&doc, "body").id(), Some([255.0, 128.0, 128.0]));
+    for _ in 0..2 {
+        assert_eq!(ask("e", &[], 40.0), (None, Some(c), vec![], vec![]), "an image");
+        assert_eq!(ask("e", &[c], 40.0), (red, Some(body), vec![a], vec![b]), "without it, and the line misses a large text");
+        assert_eq!(ask("e", &[c], 9.0), (None, Some(b), vec![], vec![]), "and not a small one");
+        assert_eq!(ask("d", &[c], 40.0), (Some([128.0, 64.0, 192.0]), Some(body), vec![d, a], vec![b]));
+        assert_eq!(ask("d", &[], 40.0), (None, Some(c), vec![d], vec![]));
+        assert_eq!(ask("a", &[], 9.0), (red, Some(body), vec![a], vec![]));
+    }
 }
 
 #[test]
@@ -177,4 +203,42 @@ fn a_deep_page_does_not_take_the_square_of_its_depth() {
     println!("{times:?}");
     let slow: Vec<_> = times.iter().filter(|(_, time)| *time > LIMIT).collect();
     assert!(slow.is_empty(), "{slow:?} of {times:?}");
+}
+
+/// impeccable#163: the same where each element lays a color over those around it, and many texts lie in the innermost one.
+#[test]
+fn many_colors_over_each_other_are_not_all_read_for_each_text() {
+    many_colors(false);
+    many_colors(true);
+}
+
+fn restyle_body(doc: &mut StaticDocument, own: &[(&str, &str)]) {
+    let body = at(doc, "body").id();
+    restyle(doc, body, own);
+}
+
+fn many_colors(gradient: bool) {
+    const DEPTH: usize = 2_000;
+    const TEXTS: usize = 5_000;
+    let html = "<span>".repeat(DEPTH) + &"<b>x</b>".repeat(TEXTS);
+    let mut doc = StaticDocument::new(scraper::Html::parse_document(&source(&html)));
+    let of = |doc: &StaticDocument, tag: &str| doc.query_selector_all(tag).iter().map(|el| el.id()).collect::<Vec<_>>();
+    for node in of(&doc, "span").into_iter().chain(of(&doc, "b")) {
+        restyle(&mut doc, node, &[("backgroundColor", "rgba(0, 0, 0, 0.2)")]);
+    }
+    if gradient {
+        restyle_body(&mut doc, &[("backgroundImage", "linear-gradient(#000000, #ffffff)")]);
+    }
+    let texts = doc.query_selector_all("b");
+    assert_eq!((texts.len(), of(&doc, "span").len()), (TEXTS, DEPTH));
+    let start = Instant::now();
+    // Rounded at each step, the black does not get all the way down.
+    for (i, text) in texts.iter().enumerate() {
+        // A size of its own for each, which matters for an image only.
+        let surface = resolve_text_surface(text, None, &[], 10.0 + i as f64 / 1_000.0);
+        assert_eq!(surface.info.color.is_some_and(|c| c.r < 4.0), !gradient);
+        assert_eq!(resolve_text_gradient_stops(text, None, &surface).is_some_and(|stops| stops.iter().all(|c| c.r < 4.0)), gradient);
+        assert!(i > 0 || surface.overlays.iter().count() == DEPTH + 1);
+    }
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
 }

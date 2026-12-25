@@ -501,8 +501,8 @@ fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
     }
     // No live config means nothing was ever injected (inject reads its target
     // files from that config), so there is no tag to remove and nothing to
-    // report (#951).
-    let injectable = std::path::Path::new(&crate::paths::resolve_live_config_path(cwd, &env)).exists();
+    // report (#951). A link that leads to nothing is one too: the removal says what is wrong with it.
+    let injectable = std::fs::symlink_metadata(crate::paths::resolve_live_config_path(cwd, &env)).is_ok();
     if !keep_inject && injectable {
         // JS: execFileSync(node, [live-inject.mjs, '--remove'], { cwd })
         // with the child's stderr inherited.

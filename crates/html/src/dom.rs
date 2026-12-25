@@ -905,6 +905,17 @@ mod tests {
         }
     }
 
+    /// impeccable#163: nobody knows which elements have the radius of such a rule.
+    #[test]
+    fn a_radius_of_a_selector_that_is_given_up_is_not_seen() {
+        for (pairs, rule, unseen) in [(3, "p{border-radius:9px}", false), (2, "p{border-radius:9px}", true), (2, "p{margin:9px}", false)] {
+            let mut doc = StaticDocument::parse("<body><p>a<p>b<p>c");
+            doc.pairs.set(pairs);
+            crate::cascade::build_static_style_map(&mut doc, rule, None, "x.html");
+            assert_eq!(doc.query_selector_all("p")[0].radius_unseen(), unseen, "{pairs} {rule}");
+        }
+    }
+
     /// Of two rules for the same elements both count or none, also where others between them take all that is left.
     #[test]
     fn the_rules_of_one_selector_stay_together() {

@@ -298,11 +298,14 @@ pub fn remove_ops_by_ref(
     page_url: &str,
     op_ref: &str,
 ) -> Result<(Vec<Value>, usize), String> {
-    let buf = read_buffer(cwd, env);
+    update_buffer(cwd, env, |entries| take_ops_by_ref(entries, page_url, op_ref))
+}
+
+fn take_ops_by_ref(entries: &mut Vec<Value>, page_url: &str, op_ref: &str) -> (Vec<Value>, usize) {
     let mut removed = Vec::new();
     let mut count = 0usize;
     let mut kept = Vec::new();
-    for entry in buf.entries {
+    for entry in std::mem::take(entries) {
         if entry.get("pageUrl").and_then(|p| p.as_str()) != Some(page_url) {
             kept.push(entry);
             continue;
@@ -328,8 +331,8 @@ pub fn remove_ops_by_ref(
             kept.push(Value::Object(rest));
         }
     }
-    write_buffer(cwd, env, &Buffer { entries: kept })?;
-    Ok((removed, count))
+    *entries = kept;
+    (removed, count)
 }
 
 /// JS: countByPage(cwd) -> (totalCount, perPage)
@@ -384,6 +387,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.to_string_lossy().into_owned()
+    }
+
+    /// impeccable#163: it was read as empty, and written back so.
+    #[test]
+    fn remove_ops_by_ref_writes_nothing_over_a_buffer_that_it_cannot_read() {
+        let cwd = scratch("ref-bad");
+        let env = Env::new();
+        let entry = json!({ "id": "e1", "pageUrl": "/", "element": {}, "ops": [{ "ref": "main>p", "originalText": "A", "newText": "B" }] });
+        stage_entry(&cwd, &env, &entry).unwrap();
+        let file = buffer_path(&cwd, &env);
+        let cut = std::fs::read_to_string(&file).unwrap().trim_end().trim_end_matches('}').to_string();
+        std::fs::write(&file, &cut).unwrap();
+        assert!(remove_ops_by_ref(&cwd, &env, "/", "main>p").is_err_and(|e| e.starts_with("manual_edit_buffer_unreadable")));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), cut);
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[test]

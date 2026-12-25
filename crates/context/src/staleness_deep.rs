@@ -396,7 +396,7 @@ pub fn check_legacy_live_state(project_root: &str) -> Vec<Finding> {
 /// What is still on disk of the rejected comps, gate diffs, and captures
 /// `build-phase finish --disposition ship` recorded as spent (`finish.spent`).
 /// The build phase decides what a re-ship still reads; this only reports.
-pub fn check_spent_build_artifacts(project_root: &str) -> Vec<Finding> {
+pub fn check_spent_build_artifacts(project_root: &str, linked: Linked) -> Vec<Finding> {
     if project_root.is_empty() {
         return vec![];
     }
@@ -413,6 +413,11 @@ pub fn check_spent_build_artifacts(project_root: &str) -> Vec<Finding> {
                 .filter_map(Value::as_str)
                 .filter(|f| (f.starts_with(".impeccable/mocks/") || f.starts_with(".impeccable/review/")) && !f.split('/').any(|p| p == ".."))
                 .filter(|f| exists(&jsp::join(&[project_root, f])))
+                // Behind a link it is a file of the user's, or the project's source.
+                .filter(|f| {
+                    let file = jsp::join(&[project_root, f]);
+                    linked(&file).is_none() && !impeccable_common::git::through_a_link(std::path::Path::new(&file))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -616,22 +621,22 @@ mod tests {
         for rel in [".impeccable/mocks/comp-2.png", ".impeccable/review/diff/hero/side-by-side.png", ".impeccable/mocks/decision/next.png"] {
             write(&root, rel, "x");
         }
-        assert!(check_spent_build_artifacts(&root).is_empty(), "no state");
+        assert!(check_spent_build_artifacts(&root, &|_| None).is_empty(), "no state");
         write(&root, ".impeccable/build/state.json", r#"{"finish":{"disposition":"fix"}}"#);
-        assert!(check_spent_build_artifacts(&root).is_empty(), "no recorded ship");
+        assert!(check_spent_build_artifacts(&root, &|_| None).is_empty(), "no recorded ship");
         // Entries outside the two runtime directories are never named, even when they exist.
         write(&root, "src/app.css", "x");
         write(&root, ".impeccable/build/state.json", r#"{"finish":{"disposition":"ship","spent":["src/app.css",".impeccable/mocks/../../src/app.css"]}}"#);
-        assert!(check_spent_build_artifacts(&root).is_empty(), "outside paths");
+        assert!(check_spent_build_artifacts(&root, &|_| None).is_empty(), "outside paths");
         write(&root, ".impeccable/build/state.json", r#"{"finish":{"disposition":"ship","spent":[".impeccable/mocks/comp-2.png",".impeccable/mocks/comp-3.png",".impeccable/review/diff/hero/side-by-side.png"]}}"#);
-        let f = check_spent_build_artifacts(&root);
+        let f = check_spent_build_artifacts(&root, &|_| None);
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!((f[0].id.as_str(), f[0].severity), ("spent-build-artifacts", "mention"));
         assert_eq!(f[0].path.as_deref(), Some(".impeccable/mocks, .impeccable/review"));
         assert!(f[0].summary.ends_with(" 2 rejected comp, gate diff, or capture file(s) that nothing reads any more: `.impeccable/mocks/comp-2.png`, `.impeccable/review/diff/hero/side-by-side.png`."), "{}", f[0].summary);
         rm(".impeccable/mocks/comp-2.png");
         rm(".impeccable/review/diff/hero/side-by-side.png");
-        assert!(check_spent_build_artifacts(&root).is_empty(), "all deleted");
+        assert!(check_spent_build_artifacts(&root, &|_| None).is_empty(), "all deleted");
         let _ = std::fs::remove_dir_all(&root);
     }
 

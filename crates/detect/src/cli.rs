@@ -338,7 +338,7 @@ impl<'a> Ctx<'a> {
     /// (impeccable#79). Who reads this is often an agent, so it is told to ask, and not to go around it.
     fn refused_link(&self, path: &std::path::Path) -> Option<String> {
         match follow(path, self.cwd.as_ref(), self.canonical_home().as_deref()) {
-            Way::Inside if is_a_link_to_another_kind(path) => {
+            Way::Inside if is_a_link_to_another_kind(path, &self.config.extensions) => {
                 Some("it is a link to a file of another kind, one that is not scanned by its own name".to_string())
             }
             Way::Inside => None,

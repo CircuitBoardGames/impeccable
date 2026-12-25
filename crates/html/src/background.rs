@@ -170,20 +170,42 @@ pub struct TextSurface {
     /// The box whose gradient is the surface.
     pub gradient_host: Option<NodeId>,
     /// [`surface_label`] of `gradient_host`.
-    pub gradient_label: Option<String>,
+    pub gradient_label: Option<Rc<str>>,
     /// The box that ended the walk. `None` is the canvas.
     pub host: Option<NodeId>,
     /// The opaque colour at `host` before the fills above it.
     pub base: Option<Rgba>,
     /// The translucent fills between the text and `host`, innermost first.
-    pub overlays: Vec<(NodeId, Rgba)>,
+    pub overlays: Layers<(NodeId, Rgba)>,
     /// Boxes whose gradient the walk read as absent because its tile cannot
     /// cover a line of the text.
-    pub skipped_images: Vec<NodeId>,
+    pub skipped_images: Layers<NodeId>,
+}
+
+/// A list, innermost first, that shares its rest with the one of the box around it: a page can lay hundreds of fills under each
+/// of its elements (impeccable#163).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layers<T>(Option<Rc<(T, Layers<T>)>>);
+
+impl<T> Default for Layers<T> {
+    fn default() -> Self {
+        Layers(None)
+    }
+}
+
+impl<T> Layers<T> {
+    fn with(self, inner: T) -> Self {
+        Layers(Some(Rc::new((inner, self))))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        std::iter::successors(self.0.as_deref(), |layer| layer.1 .0.as_deref()).map(|layer| &layer.0)
+    }
 }
 
 struct Query<'a> {
-    skip_image: &'a dyn Fn(&StaticElement<'_>) -> bool,
+    /// The boxes whose background image is read as absent.
+    skip_images: &'a [NodeId],
     min_fill_alpha: f64,
     /// The text's font size in px, for the size-only coverage test.
     font_size: Option<f64>,
@@ -193,14 +215,6 @@ struct Query<'a> {
 /// paints no background, and the walk reads past its fill.
 fn paints_no_box(style: &StyleValues) -> bool {
     js::to_lower_case(js::trim(sv(style, "display"))) == "contents"
-}
-
-fn flatten(overlays: &[(NodeId, Rgba)], base: Rgba) -> Rgba {
-    let mut acc = base;
-    for (_, o) in overlays.iter().rev() {
-        acc = composite_color_over(o, &acc);
-    }
-    acc
 }
 
 /// What the walks to the ancestors found for the elements of a document. Each element asks, so without it a page of nested elements
@@ -213,12 +227,29 @@ pub struct FromAbove {
     tiles: HashMap<(NodeId, u64), bool>,
     /// The first element, from this one up, that paints something.
     painted: HashMap<NodeId, Option<NodeId>>,
+    /// The surface that an element which paints something gives to a text in it.
+    surfaces: HashMap<SurfaceKey, Rc<TextSurface>>,
+    /// How many of these are for one font size.
+    sized: usize,
+    /// The stops of the gradient under an element that paints something, by the bits of `min_fill_alpha`, and how many there are.
+    stops: HashMap<(NodeId, u64), Option<Rc<Vec<Rgba>>>>,
+    stops_kept: usize,
     font_sizes: HashMap<NodeId, f64>,
     /// The first element, from this one up, whose background color can be seen.
     colored: HashMap<NodeId, Option<NodeId>>,
     /// The first element, from this one up, whose opacity is not 1.
     faded: HashMap<NodeId, Option<NodeId>>,
 }
+
+/// The element, the bits of `min_fill_alpha`, and those of the font size where the answer can depend on it.
+type SurfaceKey = (NodeId, u64, Option<Option<u64>>);
+
+/// Each text of a page can have a size of its own, so what is kept for one size has a limit. Past it the walk goes on without.
+const MAX_SIZED: usize = if cfg!(test) { 1_000 } else { 100_000 };
+/// The same for the stops: a gradient can have thousands, and each element with a color over it has its own.
+const MAX_STOPS: usize = if cfg!(test) { 1_000 } else { 1_000_000 };
+/// A tile that a text of this size does not miss is missed by none.
+const ANY_SIZE: f64 = 1e12;
 
 /// The first element, from `el` up, that is `one`.
 fn first_up<'a>(
@@ -413,13 +444,22 @@ impl Walk<'_> {
         first_up(&el?, self.kept, |kept| &mut kept.painted, |cur| self.paint(cur).is_something())
     }
 
+    /// How many boxes are still to be passed of those whose image is left out. What is under them is not another element's answer.
+    fn to_skip(&self, el: &StaticElement<'_>) -> usize {
+        let is_something = |id: &&NodeId| el.doc.element(**id).is_some_and(|el| self.paint(&el).is_something());
+        self.q.skip_images.iter().filter(is_something).count()
+    }
+
     fn tile_misses(&self, el: &StaticElement<'_>, font_size: f64) -> bool {
         let key = (el.id(), font_size.to_bits());
         let known = self.kept.borrow().tiles.get(&key).copied();
         known.unwrap_or_else(|| {
             let style = el.style();
             let misses = gradient_tile_misses(style, sv(style, "backgroundImage"), font_size);
-            self.kept.borrow_mut().tiles.insert(key, misses);
+            let mut kept = self.kept.borrow_mut();
+            if kept.tiles.len() < MAX_SIZED {
+                kept.tiles.insert(key, misses);
+            }
             misses
         })
     }
@@ -437,25 +477,12 @@ pub fn resolve_background_info(
     el: &StaticElement<'_>,
     custom_props: CustomPropMap<'_>,
 ) -> BackgroundInfo {
-    resolve_background_info_skipping_images(el, custom_props, &|_| false)
-}
-
-/// [`resolve_background_info`] with the background images of the boxes
-/// `skip_image` names read as `none`. The SAFE_TAGS text path uses it for an
-/// icon on the link or its list item: the walk gives up on any raster image,
-/// and an external-link mark or an arrow bullet is not the surface the words
-/// are read against.
-pub fn resolve_background_info_skipping_images(
-    el: &StaticElement<'_>,
-    custom_props: CustomPropMap<'_>,
-    skip_image: &dyn Fn(&StaticElement<'_>) -> bool,
-) -> BackgroundInfo {
     let query = Query {
-        skip_image,
+        skip_images: &[],
         min_fill_alpha: LEGACY_MIN_FILL_ALPHA,
         font_size: None,
     };
-    with_walk(el, custom_props, &query, |walk| walk_surface(el, walk)).info
+    with_walk(el, custom_props, &query, |walk| walk_surface(el, walk)).info.clone()
 }
 
 /// The surface under an element's text for the contrast check: the shared
@@ -464,14 +491,19 @@ pub fn resolve_background_info_skipping_images(
 /// as `linear-gradient(#000, #000) no-repeat 0 100% / 0% 2px`). This engine
 /// has no layout, so a gradient that does cover stays the surface and the
 /// caller scores its worst stop.
+///
+/// The background images of `icons` are read as `none`. The SAFE_TAGS text
+/// path names an icon on the link or its list item: the walk gives up on any
+/// raster image, and an external-link mark or an arrow bullet is not the
+/// surface the words are read against.
 pub fn resolve_text_surface(
     el: &StaticElement<'_>,
     custom_props: CustomPropMap<'_>,
-    skip_image: &dyn Fn(&StaticElement<'_>) -> bool,
+    icons: &[NodeId],
     font_size: f64,
-) -> TextSurface {
+) -> Rc<TextSurface> {
     let query = Query {
-        skip_image,
+        skip_images: icons,
         min_fill_alpha: 0.0,
         font_size: Some(font_size),
     };
@@ -496,58 +528,110 @@ fn gradient_tile_misses(style: &StyleValues, bg_image: &str, font_size: f64) -> 
     geo::gradient_tile_misses_text(&size, repeat, font_size)
 }
 
-fn walk_surface(el: &StaticElement<'_>, walk: &Walk<'_>) -> TextSurface {
+/// What one box adds to the surface under it.
+#[derive(Default)]
+struct Own {
+    /// The surface, where the box ends the walk.
+    end: Option<TextSurface>,
+    over: Option<Rgba>,
+    skipped: bool,
+    /// Whether the font size of the text matters here.
+    is_sized: bool,
+}
+
+fn own_surface(cur: &StaticElement<'_>, walk: &Walk<'_>) -> Own {
     let q = walk.q;
-    let mut out = TextSurface::default();
-    let mut current = walk.painted_from(Some(*el));
-    while let Some(cur) = current {
-        let paint = walk.paint(&cur);
-        if let Some(c) = paint.fill.filter(|c| a_gt(c, q.min_fill_alpha)) {
-            if a_ge(&c, 0.99) {
-                out.info = BackgroundInfo {
-                    color: Some(flatten(&out.overlays, c)),
-                    unresolved: false,
-                };
-                out.host = Some(cur.id());
-                out.base = Some(c);
-                return out;
-            }
-            out.overlays.push((cur.id(), c));
-        } else if paint.unknown_fill {
-            out.info = BackgroundInfo {
-                color: None,
-                unresolved: true,
-            };
-            out.host = Some(cur.id());
-            return out;
+    let paint = walk.paint(cur);
+    let ends = |color: Option<Rgba>, unresolved: bool| TextSurface {
+        info: BackgroundInfo { color, unresolved },
+        host: Some(cur.id()),
+        base: color,
+        ..TextSurface::default()
+    };
+    let mut own = Own::default();
+    if let Some(c) = paint.fill.filter(|c| a_gt(c, q.min_fill_alpha)) {
+        if a_ge(&c, 0.99) {
+            return Own { end: Some(ends(Some(c), false)), ..own };
         }
-        if let Some(image) = paint.image.filter(|_| !(q.skip_image)(&cur)) {
-            if q.font_size.is_some_and(|f| walk.tile_misses(&cur, f)) {
-                out.skipped_images.push(cur.id());
-                current = walk.painted_from(cur.parent_element());
-                continue;
+        own.over = Some(c);
+    } else if paint.unknown_fill {
+        return Own { end: Some(ends(None, true)), ..own };
+    }
+    if let Some(image) = paint.image.filter(|_| !q.skip_images.contains(&cur.id())) {
+        own.is_sized = walk.tile_misses(cur, ANY_SIZE);
+        if q.font_size.is_some_and(|f| walk.tile_misses(cur, f)) {
+            own.skipped = true;
+            return own;
+        }
+        let unresolved = matches!(image, Image::Unresolved);
+        let mut end = ends(None, unresolved);
+        if !unresolved {
+            end.gradient_host = Some(cur.id());
+            end.gradient_label = Some(surface_label(cur).into());
+        }
+        own.end = Some(end);
+    }
+    own
+}
+
+/// The surface of each box on the way is kept, so that the next element in one of them asks no further up.
+fn walk_surface(el: &StaticElement<'_>, walk: &Walk<'_>) -> Rc<TextSurface> {
+    let q = walk.q;
+    let any_size = |id: NodeId| (id, q.min_fill_alpha.to_bits(), None);
+    let this_size = |id: NodeId| (id, q.min_fill_alpha.to_bits(), Some(q.font_size.map(f64::to_bits)));
+    let mut to_skip = walk.to_skip(el);
+    let mut passed: Vec<(NodeId, Own, bool)> = Vec::new();
+    let mut current = walk.painted_from(Some(*el));
+    let (mut surface, mut is_sized) = loop {
+        let Some(cur) = current else {
+            let canvas = Some(Rgba::new(255.0, 255.0, 255.0, 1.0));
+            let info = BackgroundInfo { color: canvas, unresolved: false };
+            break (Rc::new(TextSurface { info, base: canvas, ..TextSurface::default() }), false);
+        };
+        let id = cur.id();
+        let is_kept = to_skip == 0;
+        if is_kept {
+            let kept = walk.kept.borrow();
+            if let Some(known) = kept.surfaces.get(&any_size(id)) {
+                break (known.clone(), false);
             }
-            out.host = Some(cur.id());
-            let unresolved = matches!(image, Image::Unresolved);
-            if !unresolved {
-                out.gradient_host = Some(cur.id());
-                out.gradient_label = Some(surface_label(&cur));
+            if let Some(known) = kept.surfaces.get(&this_size(id)) {
+                break (known.clone(), true);
             }
-            out.info = BackgroundInfo {
-                color: None,
-                unresolved,
-            };
-            return out;
+        }
+        let mut own = own_surface(&cur, walk);
+        to_skip = to_skip.saturating_sub(usize::from(q.skip_images.contains(&id)));
+        let end = own.end.take();
+        passed.push((id, own, is_kept));
+        if let Some(end) = end {
+            break (Rc::new(end), false);
         }
         current = walk.painted_from(cur.parent_element());
-    }
-    let canvas = Rgba::new(255.0, 255.0, 255.0, 1.0);
-    out.info = BackgroundInfo {
-        color: Some(flatten(&out.overlays, canvas)),
-        unresolved: false,
     };
-    out.base = Some(canvas);
-    out
+    for (id, own, is_kept) in passed.into_iter().rev() {
+        is_sized |= own.is_sized;
+        if own.over.is_some() || own.skipped {
+            let mut with_own = TextSurface::clone(&surface);
+            if let Some(c) = own.over {
+                with_own.overlays = with_own.overlays.with((id, c));
+                with_own.info.color = with_own.info.color.map(|under| composite_color_over(&c, &under));
+            }
+            if own.skipped {
+                with_own.skipped_images = with_own.skipped_images.with(id);
+            }
+            surface = Rc::new(with_own);
+        }
+        if is_kept {
+            let mut kept = walk.kept.borrow_mut();
+            if !is_sized {
+                kept.surfaces.insert(any_size(id), surface.clone());
+            } else if kept.sized < MAX_SIZED {
+                kept.sized += 1;
+                kept.surfaces.insert(this_size(id), surface.clone());
+            }
+        }
+    }
+    surface
 }
 
 /// JS: checks.mjs#resolveBackground(el, win, customPropMap)
@@ -561,11 +645,11 @@ pub fn resolve_gradient_stops(
     custom_props: CustomPropMap<'_>,
 ) -> Option<Vec<Rgba>> {
     let query = Query {
-        skip_image: &|_| false,
+        skip_images: &[],
         min_fill_alpha: LEGACY_MIN_FILL_ALPHA,
         font_size: None,
     };
-    with_walk(el, custom_props, &query, |walk| gradient_stops_walk(el, walk))
+    with_walk(el, custom_props, &query, |walk| gradient_stops_walk(el, walk)).map(|stops| stops.to_vec())
 }
 
 /// Every stop of the gradient a contrast surface walk stopped on: the stops
@@ -576,33 +660,55 @@ pub fn resolve_text_gradient_stops(
     custom_props: CustomPropMap<'_>,
     surface: &TextSurface,
 ) -> Option<Vec<Rgba>> {
-    let skipped = |c: &StaticElement<'_>| surface.skipped_images.contains(&c.id());
+    let skipped: Vec<NodeId> = surface.skipped_images.iter().copied().collect();
     let query = Query {
-        skip_image: &skipped,
+        skip_images: &skipped,
         min_fill_alpha: 0.0,
         font_size: None,
     };
-    with_walk(el, custom_props, &query, |walk| gradient_stops_walk(el, walk))
+    with_walk(el, custom_props, &query, |walk| gradient_stops_walk(el, walk)).map(|stops| stops.to_vec())
 }
 
-fn gradient_stops_walk(el: &StaticElement<'_>, walk: &Walk<'_>) -> Option<Vec<Rgba>> {
+fn gradient_stops_walk(el: &StaticElement<'_>, walk: &Walk<'_>) -> Option<Rc<Vec<Rgba>>> {
+    let q = walk.q;
+    let key = |id: NodeId| (id, q.min_fill_alpha.to_bits());
+    let mut to_skip = walk.to_skip(el);
+    let mut passed: Vec<(NodeId, Option<Rgba>, bool)> = Vec::new();
     let mut current = walk.painted_from(Some(*el));
-    let mut overlays: Vec<(NodeId, Rgba)> = Vec::new();
-    while let Some(cur) = current {
-        let paint = walk.paint(&cur);
-        if (paint.url || paint.stops.is_some()) && !(walk.q.skip_image)(&cur) {
-            let stops = composite_stops(paint.stops.as_ref().filter(|_| !paint.url)?, &cur, walk)?;
-            return Some(stops.into_iter().map(|stop| flatten(&overlays, stop)).collect());
+    let mut stops = loop {
+        let Some(cur) = current else { break None };
+        let id = cur.id();
+        let is_kept = to_skip == 0;
+        let known = is_kept.then(|| walk.kept.borrow().stops.get(&key(id)).cloned()).flatten();
+        if let Some(known) = known {
+            break known;
         }
-        if let Some(c) = paint.cascade_fill.filter(|c| a_gt(c, walk.q.min_fill_alpha)) {
-            if a_ge(&c, 0.99) {
-                return None;
-            }
-            overlays.push((cur.id(), c));
+        let paint = walk.paint(&cur);
+        let is_skipped = q.skip_images.contains(&id);
+        to_skip = to_skip.saturating_sub(usize::from(is_skipped));
+        if (paint.url || paint.stops.is_some()) && !is_skipped {
+            passed.push((id, None, is_kept));
+            break paint.stops.as_ref().filter(|_| !paint.url).and_then(|stops| composite_stops(stops, &cur, walk)).map(Rc::new);
+        }
+        let over = paint.cascade_fill.filter(|c| a_gt(c, q.min_fill_alpha));
+        passed.push((id, over.filter(|c| !a_ge(c, 0.99)), is_kept));
+        if over.is_some_and(|c| a_ge(&c, 0.99)) {
+            break None;
         }
         current = walk.painted_from(cur.parent_element());
+    };
+    for (id, over, is_kept) in passed.into_iter().rev() {
+        if let Some(c) = over {
+            stops = stops.map(|under| Rc::new(under.iter().map(|stop| composite_color_over(&c, stop)).collect()));
+        }
+        let mut kept = walk.kept.borrow_mut();
+        let count = stops.as_ref().map_or(0, |stops| stops.len());
+        if is_kept && kept.stops_kept + count <= MAX_STOPS {
+            kept.stops_kept += count;
+            kept.stops.insert(key(id), stops.clone());
+        }
     }
-    None
+    stops
 }
 
 /// JS: checks.mjs#compositeGradientStops(stops, gradientEl, win, customPropMap)
@@ -612,7 +718,7 @@ pub fn composite_gradient_stops(
     custom_props: CustomPropMap<'_>,
 ) -> Option<Vec<Rgba>> {
     let query = Query {
-        skip_image: &|_| false,
+        skip_images: &[],
         min_fill_alpha: LEGACY_MIN_FILL_ALPHA,
         font_size: None,
     };
@@ -757,4 +863,43 @@ pub fn resolve_side_accent_corners(
         }
     }
     resolve_border_radius_corners(style, width_px)
+}
+
+/// impeccable#163: what is kept from above has a limit, whatever a page does.
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+    use crate::cascade::build_static_style_map;
+    use crate::dom::StaticDocument;
+
+    #[test]
+    fn a_size_of_its_own_for_each_text_does_not_fill_the_memory() {
+        const DEPTH: usize = 40;
+        const TEXTS: usize = 300;
+        let html = format!("<html><body>{}{}</body></html>", "<div>".repeat(DEPTH), "<b>x</b>".repeat(TEXTS));
+        for (image, is_sized) in [("linear-gradient(#000,#111)", false), ("url(x.png)", false), ("linear-gradient(#000,#111) no-repeat 0 100% / 100% 12px", true)] {
+            let mut doc = StaticDocument::parse(&html);
+            build_static_style_map(&mut doc, &format!("body{{background:{image}}}div{{background:rgba(0,0,0,.2)}}"), None, "x.html");
+            for (i, text) in doc.query_selector_all("b").iter().enumerate() {
+                let size = 10.0 + i as f64 / 100.0;
+                let surface = resolve_text_surface(text, None, &[], size);
+                assert_eq!(surface.skipped_images.iter().count(), usize::from(is_sized && size > 12.0), "{image} {size}");
+                assert_eq!(surface.overlays.iter().count(), DEPTH, "also past the limit");
+            }
+            let kept = doc.from_above.borrow();
+            assert_eq!((kept.surfaces.len(), kept.sized), if is_sized { (MAX_SIZED, MAX_SIZED) } else { (DEPTH + 1, 0) }, "{image}");
+        }
+    }
+
+    #[test]
+    fn the_stops_of_a_long_gradient_do_not_fill_the_memory() {
+        let long = vec!["#000"; 90].join(",");
+        let mut doc = StaticDocument::parse(&format!("<html><body>{}<b>x</b></body></html>", "<div>".repeat(40)));
+        build_static_style_map(&mut doc, &format!("body{{background:linear-gradient({long})}}div{{background:rgba(255,255,255,.5)}}"), None, "x.html");
+        for _ in 0..2 {
+            let stops = resolve_gradient_stops(&doc.query_selector_all("b")[0], None).unwrap();
+            assert!(stops.len() == 90 && stops.iter().all(|c| c.r > 254.0));
+            assert_eq!(doc.from_above.borrow().stops_kept, 990);
+        }
+    }
 }

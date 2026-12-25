@@ -7372,3 +7372,18 @@ that need that sheet, and says on stderr that it could not be read. The scan of 
 (`detect-fixture-json-linked-url-patterns-html`).
 
 - Moved: `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-scope-type`, `detect-scope-layout-text`, `detect-scope-both`, `detect-no-advisory-json`, `detect-no-advisory-text`.
+
+## Recorded 2026-12-25: nine golden files that `hub` had not renewed
+
+impeccable#163, the merge of `main` into `hub`. A line of this file lets a case differ in any way and for good (impeccable#169), so
+nine cases had drifted on `hub` with nobody told. Recorded from plain `hub` (702f66ad8) and from the merge, each of the nine is
+byte for byte the same: none of these changes is of the merge.
+
+- `question-start-surface-missing-comps`, `question-update-surface-missing-comps`: `concept-seed` names the seed reference, `roll.json` holds the reference in the place of the key, and the key is kept in `questions/seeds/`.
+- `question-update-surface-shape-after-direction-roll`: the seed reference too, and each option of the page has its `kind`.
+- `build-phase-decision-comp-option-one`: the state holds the seed reference in the place of the raw seed.
+- `seed-roll-record-worlds`: `reroll` stands before `seed` in `roll.json`.
+- `genimg-fake-marks-hand-slot`: `questions/` has a `.gitignore` of its own.
+- `context-stale-hook-manifest`: `MANUAL_DETECTOR_REQUIRED` names the files to look at and the command that repairs them.
+- `context-launcher-hook-active`: says `MANUAL_DETECTOR_REQUIRED` now. Its manifest has one entry, and since 8b4dccd4d a harness counts as wired only with all of them. **So this case is no longer the control that it was written as.**
+- `question-update-world-cards`: `--update` refuses two options whose `catalogId` the roll did not deal, and exits 1. **So this case no longer gets to the cards that it was written for;** its neighbours `-surface-roll`, `-in-workspace` and `-expired` do.

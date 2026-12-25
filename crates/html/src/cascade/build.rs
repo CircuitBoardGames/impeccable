@@ -714,6 +714,8 @@ fn build_within(
                 let Some(match_selector) = match_selector else {
                     continue;
                 };
+                // A radius that the cascade does not get to apply is one that the side-accent check has to know of.
+                let sets_radius = || !rule.is_hover && rule.declarations.iter().any(|d| is_radius_property(&d.prop));
                 let matched: Vec<NodeId> = match doc.compile(match_selector) {
                     Ok(_) => doc
                         .query_page_selector(match_selector)
@@ -726,18 +728,16 @@ fn build_within(
                             Meta::new("selector-match", "unsupported-selector", file_path)
                                 .with_detail(match_selector),
                         );
-                        if !rule.is_hover
-                            && rule
-                                .declarations
-                                .iter()
-                                .any(|d| is_radius_property(&d.prop))
-                        {
+                        if sets_radius() {
                             refused_radius_selectors.push(match_selector.to_string());
                         }
                         continue;
                     }
                 };
                 if matched.is_empty() {
+                    if doc.given_up.borrow().contains(match_selector) && sets_radius() {
+                        refused_radius_selectors.push(match_selector.to_string());
+                    }
                     continue;
                 }
                 if !expanded.as_ref().is_some_and(|(of, _)| Rc::ptr_eq(of, &rule.declarations)) {
@@ -756,6 +756,9 @@ fn build_within(
                 let meta = DeclMeta { important: false, specificity: rule.specificity, order: rule.order, inline: false };
                 if !budget.apply(store, &matched, longhands, &meta) {
                     doc.skipped_rules += 1;
+                    if sets_radius() {
+                        refused_radius_selectors.push(match_selector.to_string());
+                    }
                 }
             }
 
@@ -775,6 +778,9 @@ fn build_within(
                 let meta = DeclMeta { important: false, specificity: [1, 0, 0], order: inline_order, inline: true };
                 if !budget.apply(&mut specified, &[node], &Longhands::new(expand_rule(&decls)), &meta) {
                     doc.skipped_styles += 1;
+                    if decls.iter().any(|d| is_radius_property(&d.prop)) {
+                        doc.set_radius_unseen(node);
+                    }
                 }
                 inline_order += 1000;
             }
@@ -1134,6 +1140,18 @@ mod budget_tests {
             assert_eq!((doc.skipped_rules, doc.skipped_styles), skipped, "{start} {body} {bytes} {sets}");
             let width = doc.query_selector_all("a")[0].style()["width"].clone();
             assert_eq!(width == is, !is.is_empty(), "{start} {body} {bytes} {sets}: {:?}", width.chars().take(20).collect::<String>());
+        }
+    }
+
+    /// impeccable#163: a radius that was not set for want of room can round the card, so its side accent is no finding to drop or to keep.
+    #[test]
+    fn a_radius_that_there_is_no_room_for_is_not_seen() {
+        for (css, body) in [("a{border-radius:9px}", "<a>x</a><b>y</b>"), ("", "<a style='border-radius:9px'>x</a><b>y</b>")] {
+            for (bytes, unseen) in [(100_000, [false, false]), (0, [true, false])] {
+                let mut doc = StaticDocument::parse(&format!("<html><body>{body}</body></html>"));
+                build_within(&mut doc, css, None, "x.html", StyleBudget { bytes, sets: 99 });
+                assert_eq!(["a", "b"].map(|tag| doc.query_selector_all(tag)[0].radius_unseen()), unseen, "{css} {bytes}");
+            }
         }
     }
 

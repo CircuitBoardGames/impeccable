@@ -154,7 +154,7 @@ fn walk_dir_within(
             EntryKind::Dir => files.extend(walk_dir_within(&full, extra_exts, root, home, on_read_error)),
             EntryKind::File if has_scannable_extension_with(&name, extra_exts) => files.push(full),
             EntryKind::Symlink
-                if has_scannable_extension_with(&name, extra_exts) && symlink_stays_inside(&full, root, home) =>
+                if has_scannable_extension_with(&name, extra_exts) && symlink_stays_inside(&full, extra_exts, root, home) =>
             {
                 files.push(full)
             }
@@ -166,12 +166,12 @@ fn walk_dir_within(
 
 /// Whether what the link at `path` leads to is scanned by its own name too, where `path` is by its. `app.css -> .env`
 /// stays in the project, and its name would have the scan read what no scan reads. The other names of a script, a style
-/// or a page are fine (`index.js -> index.cjs`).
-pub fn is_a_link_to_another_kind(path: &std::path::Path) -> bool {
+/// or a page are fine (`index.js -> index.cjs`). `extra_exts` are those that the project's config adds.
+pub fn is_a_link_to_another_kind(path: &std::path::Path, extra_exts: &[ExtensionEntry]) -> bool {
     const SAME_KIND: [&str; 9] =
         ["mjs", "cjs", "mts", "cts", "pcss", "postcss", "styl", "stylus", "xhtml"];
     let scannable =
-        |p: &std::path::Path| p.file_name().is_some_and(|n| has_scannable_extension(&n.to_string_lossy()));
+        |p: &std::path::Path| p.file_name().is_some_and(|n| has_scannable_extension_with(&n.to_string_lossy(), extra_exts));
     let same_kind = |p: &std::path::Path| {
         p.extension().is_some_and(|ext| SAME_KIND.iter().any(|s| ext.eq_ignore_ascii_case(s)))
     };
@@ -184,13 +184,14 @@ pub fn is_a_link_to_another_kind(path: &std::path::Path) -> bool {
 /// kind that is scanned. No root (it could not be canonicalized) admits no symlink.
 fn symlink_stays_inside(
     path: &str,
+    extra_exts: &[ExtensionEntry],
     root: Option<&std::path::Path>,
     home: Option<&std::path::Path>,
 ) -> bool {
     let path = std::path::Path::new(path);
     root.is_some_and(|root| walked_link_stays_inside(root, path, home))
         && path.is_file()
-        && !is_a_link_to_another_kind(path)
+        && !is_a_link_to_another_kind(path, extra_exts)
 }
 
 // ─── Import graph ────────────────────────────────────────────────────────────
@@ -652,6 +653,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         Scratch(d)
+    }
+
+    /// impeccable#163: the extensions of the config are names of a scan too.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_with_a_configured_extension_leads_to_its_own_kind() {
+        let s = scratch();
+        let at = |name: &str| s.0.join(name).to_string_lossy().into_owned();
+        std::fs::write(at(".env"), "SECRET").unwrap();
+        std::fs::write(at("page.html.erb"), "<p>").unwrap();
+        std::os::unix::fs::symlink(at(".env"), at("leak.html.erb")).unwrap();
+        std::os::unix::fs::symlink(at("page.html.erb"), at("alias.html.erb")).unwrap();
+        let erb = [ExtensionEntry { ext: ".html.erb".into(), engine: "html".into() }];
+        let files = walk_dir_reporting(&s.0.to_string_lossy(), &erb, None, &mut |_, _| {});
+        let mut names: Vec<String> = files.iter().map(|f| jsp::basename(f)).collect();
+        names.sort();
+        assert_eq!(names, ["alias.html.erb", "page.html.erb"]);
+        assert!(is_a_link_to_another_kind(at("leak.html.erb").as_ref(), &erb), "named itself");
     }
 
     #[cfg(unix)]

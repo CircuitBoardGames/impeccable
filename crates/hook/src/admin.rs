@@ -500,9 +500,15 @@ pub fn repair_for_context(rt: &Runtime, cwd: &str) -> Result<Option<String>, Str
         return Ok(None);
     }
     let result = repair_hook_manifests(rt, cwd, true)?;
-    Ok(if result.written.is_empty() { None } else {
-        Some(format!("Repaired Impeccable hook wiring for: {}.", result.written.join(", ")))
-    })
+    let mut said = Vec::new();
+    if !result.written.is_empty() {
+        said.push(format!("Repaired Impeccable hook wiring for: {}.", result.written.join(", ")));
+    }
+    if !result.refused.is_empty() {
+        let refusals: Vec<String> = result.refused.iter().map(|p| refused(p)).collect();
+        said.push(format!("Impeccable hook wiring not repaired: {}.", refusals.join("; ")));
+    }
+    Ok((!said.is_empty()).then(|| said.join(" ")))
 }
 
 fn rel_or(rt: &Runtime, cwd: &str, target: &str) -> String {
@@ -611,6 +617,11 @@ fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Rep
             continue;
         }
         let mut dest = jsp::join(&[cwd, target.dest_rel]);
+        // Before it is read: a link to a file that is no manifest is not a broken one.
+        if safe_only && exists(&dest) && !project_file_ok(cwd, &dest) && exists(&jsp::join(&[cwd, target.skill_rel])) {
+            result.refused.push(dest);
+            continue;
+        }
         if safe_only && exists(&dest) && read_manifest(&dest).is_none() {
             result.skipped.push(target.dest_rel.to_string());
             continue;

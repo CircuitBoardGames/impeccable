@@ -1104,7 +1104,7 @@ pub fn check_element_colors(
     } else {
         9.0
     };
-    let surface = resolve_text_surface(el, custom_props, &|c| icons.contains(&c.id()), coverage_font_px);
+    let surface = resolve_text_surface(el, custom_props, &icons, coverage_font_px);
     let effective_bg = surface.info.color;
 
     let mut own_bg = custom_props
@@ -1147,7 +1147,7 @@ pub fn check_element_colors(
     .or_else(|| text_color.filter(|c| c.a.is_some_and(|a| a < 1.0)));
     // An element's own gradient whose tile cannot cover its text (a hover
     // underline) does not make it a styled control.
-    let own_image = if surface.skipped_images.contains(&el.id()) {
+    let own_image = if surface.skipped_images.iter().any(|id| *id == el.id()) {
         "none"
     } else {
         sv(style, "backgroundImage")

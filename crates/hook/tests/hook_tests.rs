@@ -4180,6 +4180,21 @@ fn admin_on_does_not_read_or_clobber_through_a_symlinked_manifest() {
     assert!(!t.exists(".cursor/hooks.json.bak"));
 }
 
+/// impeccable#163: `hooks on` says that it refuses such a file, and the repair by `context` said nothing.
+#[cfg(unix)]
+#[test]
+fn context_says_which_manifest_it_did_not_repair() {
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    let key = outside.write("id_key", "PRIVATE-KEY");
+    std::fs::create_dir_all(t.0.join(".cursor/skills/impeccable")).unwrap();
+    std::os::unix::fs::symlink(&key, t.0.join(".cursor/hooks.json")).unwrap();
+    t.write(".impeccable/config.local.json", r#"{"hook":{"consent":"accepted"}}"#);
+    let said = admin::repair_for_context(&rt(&t.path()), &t.path()).unwrap().unwrap_or_default();
+    assert!(said.contains("not repaired: refusing") && said.contains(".cursor/hooks.json") && !said.contains("PRIVATE"), "{said}");
+    assert_eq!(outside.read("id_key"), "PRIVATE-KEY");
+}
+
 #[cfg(unix)]
 #[test]
 fn admin_on_does_not_follow_a_symlinked_provider_dir_or_backup() {

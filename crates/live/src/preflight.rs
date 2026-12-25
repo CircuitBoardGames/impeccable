@@ -220,6 +220,7 @@ pub fn error_code(error: &str) -> &'static str {
         "element_ambiguous",
         "element_not_found",
         "element_not_in_source",
+        "element_unclosed",
         "file_is_generated",
         "manual_edit_buffer_apply_failed",
         "missing_page_url_with_pending_edits",

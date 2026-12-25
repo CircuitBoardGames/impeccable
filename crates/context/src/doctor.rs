@@ -119,7 +119,7 @@ fn collect(cwd: &str, target: &TargetOptions, env: &Env, provider_id: &str) -> R
     let user_manifest = crate::context_cli::user_hook_manifest(provider_id, cwd, env);
     findings.extend(check_hook_installation(&project_root, Some(&ctx.repo_root), provider_id, user_manifest.as_deref(), &linked));
     findings.extend(check_legacy_live_state(&project_root));
-    findings.extend(check_spent_build_artifacts(&project_root));
+    findings.extend(check_spent_build_artifacts(&project_root, &linked));
     findings.extend(boot.project_roots);
     findings.extend(ws_findings);
 
@@ -182,6 +182,11 @@ fn apply_fixes(report: &Report, env: &Env) -> Fixes {
         if entry.id == "cursor-hook-pre-edit-gate" {
             let Some(path) = entry.path.as_deref() else { continue };
             let abs = if jsp::is_absolute(path) { path.to_string() } else { jsp::join(&[&report.project_root, path]) };
+            let folders = [report.project_root.as_str(), report.ctx.repo_root.as_str()];
+            if let Some(link) = state_link(&abs, &folders, env) {
+                skipped.push((entry.id.clone(), format!("{} is a link that leads out of the project; ask the user", quoted(&link.path))));
+                continue;
+            }
             let migrated = std::fs::read_to_string(&abs)
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())

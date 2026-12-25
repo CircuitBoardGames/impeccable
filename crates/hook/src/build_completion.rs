@@ -35,6 +35,12 @@ fn build_state(cwd: &str) -> Option<Value> {
     serde_json::from_slice(&impeccable_common::scan_path::read_project_file(&path).ok()?).ok()
 }
 
+/// Whether this session owns the build. Asked first: a report reads each file that the state names, and a checkout can hold the
+/// state of another one (impeccable#163).
+fn is_of(state: &Value, session: &str) -> bool {
+    state.get("sessionId").and_then(Value::as_str) == Some(session)
+}
+
 pub fn reminder(rt: &Runtime, cwd: &str, session: &str, active: bool, cache: &mut Cache) -> Option<String> {
     if session == "unknown" || session.is_empty() { return None; }
     // A continuation this hook started itself (findings shown over a recorded
@@ -48,6 +54,7 @@ pub fn reminder(rt: &Runtime, cwd: &str, session: &str, active: bool, cache: &mu
     } else { None };
     let root = Path::new(cwd);
     let state = build_state(cwd)?;
+    if !is_of(&state, session) { return None; }
     let report = completion::report(root, Some(&state), Some(session));
     if report["canContinue"] != true { return None; }
     let build = state.get("startedAt")?.as_str()?;
@@ -87,6 +94,7 @@ pub fn finished_build_note(rt: &Runtime, cwd: &str, session: &str, cache: &mut C
     if session == "unknown" || session.is_empty() { return None; }
     let root = Path::new(cwd);
     let state = build_state(cwd)?;
+    if !is_of(&state, session) { return None; }
     let report = completion::report(root, Some(&state), Some(session));
     if report["status"] != "complete" || report["sessionScope"] != "current-session" { return None; }
     let build = state.get("startedAt")?.as_str()?;

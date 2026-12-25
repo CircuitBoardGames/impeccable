@@ -13,8 +13,8 @@ enum Part<'a> {
     Edit(&'a [u8]),
     /// Where the lines of the one begin, those lines, and what stands there in the other.
     Differs(usize, Lines<'a>, Lines<'a>),
-    /// Too much to tell whose it is.
-    Unclear(Lines<'a>),
+    /// Too much to tell whose it is: how many lines of the one, and what stands there in the other.
+    Unclear(usize, Lines<'a>),
 }
 
 /// More pairs of lines than this are not compared. What stands there now is left then: it can be the user's work.
@@ -29,6 +29,8 @@ struct Edit {
     from: Vec<char>,
     to: Vec<char>,
     place: Option<(usize, usize)>,
+    /// Whether the element goes with all that is in it, and not its text alone.
+    removes: bool,
 }
 
 impl Edit {
@@ -60,38 +62,187 @@ impl Edit {
 /// - it is edits and nothing else, over other lines than before.
 ///
 /// So a line that somebody added is never taken away, and what the user wrote on the very lines of an edit is.
+///
+/// An element that was removed comes back whole: some of its lines alone are broken markup, and by its lines alone it cannot be told
+/// from the next one with the same tags (impeccable#163). So it is tried which of the elements around the text explains the most of
+/// what is gone. If nothing is left to explain, the answer is `before`.
 pub fn without_the_edits(ops: &[Value], file: &str, before: &[u8], now: &[u8]) -> (Vec<u8>, bool) {
     let old: Vec<&[u8]> = before.split(|b| *b == b'\n').collect();
     let new: Vec<&[u8]> = now.split(|b| *b == b'\n').collect();
     let edits = edits(ops, file, &old);
+    let mut best = undo(&edits, &[], &old, &new);
+    let removed: Vec<(usize, usize)> = edits.iter().filter(|edit| edit.removes).filter_map(|edit| edit.place).collect();
+    if best.unexplained == 0 || removed.is_empty() {
+        return (best.text, best.unexplained > 0);
+    }
+    let nothing = || (now.to_vec(), true);
+    // A pair of lines with the text of an edit is read letter by letter.
+    let has_text = |line: &&&[u8]| edits.iter().any(|edit| edit.times_in(&plain(line)) > 0);
+    let size = differing(&old, &new);
+    let cost = size.saturating_add(size.min(old.iter().filter(has_text).count().saturating_mul(new.len())).saturating_mul(200));
+    let mut cells = TRIES;
+    let mut try_without = |gone: &[(usize, usize)]| {
+        cells = cells.checked_sub(cost)?;
+        Some(undo(&edits, gone, &old, &new)).filter(|undone| !undone.is_unclear)
+    };
+    let lines: Vec<String> = old.iter().map(|line| String::from_utf8_lossy(line).into_owned()).collect();
+    let around: Vec<Vec<(usize, usize)>> = removed.iter().map(|place| elements_around(&lines, *place)).collect();
+    let mut gone: Vec<(usize, usize)> = Vec::new();
+    // First each for itself: what is around two of them explains the lines of both, and can still be there.
+    for is_wide in [false, true] {
+        for (place, around) in removed.iter().zip(&around) {
+            if best.unexplained == 0 || !is_wide && is_in(&gone, place.0) {
+                continue;
+            }
+            let others = gone.clone();
+            for element in around {
+                if !is_wide && removed.iter().any(|other| other != place && is_in(&[*element], other.0)) {
+                    continue;
+                }
+                let with_it = joined(others.iter().copied().chain([*element]));
+                // Not the best of some: the one that was not tried can be the one around this.
+                let Some(undone) = try_without(&with_it) else { return nothing() };
+                if undone.unexplained < best.unexplained {
+                    (best, gone) = (undone, with_it);
+                }
+            }
+        }
+    }
+    if best.unexplained == 0 {
+        // An element with other text in it was not the one to remove: the user can have taken it out.
+        let rest: Vec<&[u8]> = (0..old.len()).filter(|line| is_in(&gone, *line) && !is_in(&removed, *line)).map(|line| old[line]).collect();
+        return (best.text, !visible(&rest).is_empty());
+    }
+    // With what was around it alone (`{open && (`), or the lines of an object. The user can have taken out a line there, so it is said.
+    let known = if gone.is_empty() { &removed } else { &gone };
+    for (above, below) in (0..=5).flat_map(|above| (0..=5).map(move |below| (above, below))) {
+        let wider = joined(known.iter().map(|(first, last)| (first.saturating_sub(above), (last + below).min(old.len() - 1))));
+        let Some(undone) = try_without(&wider) else { return nothing() };
+        if undone.unexplained == 0 {
+            return (undone.text, true);
+        }
+    }
+    if best.is_unclear {
+        return nothing();
+    }
+    (best.text, true)
+}
+
+/// More pairs of lines than this are not looked at for all the elements that can be the removed one.
+const TRIES: usize = 200_000_000;
+
+/// The pairs of lines that `parts` compares.
+fn differing(old: Lines, new: Lines) -> usize {
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    ((old.len() - head - tail).max(1)).saturating_mul((new.len() - head - tail).max(1))
+}
+
+/// The ranges in their order, those that touch or overlap as one.
+fn joined(ranges: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = ranges.collect();
+    ranges.sort();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (first, last) in ranges {
+        match out.last_mut() {
+            Some((_, end)) if first <= *end + 1 => *end = last.max(*end),
+            _ => out.push((first, last)),
+        }
+    }
+    out
+}
+
+fn is_in(ranges: &[(usize, usize)], line: usize) -> bool {
+    ranges.iter().any(|(first, last)| (*first..=*last).contains(&line))
+}
+
+struct Undone {
+    text: Vec<u8>,
+    /// How many lines, of the one and of the other, are neither the same nor of an edit. With none it is the text of before.
+    unexplained: usize,
+    is_unclear: bool,
+}
+
+/// `new` without the edits, and with the lines `gone` of `old` put back where they were.
+fn undo<'a>(edits: &[Edit], gone: &[(usize, usize)], old: Lines<'a>, new: Lines) -> Undone {
+    let left: Vec<usize> = (0..old.len()).filter(|line| !is_in(gone, *line)).collect();
+    let gone_lines: Vec<(usize, Lines<'a>)> = gone.iter().map(|(first, last)| (left.partition_point(|line| line < first), &old[*first..=*last])).collect();
+    let mut gone_lines = gone_lines.into_iter().peekable();
+    let edits: Vec<Edit> = edits
+        .iter()
+        .filter(|edit| !(edit.removes && edit.place.is_some_and(|(first, _)| is_in(gone, first))))
+        .map(|edit| {
+            let place = edit.place.and_then(|(first, last)| Some((left.binary_search(&first).ok()?, left.binary_search(&last).ok()?)));
+            Edit { from: edit.from.clone(), to: edit.to.clone(), place, removes: edit.removes }
+        })
+        .collect();
+    let old: Vec<&[u8]> = left.iter().map(|line| old[*line]).collect();
     let is_place = |line: usize| edits.iter().any(|edit| edit.is_at(line));
-    let mut out: Vec<&[u8]> = Vec::new();
-    let mut others = false;
-    for part in parts(&edits, &old, &new) {
+    let is_removed = |line: usize| edits.iter().any(|edit| edit.removes && edit.is_at(line));
+    // Each line with a `\n`; the last one is taken away at the end.
+    let (mut out, mut unexplained, mut is_unclear) = (Vec::<u8>::new(), 0, false);
+    fn write(out: &mut Vec<u8>, lines: &[&[u8]]) {
+        for line in lines {
+            out.extend_from_slice(line);
+            out.push(b'\n');
+        }
+    }
+    // The line of before that is next.
+    let mut next = 0;
+    // `lines` for the next `count` lines of before: these themselves, or what stands there now.
+    let mut put = |out: &mut Vec<u8>, count: usize, lines: &[&[u8]], is_as_before: bool| {
+        for i in 0..count.max(1) {
+            while let Some((_, element)) = gone_lines.next_if(|(at, _)| *at <= next + i) {
+                write(out, element);
+            }
+            if is_as_before {
+                write(out, lines.get(i..i + 1).unwrap_or_default());
+            }
+        }
+        if !is_as_before {
+            write(out, lines);
+        }
+        next += count;
+    };
+    for part in parts(&edits, &old, new) {
         match part {
-            Part::Same(lines) => out.extend(lines),
-            Part::Edit(was) => out.push(was),
-            Part::Unclear(is) => {
-                others = true;
-                out.extend(is);
+            Part::Same([]) => {}
+            Part::Same(lines) => put(&mut out, lines.len(), lines, true),
+            Part::Edit(was) => put(&mut out, 1, &[was], true),
+            Part::Unclear(count, is) => {
+                is_unclear = true;
+                unexplained += count + is.len();
+                put(&mut out, count, is, false);
             }
             Part::Differs(at, was, is) => {
+                // More than the text of a removed element: one of these lines alone is broken markup.
+                let is_blank = |line: &[u8]| line.trim_ascii().is_empty();
+                let range = at..at + was.len();
+                let is_cut = is.is_empty() && range.clone().any(is_removed) && range.clone().any(|line| !is_place(line) && !is_blank(old[line]));
                 // As many lines as before, or none: each for itself, as the user can have changed the one below.
-                let hunks: Vec<(usize, Lines, Lines)> = if (was.len() == is.len() || is.is_empty()) && !is_spread(&edits, at, was, is) {
+                let hunks: Vec<(usize, Lines, Lines)> = if !is_cut && (was.len() == is.len() || is.is_empty()) && !is_spread(&edits, at, was, is) {
                     (0..was.len()).map(|i| (at + i, &was[i..i + 1], is.get(i..i + 1).unwrap_or_default())).collect()
                 } else {
                     vec![(at, was, is)]
                 };
                 for (at, was, is) in hunks {
-                    let in_place = !was.is_empty() && is.len() <= was.len() && (at..at + was.len()).all(is_place);
+                    // In the place of a removed element a line is the user's, if it is not the old one without the text.
+                    let is_its_place = |line: usize| if is.is_empty() { is_place(line) } else { edits.iter().any(|edit| !edit.removes && edit.is_at(line)) };
+                    let in_place = !was.is_empty() && is.len() <= was.len() && (at..at + was.len()).all(is_its_place);
                     let of_an_edit = in_place || is_spread(&edits, at, was, is);
-                    others |= !of_an_edit;
-                    out.extend(if of_an_edit { was } else { is });
+                    if !of_an_edit {
+                        unexplained += was.len() + is.len();
+                    }
+                    put(&mut out, was.len(), if of_an_edit { was } else { is }, of_an_edit);
                 }
             }
         }
     }
-    (out.join(&b'\n'), others)
+    for (_, element) in gone_lines {
+        write(&mut out, element);
+    }
+    out.pop();
+    Undone { text: out, unexplained, is_unclear }
 }
 
 fn edits(ops: &[Value], file: &str, old: Lines) -> Vec<Edit> {
@@ -102,7 +253,7 @@ fn edits(ops: &[Value], file: &str, old: Lines) -> Vec<Edit> {
         let to = text(op, "newText").unwrap_or_default();
         let hint = &op["sourceHint"];
         if hint["file"].as_str().is_some_and(|f| f.trim_start_matches("./") != file) {
-            return Some(Edit { from, to, place: None });
+            return Some(Edit { from, to, place: None, removes: false });
         }
         // The new text where an earlier try had put it there. Only in the file of the hint: in another one it can be the user's.
         let mut found = places(&seen, &from);
@@ -110,15 +261,41 @@ fn edits(ops: &[Value], file: &str, old: Lines) -> Vec<Edit> {
             found = places(&seen, &to);
         }
         let hinted = hint["line"].as_u64().or_else(|| hint["line"].as_str()?.parse().ok()).and_then(|line| (line as usize).checked_sub(1));
+        let removes = op["removeElement"] == true;
         // The hint can be the line of the tag, with the text some lines below.
         let near = |line: usize| {
+            // The text of an element with all that is in it does not begin above its tag.
+            if let Some(below) = found.iter().find(|(first, _)| removes && (line..line + 20).contains(first)) {
+                return Some(*below);
+            }
             let on_it = found.iter().find(|(first, last)| (*first..=*last).contains(&line));
             on_it.or_else(|| found.iter().find(|(first, _)| (line..line + 20).contains(first))).copied()
         };
         let place = hinted.and_then(near).or(if found.len() == 1 { found.first().copied() } else { None });
-        Some(Edit { from, to, place })
+        Some(Edit { from, to, place, removes })
     };
     ops.iter().filter_map(edit).collect()
+}
+
+/// The elements that have the lines of `place`, and their own lines for themselves. The innermost one first.
+fn elements_around(lines: &[String], place: (usize, usize)) -> Vec<(usize, usize)> {
+    use crate::wrap_common::{find_closing_line, opener_tag};
+    // Each tag above that is not closed is looked for up to the end.
+    let lines = &lines[..lines.len().min(place.1 + 2_000)];
+    let above = place.0.saturating_sub(200);
+    if lines[above..].iter().map(String::len).sum::<usize>() > 1_000_000 {
+        return Vec::new();
+    }
+    let of = |first: usize| {
+        let tag = opener_tag(&lines[first])?;
+        lines[first].trim_start().strip_prefix('<')?.strip_prefix(tag.as_str())?;
+        let last = find_closing_line(lines, first).filter(|last| *last >= place.1)?;
+        // Tag by tag, nothing comes after the one that closes it.
+        let tags: Vec<String> = lines[first..=last].join("\n").split_inclusive('>').map(String::from).collect();
+        let end = find_closing_line(&tags, 0)?;
+        tags[end + 1..].iter().all(|rest| rest.trim().is_empty()).then_some((first, last))
+    };
+    (above..=place.0).rev().filter_map(of).take(8).collect()
 }
 
 /// A character that a page shows, its line, and whether it is the first after a gap or a tag.
@@ -285,7 +462,7 @@ fn parts<'a>(edits: &[Edit], old: Lines<'a>, new: Lines<'a>) -> Vec<Part<'a>> {
     let (a, b) = (&rest_old[..rest_old.len() - tail], &rest_new[..rest_new.len() - tail]);
     let mut out = vec![Part::Same(&old[..head])];
     if a.len().saturating_mul(b.len()) > PAIRS {
-        out.push(Part::Unclear(b));
+        out.push(Part::Unclear(a.len(), b));
     } else {
         // A line and the same with edits in it belong together too: what the user added right beside it is then on its own.
         let read = |lines: Lines| -> Vec<(Vec<char>, Vec<char>)> { lines.iter().map(|line| (plain(line), shown(&[*line]))).collect() };
@@ -515,6 +692,139 @@ mod tests {
         let before = "<img alt=\"Read more\">\n<hr>\n<b>Read more</b>\n";
         let now = "<img alt=\"Learn more\">\n<p>Mine</p>\n<hr>\n<b>Learn more</b>\n";
         assert_eq!(undone(&ops, before, now), (before.replace("<hr>", "<p>Mine</p>\n<hr>"), true));
+    }
+
+    fn removal(text: &str, line: u64) -> Value {
+        json!({ "originalText": text, "deleted": true, "removeElement": true, "tag": "section", "sourceHint": { "file": "a.html", "line": line } })
+    }
+
+    const CARD: &str = "<section class=\"card\">\n  <hr>\n  <h2>Fast builds</h2>\n</section>\n";
+
+    /// impeccable#163: line by line, only the one with the text came back.
+    #[test]
+    fn a_removed_element_comes_back_whole() {
+        let other = CARD.replace("Fast builds", "Other");
+        let footer = "<footer>\n  <p>Old words here</p>\n</footer>\n";
+        let ops = |line: u64| [removal("Fast builds", line), json!({ "originalText": "Old words here", "newText": "New words" })];
+        for before in [CARD.to_string(), format!("{CARD}{other}"), format!("{other}{CARD}{other}"), format!("<main>\n{CARD}</main>\n"), CARD.replace("section", "Card")] {
+            let before = format!("{before}{footer}");
+            let line = before.split("Fast").next().unwrap().lines().count() as u64;
+            let without = if before.contains("<Card") { before.replace(&CARD.replace("section", "Card"), "") } else { before.replace(CARD, "") };
+            assert_ne!(without, before);
+            for hint in [line, line - 2] {
+                for now in [without.clone(), without.replace("Old words here", "New words")] {
+                    assert_eq!(undone(&ops(hint), &before, &now), (before.clone(), false), "{now}");
+                    // What the user wrote elsewhere stays.
+                    let mine = |text: &str| text.replace("</footer>", "</footer>\n<p>Mine</p>");
+                    assert_eq!(undone(&ops(hint), &before, &mine(&now)), (mine(&before), true), "{now}");
+                }
+            }
+        }
+        // The hint is the tag, and the same text stands above it.
+        let team = "<p>Our team</p>\n<div>\n  <h2>Our team</h2>\n  <p>Our team</p>\n</div>\n<hr>\n";
+        assert_eq!(undone(&[removal("Our team Our team", 2)], team, "<p>Our team</p>\n<hr>\n"), (team.to_string(), false));
+        // All that is in an element that stays.
+        let grid = format!("<h1>Title</h1>\n<div>\n{CARD}{}</div>\n", CARD.replace("Fast builds", "Slow builds"));
+        let empty = "<h1>Title</h1>\n<div>\n</div>\n";
+        assert_eq!(undone(&[removal("Fast builds", 3), removal("Slow builds", 7)], &grid, empty), (grid.clone(), false));
+        // Two next to each other, by two edits, in either order.
+        let slow = CARD.replace("Fast builds", "Slow builds");
+        let mut both = [removal("Fast builds", 1), removal("Slow builds", 5)];
+        for _ in 0..2 {
+            assert_eq!(undone(&both, &format!("{CARD}{slow}<hr>\n"), "<hr>\n"), (format!("{CARD}{slow}<hr>\n"), false));
+            both.reverse();
+        }
+        // Of two that are the same it is the one of the hint.
+        let item = "<li>\n  Fast builds\n</li>\n";
+        assert_eq!(undone(&[removal("Fast builds", 1)], &format!("{item}{item}"), item), (format!("{item}{item}"), false));
+    }
+
+    /// The agent is told to take out what is empty without it. That comes back too, and what is no element is said, as the user can
+    /// have done it.
+    #[test]
+    fn what_went_with_a_removed_element_comes_back() {
+        for (start, end, is_said) in [("<li>\n", "</li>\n", false), ("{open && (\n", ")}\n", true), ("<b>Mine</b>\n", "", true)] {
+            let before = format!("<p>a</p>\n{start}{CARD}{end}<p>x</p>\n");
+            assert_eq!(undone(&[removal("Fast builds", 3)], &before, "<p>a</p>\n<p>x</p>\n"), (before, is_said));
+        }
+    }
+
+    /// Whatever stands beside it, and whatever else the agent changed: the edits alone go without a trace, and a line of the user stays.
+    #[test]
+    fn a_removed_element_among_others_like_it() {
+        let mut seed = 163u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let (mut removals, mut with_mine) = (0, 0);
+        for round in 0..3_000 {
+            let (mut before, mut agent, mut ops) = (Vec::new(), Vec::new(), Vec::new());
+            for i in 0..2 + below(5) {
+                let text = format!("Text number {i}");
+                let shape = below(4);
+                let lines = |text: &str| -> Vec<String> {
+                    let block: &[&str] = [&["<li>@</li>"][..], &["<li>", "  @", "</li>"], &["<div>", "  <hr>", "  <h2>@</h2>", "</div>"], &["<div>", "  <p>", "    @", "  </p>", "</div>"]][shape];
+                    block.iter().map(|line| line.replace('@', text)).collect()
+                };
+                let line = before.len() as u64 + 1;
+                match below(3) {
+                    0 => {
+                        ops.push(removal(&text, line));
+                        removals += 1;
+                    }
+                    1 => {
+                        ops.push(op(&text, &format!("Copy {i}"), "a.html", line));
+                        agent.extend(lines(&format!("Copy {i}")));
+                    }
+                    _ => agent.extend(lines(&text)),
+                }
+                before.extend(lines(&text));
+            }
+            let end = if below(2) == 0 { "\n" } else { "" };
+            let file = |lines: &[String]| format!("<main>\n{}</main>{end}", lines.iter().map(|line| format!("{line}\n")).collect::<String>());
+            for op in &mut ops {
+                op["sourceHint"]["line"] = json!(op["sourceHint"]["line"].as_u64().unwrap() + 1);
+            }
+            assert_eq!(undone(&ops, &file(&before), &file(&agent)), (file(&before), false), "round {round}: {}", file(&agent));
+            let mut mine = agent.clone();
+            mine.insert(below(agent.len() + 1), "<b>Mine</b>".to_string());
+            let (text, others) = undone(&ops, &file(&before), &file(&mine));
+            assert!(others, "round {round}: {}\n->\n{text}", file(&mine));
+            if text.contains("<b>Mine</b>") {
+                with_mine += 1;
+            }
+        }
+        assert!(removals > 2_000);
+        assert_eq!(with_mine, 3_000, "a line that the user added is never taken away");
+    }
+
+    #[test]
+    fn what_the_user_wrote_in_the_place_of_a_removed_element_stays() {
+        let of = |inner: &str| format!("<p>a</p>\n{inner}<p>b</p>\n");
+        for mine in ["<ul>\n  <li>x</li>\n  <li>Mine</li>\n</ul>\n", "  <hr>\n", "<b>Mine</b>\n"] {
+            assert_eq!(undone(&[removal("Fast builds", 2)], &of(CARD), &of(mine)), (of(&format!("{CARD}{mine}")), true), "{mine}");
+        }
+        // They took out more than the element, and that is said.
+        let section = "<section>\n  <h2>Keep this heading</h2>\n  <p>Fast builds</p>\n</section>\n";
+        assert_eq!(undone(&[removal("Fast builds", 4)], &of(section), &of("")), (of(section), true));
+        // It is still there, and the user changed it.
+        let mine = of(&CARD.replace("<hr>", "<hr class=\"mine\">"));
+        assert_eq!(undone(&[removal("Fast builds", 2)], &of(CARD), &mine), (mine.clone(), true));
+    }
+
+    #[test]
+    fn a_removed_element_that_shares_its_line_or_has_no_tag() {
+        // On a line with others, and only its text gone.
+        let shared = "<p>a</p><b>Fast builds</b>\n<hr>\n";
+        assert_eq!(undone(&[removal("Fast builds", 1)], shared, "<p>a</p>\n<hr>\n"), (shared.to_string(), false));
+        let alone = "<h2>Fast builds</h2>\n<hr>\n";
+        assert_eq!(undone(&[removal("Fast builds", 1)], alone, "<h2></h2>\n<hr>\n"), (alone.to_string(), false));
+        assert_eq!(undone(&[removal("Fast builds", 1)], alone, "<hr>\n"), (alone.to_string(), false));
+        let list = "const cards = [\n  { title: \"Fast builds\" },\n  { title: \"Other\" },\n];\n";
+        assert_eq!(undone(&[removal("Fast builds", 2)], list, &list.replace("  { title: \"Fast builds\" },\n", "")), (list.to_string(), false));
+        let long = list.replace("{ title: \"Fast builds\" }", "{\n    title: \"Fast builds\",\n  }");
+        assert_eq!(undone(&[removal("Fast builds", 3)], &long, &list.replace("  { title: \"Fast builds\" },\n", "")), (long.clone(), true));
     }
 
     #[test]

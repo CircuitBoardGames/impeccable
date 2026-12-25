@@ -2,6 +2,13 @@
 //! runs on every edit, and git may not be installed.
 
 use crate::jsp;
+use crate::scan_path::read_project_file;
+use std::path::Path;
+
+/// A checkout can hold a link to a file without an end where these are.
+fn read_text(path: &str) -> Option<String> {
+    String::from_utf8(read_project_file(Path::new(path)).ok()?).ok()
+}
 
 /// The gitdir of the checkout at `dir`: `<dir>/.git` itself when it is a
 /// directory, or the path a `.git` file names after `gitdir:` (a linked
@@ -11,7 +18,7 @@ pub fn git_dir(dir: &str) -> Option<String> {
     if std::path::Path::new(&dot_git).is_dir() {
         return Some(dot_git);
     }
-    let raw = std::fs::read_to_string(&dot_git).ok()?;
+    let raw = read_text(&dot_git)?;
     let (key, path) = raw.trim().split_once(':')?;
     key.eq_ignore_ascii_case("gitdir").then(|| jsp::resolve(dir, &[path.trim()]))
 }
@@ -20,7 +27,7 @@ pub fn git_dir(dir: &str) -> Option<String> {
 /// file, relative to itself. `None` for any other gitdir: a main checkout's or
 /// a submodule's is its own common dir.
 pub fn common_dir(git_dir: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(jsp::join(&[git_dir, "commondir"])).ok()?;
+    let raw = read_text(&jsp::join(&[git_dir, "commondir"]))?;
     Some(jsp::resolve(git_dir, &[raw.trim()]))
 }
 
@@ -52,9 +59,24 @@ pub const RUNTIME_IGNORE_HEADER: &str = "# Written by Impeccable: local runtime 
 /// ignore file included, reaches a commit. Files git already tracks stay
 /// tracked: see `serve_question::tracked_runtime_notice`.
 /// Best effort: a failure never fails the write it guards.
+///
+/// Nothing is written through a link that a checkout can hold (impeccable#163): not where the file is one, and not below
+/// `.impeccable`, also where it stays in the project: with `.impeccable/mocks -> ..` the `*` would be for all of it. A directory
+/// outside of any `.impeccable` is the user's own setting.
 pub fn ensure_dir_ignored(dir: &str, patterns: &[&str]) {
     let file = jsp::join(&[dir, ".gitignore"]);
-    let current = std::fs::read_to_string(&file).unwrap_or_default();
+    if through_a_link(Path::new(dir)) {
+        return;
+    }
+    let current = match std::fs::symlink_metadata(&file) {
+        Ok(meta) if !meta.is_file() => return,
+        // What cannot be read is not written anew: it holds the user's lines.
+        Ok(_) => match read_text(&file) {
+            Some(text) => text,
+            None => return,
+        },
+        Err(_) => String::new(),
+    };
     let have: Vec<&str> = current.lines().map(str::trim).collect();
     let missing: Vec<&str> = patterns.iter().copied().filter(|p| !have.contains(p)).collect();
     if missing.is_empty() {
@@ -72,6 +94,26 @@ pub fn ensure_dir_ignored(dir: &str, patterns: &[&str]) {
         next.push('\n');
     }
     let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&file, next));
+}
+
+/// Whether `path` is or lies in a link below the folder of its `.impeccable`, or that folder is one that leads out of the project or
+/// around itself. `.impeccable -> config/impeccable` is a project's own choice, and `-> src` would make its source runtime output.
+pub fn through_a_link(path: &Path) -> bool {
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+    let Some(own) = path.ancestors().find(|d| d.file_name().is_some_and(|n| n == ".impeccable")) else { return false };
+    if path.ancestors().take_while(|d| *d != own).any(is_link) {
+        return true;
+    }
+    let is_ours = || {
+        let holder = std::fs::canonicalize(own.parent()?).ok()?;
+        let real = std::fs::canonicalize(own).ok()?;
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).and_then(|home| std::fs::canonicalize(home).ok());
+        let project = crate::scan_path::project_of(&holder, home.as_deref()).unwrap_or_else(|| holder.clone());
+        let in_git = real.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git"));
+        let is_named_so = real.file_name()?.to_string_lossy().contains("impeccable");
+        Some(real.starts_with(project) && is_named_so && !holder.starts_with(&real) && !in_git)
+    };
+    is_link(own) && is_ours() != Some(true)
 }
 
 /// The comps (`.impeccable/mocks/`) and captures (`.impeccable/review/`) of
@@ -168,6 +210,55 @@ mod tests {
         ensure_dir_ignored(&d, &["state.json"]);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine.txt\nstate.json\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// impeccable#163: a checkout can commit a link where the file or a folder on the way to it is.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_dir_ignored_writes_through_no_link() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("impeccable-ignore-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let own = base.join("project/.impeccable");
+        std::fs::create_dir_all(own.join("critique")).unwrap();
+        std::fs::write(base.join("bashrc"), "mine\n").unwrap();
+        symlink("../../../bashrc", own.join("critique/.gitignore")).unwrap();
+        symlink("../../nothing", own.join("review")).unwrap();
+        symlink("../..", own.join("mocks")).unwrap();
+        symlink("..", own.join("questions")).unwrap();
+        for dir in ["critique", "review", "mocks", "mocks/world-cards", "questions"] {
+            ensure_dir_ignored(&own.join(dir).to_string_lossy(), &["*"]);
+        }
+        assert_eq!(std::fs::read_to_string(base.join("bashrc")).unwrap(), "mine\n");
+        for gone in [".gitignore", "nothing", "world-cards", "project/.gitignore"] {
+            assert!(!base.join(gone).exists(), "{gone}");
+        }
+
+        std::fs::create_dir_all(base.join("linked")).unwrap();
+        symlink("../linked", base.join("project/packages")).unwrap();
+        ensure_dir_ignored(&base.join("project/packages/.impeccable/mocks").to_string_lossy(), &["*"]);
+        assert!(base.join("linked/.impeccable/mocks/.gitignore").is_file(), "a link above is the project's own layout");
+
+        // The folder itself: within the project it is the project's own choice, but not around itself, and not out of it.
+        for (to, is_written) in [("../impeccable-state", true), ("../src", false), (".", false), ("..", false), ("../..", false), ("../../impeccable-elsewhere", false)] {
+            let folder = base.join("other");
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(folder.join(".git")).unwrap();
+            for dir in ["impeccable-state", "src", "../impeccable-elsewhere"] {
+                std::fs::create_dir_all(folder.join(dir)).unwrap();
+            }
+            std::fs::create_dir_all(folder.join("app")).unwrap();
+            symlink(to, folder.join("app/.impeccable")).unwrap();
+            ensure_dir_ignored(&folder.join("app/.impeccable/mocks").to_string_lossy(), &["*"]);
+            assert_eq!(folder.join("app/.impeccable/mocks/.gitignore").exists(), is_written, "{to}");
+        }
+
+        std::fs::write(own.join("notes"), b"caf\xe9\n").unwrap();
+        std::fs::create_dir_all(own.join("build")).unwrap();
+        std::fs::rename(own.join("notes"), own.join("build/.gitignore")).unwrap();
+        ensure_dir_ignored(&own.join("build").to_string_lossy(), &["state.json"]);
+        assert_eq!(std::fs::read(own.join("build/.gitignore")).unwrap(), b"caf\xe9\n", "no UTF-8, so not written anew");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
