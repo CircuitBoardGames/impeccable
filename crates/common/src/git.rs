@@ -240,8 +240,18 @@ mod tests {
         assert!(base.join("linked/.impeccable/mocks/.gitignore").is_file(), "a link above is the project's own layout");
 
         // The folder itself: within the project it is the project's own choice, but not around itself, and not out of it.
-        for (to, is_written) in [("../impeccable-state", true), ("../src", false), (".", false), ("..", false), ("../..", false), ("../../impeccable-elsewhere", false)] {
-            let folder = base.join("other");
+        // In a project that has the name itself, a link around itself ends at a folder of the right name.
+        for (project, to, is_written) in [
+            ("other", "../impeccable-state", true),
+            ("other", "../src", false),
+            ("other", ".", false),
+            ("other", "..", false),
+            ("other", "../..", false),
+            ("other", "../../impeccable-elsewhere", false),
+            ("my-impeccable", "../impeccable-state", true),
+            ("my-impeccable", "..", false),
+        ] {
+            let folder = base.join(project);
             let _ = std::fs::remove_dir_all(&folder);
             std::fs::create_dir_all(folder.join(".git")).unwrap();
             for dir in ["impeccable-state", "src", "../impeccable-elsewhere"] {
@@ -250,7 +260,7 @@ mod tests {
             std::fs::create_dir_all(folder.join("app")).unwrap();
             symlink(to, folder.join("app/.impeccable")).unwrap();
             ensure_dir_ignored(&folder.join("app/.impeccable/mocks").to_string_lossy(), &["*"]);
-            assert_eq!(folder.join("app/.impeccable/mocks/.gitignore").exists(), is_written, "{to}");
+            assert_eq!(folder.join("app/.impeccable/mocks/.gitignore").exists(), is_written, "{project}: {to}");
         }
 
         std::fs::write(own.join("notes"), b"caf\xe9\n").unwrap();
