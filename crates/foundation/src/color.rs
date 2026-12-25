@@ -240,6 +240,8 @@ pub fn contrast_ratio(c1: &Rgba, c2: &Rgba) -> f64 {
 /// `4.49`, where one decimal read `4.5` and two read `4.50`. A ratio at or
 /// above the bar, and a ratio one decimal already keeps under it, print one
 /// decimal as they always did.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn ratio_label(ratio: f64, threshold: f64) -> String {
     let one = js::to_fixed(ratio, 1);
     if !ratio.is_finite() || ratio < 0.0 || !(ratio < threshold) || string_to_number(&one) < threshold {

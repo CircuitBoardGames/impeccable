@@ -3,11 +3,11 @@
 //! return. The scanners themselves live in `impeccable-core`.
 
 use crate::css::measures::{resolve_var_refs_within, Budget, VarValue};
-use crate::js::{self, ci, math_max, math_min, parse_float, WS};
+use crate::js::{self, ci, math_max, math_min, parse_float, WS, WS_CHARS};
 use crate::js_ext_a::{
     is_word_byte, last_index_of_byte, split_commas_outside_parens, split_ws, JsMap,
 };
-use crate::rules::types::B;
+use crate::rules::types::{ANY, B};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r"([^{};]+)\{([^{}]*)\}").expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
     };
 }
 
@@ -462,7 +462,7 @@ re!(
     )
 );
 
-re!(KEYFRAME_STEP_BLOCK_RE, r"([^{};]+)\{([^{}]*)\}".to_string());
+re!(KEYFRAME_STEP_BLOCK_RE, r"([^{};]+)\{([^{}]*)\}");
 re!(
     TRANSLATE_FN_RE,
     format!(r"{}(?:x|y|z|3d)?\([^)]*\)", ci("translate"))

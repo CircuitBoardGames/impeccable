@@ -1660,6 +1660,7 @@ pub struct HookScanOptions {
     pub design_system: Option<Rc<DesignSystem>>,
     /// `ScanOptions::ignored_linked_stylesheet`, from the hook's
     /// `detector.ignoreFiles`.
+    #[allow(clippy::type_complexity)]
     pub ignored_linked_stylesheet: Option<Rc<dyn Fn(&str) -> bool>>,
 }
 
@@ -1700,6 +1701,7 @@ pub fn design_system_options(config: &HookConfig, project_cwd: &str) -> HookScan
 /// Resolve design rules for the edited workspace without moving hook state,
 /// and waive the linked stylesheets `detector.ignoreFiles` covers, matched
 /// like the edited file ([`is_ignored_file`]).
+#[allow(clippy::type_complexity)]
 pub fn design_system_options_for_file(
     rt: &Runtime,
     config: &HookConfig,

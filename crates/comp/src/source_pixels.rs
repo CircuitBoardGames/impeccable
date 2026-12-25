@@ -96,6 +96,7 @@ fn smooth(image: &Image) -> Image {
 
 // Area averaging removes aliasing before comparing differently sized versions.
 // Bilinear resize alone samples high-frequency edges differently after a roll.
+#[allow(clippy::needless_range_loop)]
 fn area_reduce(image: &Image, w: usize, h: usize) -> Image {
     if image.width < w || image.height < h {
         return crate::raster::resize(image, w as f64, h as f64);

@@ -3237,6 +3237,7 @@ pub fn collect_browser_findings(dom: &dyn Dom, config: &BrowserConfig) -> Collec
 ///
 /// Runs after every waiver, so an inline ignore or a declared mockup on the
 /// first copy never silences the rest.
+#[allow(clippy::type_complexity)]
 fn count_repeats(
     dom: &dyn Dom,
     groups: &mut Vec<FindingGroup>,

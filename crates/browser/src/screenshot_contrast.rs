@@ -284,6 +284,8 @@ const SCROLL_ORIGIN_JS: &str = r#"(() => {
 /// is the union of the element's own text lines (the capture's direct text
 /// rect), or its border box when it has none, so x, width and height still
 /// describe one box.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn document_clip(page: &mut Page<'_>, candidate: &Value, origin_x: f64) -> Option<Value> {
     let clip = candidate.get("clip")?;
     if !(origin_x < 0.0) || !clip.is_object() || num(clip.get("x")) > 0.0 {

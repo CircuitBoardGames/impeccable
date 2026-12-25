@@ -1614,6 +1614,8 @@ fn has_revealed_peer_on_page(dom: &dyn Dom, el: ElId) -> bool {
 /// token written inline (`opacity: var(--muted)`), a lone parked box with a
 /// lit namesake elsewhere, a faded box set by a stylesheet, a dimmed link,
 /// and one with no opacity transition stay at rest.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn parked_inline_for_a_reveal(dom: &dyn Dom, el: ElId, opacity: f64) -> bool {
     if !(opacity < 0.999) {
         return false;
@@ -2255,6 +2257,8 @@ fn fold_opacity_of(dom: &dyn Dom, c: ElId) -> f64 {
     }
 }
 
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn fold_surface_opacity(
     dom: &dyn Dom,
     el: ElId,
@@ -3427,6 +3431,8 @@ fn tile_box(dom: &dyn Dom, el: ElId) -> ElId {
 }
 
 /// No fill, no image, no border and no shadow.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn box_paints_nothing(dom: &dyn Dom, el: ElId) -> bool {
     let image = dom.style(el, "backgroundImage");
     let shadow = dom.style(el, "boxShadow");

@@ -32,7 +32,7 @@ use crate::list_rules::{
     collect_catalog_rules, format_list_rules_ids, format_list_rules_json, format_list_rules_text,
     LIST_RULES_SCAN_ERROR,
 };
-use crate::util::{exists, re};
+use crate::util::{exists, re, D};
 
 pub const USAGE: &str = "Usage: impeccable detect [options] [file-or-dir-or-url...]
 

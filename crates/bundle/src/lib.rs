@@ -93,8 +93,8 @@ const ORDER: &[&str] = &[
 /// The extension pieces, each an IIFE over a subset of the same sources plus
 /// a `window.*` export line. `core.js` is the wasm glue + an async loader
 /// (the module ships beside it as `core_bg.wasm`; no base64: the offscreen
-/// document fetches it) + the scan plumbing and visual-contrast orchestration
-/// + the offscreen session protocol.
+/// document fetches it) + the scan plumbing, visual-contrast orchestration and
+/// the offscreen session protocol.
 /// `05-natives.js` is left out of the snapshot piece on purpose: a content
 /// script already has its own globals, and in Firefox its `window` is an Xray
 /// view of the page's, so natives built there throw on every capture.

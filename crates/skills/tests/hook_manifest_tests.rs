@@ -859,7 +859,7 @@ fn github_user_scope_install_points_the_project_hook_at_the_home_skill() {
     assert!(hook_installed_for_provider_at_scope(&sys, &project, ".github", false));
 
     let written = copy_provider_hooks(&sys, &bundle, &project, &[".github"], false, Some(&home), Some(&project)).unwrap();
-    assert_eq!(written, [manifest.clone()]);
+    assert_eq!(written, std::slice::from_ref(&manifest));
     let after: Value = serde_json::from_str(&read(&manifest)).unwrap();
     let gp = skill_launcher(&home, ".github");
     let expected = if cfg!(windows) {

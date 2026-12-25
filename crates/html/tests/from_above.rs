@@ -129,8 +129,18 @@ fn only_the_innermost_card_in_a_card_is_reported() {
     assert_eq!(cards(&card("div", &card("section", text))), ["Card inside card (section)"]);
     assert_eq!(cards(&card("div", &format!("<div><p>{}</p></div>", card("section", text)))), ["Card inside card (section)"], "not a direct child");
     assert_eq!(cards(&card("div", &card("section", &format!("<div>{}</div>", card("article", text))))), ["Card inside card (article)"]);
-    assert_eq!(cards(&card("div", &(card("section", text) + &card("article", text)))), ["Card inside card (section)", "Card inside card (article)"]);
+    assert_eq!(cards(&card("div", &(card("section", text) + &card("article", text)))), ["Card inside card (section) (and 1 more)"], "one for the panel");
     assert_eq!(cards(&(card("div", text) + &card("section", text))), [""; 0], "side by side");
+}
+
+/// Each card reads all that is in it, to see whether that is a figure with its caption. Past a number of elements it no longer does.
+#[test]
+fn cards_around_a_large_figure_are_not_all_read() {
+    let cards = |depth: usize| {
+        let html = format!("{}<svg>{}</svg><figcaption>A caption of a figure</figcaption>", "<div class='shadow rounded-lg bg-white'>".repeat(depth), "<path/>".repeat(10_000));
+        check_page_layout(&page(&html, &[])).len()
+    };
+    assert_eq!((cards(3), cards(100)), (0, 1));
 }
 
 /// The time that `ask` takes for all elements of a page of `tag`s nested `depth` deep.

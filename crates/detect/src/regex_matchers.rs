@@ -19,7 +19,7 @@ use impeccable_core::js_ext_a::{advance_utf16, slice_utf16_start, utf16_index, u
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::util::{line_of_offset, re, B, WS};
+use crate::util::{line_of_offset, re, ANY, B, D, W, WS, WS_CHARS};
 
 /// A regex match handed to a matcher's `test` / `fmt`: the whole match and
 /// its capture groups (JS `m[0]`, `m[1]`, ...; `None` where a group did not
@@ -153,9 +153,7 @@ where
 fn markup_tag_span(line: &str, index: usize) -> Option<(usize, usize)> {
     let mut i = 0usize;
     while i < line.len() {
-        let Some(rel) = line[i..].find('<') else {
-            return None;
-        };
+        let rel = line[i..].find('<')?;
         let tag_start = i + rel;
         let after = &line[tag_start + 1..];
         if !after.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
@@ -170,9 +168,7 @@ fn markup_tag_span(line: &str, index: usize) -> Option<(usize, usize)> {
             }
             false
         });
-        let Some(end) = tag_end else {
-            return None;
-        };
+        let end = tag_end?;
         if index >= tag_start && index <= end {
             return Some((tag_start, end));
         }
@@ -319,28 +315,26 @@ pub use impeccable_core::checks::rules::tailwind_declared_corners;
 
 re!(
     STYLE_ATTR_VALUE_RE,
-    r#"(?i)\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')"#.to_string()
+    r#"(?i)\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')"#
 );
-re!(STYLE_OBJECT_ATTR_RE, r"\bstyle\s*=\s*\{\{".to_string());
-re!(STYLE_EXPRESSION_ATTR_RE, r"\bstyle\s*=\s*\{".to_string());
-re!(JSX_SIDE_PROP_RE, r"^border(?:Left|Right)\s*=".to_string());
+re!(STYLE_OBJECT_ATTR_RE, r"\bstyle\s*=\s*\{\{");
+re!(STYLE_EXPRESSION_ATTR_RE, r"\bstyle\s*=\s*\{");
+re!(JSX_SIDE_PROP_RE, r"^border(?:Left|Right)\s*=");
 re!(
     CLASS_ATTR_RE,
     r#"(?:^|[\s<])(className|class|tw|:class|v-bind:class|class:[-\w]+)\s*=\s*("[^"]*"|'[^']*'|\{)"#
-        .to_string()
 );
 re!(
     RADIUS_PROP_ATTR_RE,
     r#"(?:^|\s)(borderRadius|border(?:Top|Bottom)(?:Left|Right)Radius|rounded(?:Top|Bottom|Left|Right|TopLeft|TopRight|BottomLeft|BottomRight)?)\s*=\s*("[^"]*"|'[^']*'|\{[^}]*\})"#
-        .to_string()
 );
 re!(
     CLASS_HELPER_RE,
-    r"\b(?:cn|clsx|cx|classNames|classnames|twMerge|twJoin)\b".to_string()
+    r"\b(?:cn|clsx|cx|classNames|classnames|twMerge|twJoin)\b"
 );
 re!(
     BARE_NUMBER_RE,
-    r"^-?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$".to_string()
+    r"^-?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$"
 );
 
 /// A matcher run's lines joined once, with the byte offset each line starts
@@ -1210,8 +1204,8 @@ impl std::ops::Deref for Scope<'_, '_> {
     }
 }
 
-re!(MARKUP_TAG_NAME_RE, r"^<([A-Za-z][-\w.:]*)".to_string());
-re!(CSS_PROP_ATTR_RE, r"(?:^|\s)css\s*=".to_string());
+re!(MARKUP_TAG_NAME_RE, r"^<([A-Za-z][-\w.:]*)");
+re!(CSS_PROP_ATTR_RE, r"(?:^|\s)css\s*=");
 
 /// The literal class names a markup tag carries, or `None` when a class
 /// attribute is an expression or a bound class the reader cannot spell out.
@@ -1943,6 +1937,7 @@ fn expression_frame(start: usize, regex_can_start: bool) -> MarkupFrame {
 
 /// Open the tag at `p` (already checked by `tag_open`), recording an image
 /// candidate, and return the offset just past its name.
+#[allow(clippy::too_many_arguments)]
 fn open_tag_frame(
     b: &[u8],
     p: usize,

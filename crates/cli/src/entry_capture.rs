@@ -398,6 +398,7 @@ fn capture_text_only(
 
 /// The dependency list the hero review manifest declares for this entry, when it
 /// names one: the same closure the assembled-page review pins and serves.
+#[allow(clippy::type_complexity)]
 fn declared_dependencies(
     root: &Path,
     artifact: &str,

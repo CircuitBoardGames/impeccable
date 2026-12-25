@@ -739,6 +739,7 @@ impl From<&str> for InterventionFailure {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn intervene(
     page: &mut CapturePage<'_, '_>,
     r: &AssetCaptureRequest,

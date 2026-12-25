@@ -69,6 +69,7 @@ pub fn mode_rules_block(env: &Env, cwd: &str, mode: &str) -> String {
 
 /// The PRESENTATION block printed after every roll: new-work.md's decision
 /// round, condensed. `build_path` is the recorded default and its file.
+#[allow(clippy::too_many_arguments)]
 pub fn presentation_block(env: &Env, cwd: &str, scope: &str, reroll: usize, degraded: bool, register: Option<&str>, mode: Option<&str>, build_path: Option<&(String, String)>) -> String {
     let sq = crate::provider::detect(env, cwd).verb_cmd("serve-question");
     let present = fill(if reroll > 0 { t::PRESENT_REROLL } else { t::PRESENT_FIRST }, &[("SQ", &sq)]);

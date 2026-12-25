@@ -474,6 +474,7 @@ pub fn painted_pixels_window(img: &Image, skip: &dyn Fn(usize, usize) -> bool, w
     best
 }
 
+#[allow(clippy::needless_range_loop)]
 fn painted_window(img: &Image, skip: &dyn Fn(usize, usize) -> bool, x0: usize, y0: usize, w: usize, h: usize) -> Option<PaintedPixels> {
     let d = &img.data;
     let px = |x: usize, y: usize| { let i = (y * img.width + x) * 4; [d[i] as f64, d[i + 1] as f64, d[i + 2] as f64] };
@@ -490,7 +491,7 @@ fn painted_window(img: &Image, skip: &dyn Fn(usize, usize) -> bool, x0: usize, y
     let mut bins: std::collections::BTreeMap<u32, (usize, [f64; 3])> = Default::default();
     for &p in &samples { let e = bins.entry(key(p)).or_insert((0, [0.; 3])); e.0 += 1; for k in 0..3 { e.1[k] += p[k]; } }
     let mut ranked: Vec<(usize, [f64; 3])> = bins.values().map(|&(n, s)| (n, [s[0] / n as f64, s[1] / n as f64, s[2] / n as f64])).collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
     let ground = ranked[0].1;
     let ink = ranked.iter().map(|r| r.1).find(|c| seg_dist(*c, ground, ground) > 48.).unwrap_or(ground);
     let mut off: std::collections::HashMap<u32, usize> = Default::default();
@@ -528,6 +529,7 @@ pub fn reads_painted(p: &PaintedPixels) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Surface { pub flat: bool, pub rules: bool }
 
+#[allow(clippy::needless_range_loop)]
 pub fn surface_of(img: &Image, skip: &dyn Fn(usize, usize) -> bool) -> Surface {
     let (w, h, d) = (img.width, img.height, &img.data);
     let px = |x: usize, y: usize| { let i = (y * w + x) * 4; [d[i] as f64, d[i + 1] as f64, d[i + 2] as f64] };
@@ -1440,7 +1442,7 @@ mod reference_tests {
             .iter().map(|s| s.to_string()).collect();
         assert_eq!(run(&argv, &mut io), 0);
         let (crop, _) = png_io::load_raster(&dir.join("crop.png")).unwrap();
-        assert!(crop.image.data.chunks_exact(4).all(|px| px == [0, 0, 255, 255]));
+        assert!(crop.image.data.as_chunks::<4>().0.iter().all(|px| *px == [0, 0, 255, 255]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1474,7 +1476,7 @@ mod reference_tests {
         assert_eq!(spec["regions"][0]["px"], json!({"x":0,"y":0,"w":301,"h":61}));
         let reference = prepare_plate_reference(&comp, &spec, &spec["regions"][0]);
         assert_eq!((reference.image.width, reference.image.height), (301, 61));
-        assert!(reference.image.data.chunks_exact(4).all(|px| px == [20,70,110,255]));
+        assert!(reference.image.data.as_chunks::<4>().0.iter().all(|px| *px == [20,70,110,255]));
         for bad in [json!({"x":0,"y":0,"w":302,"h":61}), json!({"x":0.5,"y":0,"w":300,"h":61}),
             json!({"x":0,"y":0,"w":0,"h":61}), json!({"x":0,"y":0,"w":301})] {
             let mut broken = input.clone();
@@ -1551,6 +1553,7 @@ mod reference_tests {
     }
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn continuous_tone_crop_reads_painted_and_is_flagged_on_a_code_region() {
         // A shaded, multi-hue surface: what a photograph or rendered figure looks like.
         let mut comp = r::create_image(240, 160, [0, 0, 0, 255]);
@@ -1578,6 +1581,7 @@ mod reference_tests {
         assert!(measure_regions(&comp, &covered, "comp.png").unwrap()["regions"][0].get("flags").is_none());
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn paint(comp: &mut Image, x0: usize, y0: usize, w: usize, h: usize, seed: &mut u64) {
         for y in y0..y0 + h { for x in x0..x0 + w {
             let (fx, fy) = ((x - x0) as f64 / w as f64, (y - y0) as f64 / h as f64);
@@ -1640,7 +1644,7 @@ mod reference_tests {
         assert_eq!(surface(0), (false, true), "a hairline rule");
         assert_eq!(surface(1), (true, false), "the panel's own pixels are bare ground once its label is set aside");
         assert_eq!(surface(3), (false, false), "a mark is neither");
-        assert_eq!(surface(4).1, true, "a box under 6px is a rule");
+        assert!(surface(4).1, "a box under 6px is a rule");
     }
 
     #[test]

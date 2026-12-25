@@ -3983,6 +3983,7 @@ mod tests {
     }
 
     /// A stand-in `/api/chosen`: records each body with its client header.
+    #[allow(clippy::type_complexity)]
     fn chosen_api() -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://127.0.0.1:{}/api", server.server_addr().to_ip().unwrap().port());

@@ -19,7 +19,7 @@
 
 use crate::checks::css_scan::{
     collect_css_custom_props, css_length_to_px, selector_is_state_indicator, CustomProps, DeclMap,
-    PatternFinding,
+    PatternFinding, CSS_RULE_BLOCK_SOURCE,
 };
 use crate::checks::rules::{extract_shadow_lengths, find_shadow_color};
 use crate::color::{parse_any_color, rgb_to_oklch_lc, Rgba};
@@ -30,41 +30,40 @@ use regex::Regex;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^(?:solid|dashed|dotted|double|groove|ridge|inset|outset)$").expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
     };
 }
 
-re!(RULE_RE, CSS_RULE_BLOCK_SOURCE.to_string());
-re!(COMMENT_RE, r"(?s)/\*.*?\*/".to_string());
+re!(RULE_RE, CSS_RULE_BLOCK_SOURCE);
+re!(COMMENT_RE, r"(?s)/\*.*?\*/");
 re!(
     ROW_TAG_RE,
-    r"(?i)(?:^|[^-_A-Za-z0-9.#\[:])(?:tr|td|th)(?:$|[^-_A-Za-z0-9])".to_string()
+    r"(?i)(?:^|[^-_A-Za-z0-9.#\[:])(?:tr|td|th)(?:$|[^-_A-Za-z0-9])"
 );
 re!(
     ROW_ROLE_RE,
-    r#"(?i)\[role\s*=\s*["']?(?:row|cell|gridcell|rowheader)["']?\s*\]"#.to_string()
+    r#"(?i)\[role\s*=\s*["']?(?:row|cell|gridcell|rowheader)["']?\s*\]"#
 );
-re!(CLASS_RE, r"\.([-_A-Za-z0-9]+)".to_string());
+re!(CLASS_RE, r"\.([-_A-Za-z0-9]+)");
 re!(
     PSEUDO_ELEMENT_RE,
-    r"(?i)::|:(?:before|after|first-line|first-letter)(?:$|[^-_A-Za-z0-9])".to_string()
+    r"(?i)::|:(?:before|after|first-line|first-letter)(?:$|[^-_A-Za-z0-9])"
 );
-re!(IMPORTANT_RE, r"(?i)\s*!\s*important\s*$".to_string());
+re!(IMPORTANT_RE, r"(?i)\s*!\s*important\s*$");
 re!(
     STATUS_MARKER_RE,
     r"(?i)\.(?:is|has)-[-_A-Za-z0-9]|\.[A-Za-z0-9_-]+--[A-Za-z0-9]|\[\s*(?:data-[-_A-Za-z0-9]+|aria-invalid)"
-        .to_string()
 );
 // A `data-*` attribute that names a selection (`[data-state=selected]`,
 // Radix and shadcn tables) marks the chosen row, not its status.
 re!(
     SELECTION_ATTR_RE,
-    r#"(?i)\[\s*data-[-_A-Za-z0-9]+\s*[*^$|~]?=\s*["']?(?:selected|active|current|checked)(?:["'\s\]]|$)"#.to_string()
+    r#"(?i)\[\s*data-[-_A-Za-z0-9]+\s*[*^$|~]?=\s*["']?(?:selected|active|current|checked)(?:["'\s\]]|$)"#
 );
-re!(INSET_WORD_RE, r"(?i)\binset\b".to_string());
+re!(INSET_WORD_RE, r"(?i)\binset\b");
 re!(
     VAR_NAME_RE,
-    r"(?i)var\(\s*(--[-_A-Za-z0-9]+)\s*(?:,[^)]*)?\)".to_string()
+    r"(?i)var\(\s*(--[-_A-Za-z0-9]+)\s*(?:,[^)]*)?\)"
 );
 // A token named for a colour or a status reads as that colour when no
 // declaration of it is in reach.
@@ -83,19 +82,19 @@ re!(
 );
 re!(
     NO_PAINT_RE,
-    r"(?i)^(?:none|transparent|inherit|initial|unset|revert|currentcolor)$".to_string()
+    r"(?i)^(?:none|transparent|inherit|initial|unset|revert|currentcolor)$"
 );
 re!(
     RESET_RE,
-    r"(?i)^(?:none|transparent|initial|unset|0|0px)$".to_string()
+    r"(?i)^(?:none|transparent|initial|unset|0|0px)$"
 );
 re!(
     BORDER_STYLE_NONE_RE,
-    r"(?i)^(?:none|hidden)$".to_string()
+    r"(?i)^(?:none|hidden)$"
 );
 re!(
     BORDER_STYLE_RE,
-    r"(?i)^(?:solid|dashed|dotted|double|groove|ridge|inset|outset)$".to_string()
+    r"(?i)^(?:solid|dashed|dotted|double|groove|ridge|inset|outset)$"
 );
 
 /// Stripe thickness, in px, read as a row or cell marker.

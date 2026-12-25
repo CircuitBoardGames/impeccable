@@ -5017,8 +5017,8 @@ mod tests {
     }
 
     /// rezyco.com (1002344): the call-to-action block runs
-    /// `landing-actions-reveal 0.6s 2.45s forwards` (0% at opacity 0, 100% at
-    /// 1) and was read at 0, its delay not yet out. Every visitor meets it at
+    /// `landing-actions-reveal 0.6s 2.45s forwards` (opacity 0 at 0%, opacity 1
+    /// at 100%) and was read at 0, its delay not yet out. Every visitor meets it at
     /// its end frame, so the Box and Text gates and the contrast check count
     /// it there; an entrance that does not hold its end, a loop, a paused run
     /// and one that ends after a minute keep the captured 0.

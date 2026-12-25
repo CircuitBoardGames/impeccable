@@ -792,10 +792,7 @@ pub fn box_shadow_paints(box_shadow: &str) -> bool {
         if !nums.iter().any(|&n| n != 0.0) {
             return false;
         }
-        match nums.as_slice() {
-            [x, y, blur, spread, ..] if *blur == 0.0 && x.hypot(*y) + spread <= 0.0 => false,
-            _ => true,
-        }
+        !matches!(nums.as_slice(), [x, y, blur, spread, ..] if *blur == 0.0 && x.hypot(*y) + spread <= 0.0)
     })
 }
 /// JS: checks.mjs#shadowMaxBlurPx. Largest blur radius across the layers

@@ -174,6 +174,7 @@ pub fn vc_css_url_no_image(node: u32, el: u32, size: &str, position: &str) -> St
 /// `el` is the candidate whose text is being sampled: an image that covers
 /// neither its own box nor that text answers with a sample that ends the walk.
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn vc_css_url_source_point(node: u32, el: u32, intrinsic_w: f64, intrinsic_h: f64, size: &str, position: &str, x: f64, y: f64) -> String {
     match with_dom(|dom| vc::css_url_source_point(dom, node, el, intrinsic_w, intrinsic_h, size, position, x, y)) {
         Ok((px, py)) => json!({ "point": { "x": px, "y": py } }).to_string(),

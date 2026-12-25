@@ -795,6 +795,8 @@ fn opacity_of(style: &StyleValues) -> f64 {
 /// `impeccable_core::browser::element_checks`) over the cascade's declared
 /// opacity: only boxes below the surface take part, a faded box with no fill
 /// inside it fades the glyphs alone, and one with a fill fades both.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn fold_surface_opacity(
     el: &StaticElement<'_>,
     ink: &Rgba,

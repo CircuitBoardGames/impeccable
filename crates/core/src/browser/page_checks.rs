@@ -117,6 +117,8 @@ pub const OVERUSED_FONT_MIN_CHAR_SHARE: f64 = 0.05;
 /// Whether `font` sets under [`OVERUSED_FONT_MIN_CHAR_SHARE`] of the
 /// characters in text that has a box. With no such text there is nothing to
 /// weigh, and the element count stands.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn sets_next_to_none_of_the_text(font: &str, chars: &[(String, f64)], total: f64) -> bool {
     if !(total > 0.0) {
         return false;
@@ -167,6 +169,8 @@ struct LetterTally {
 /// about 12% of the characters, but a face is told by its letterforms, and
 /// it sets 3.6% of the letters. A page that is not mostly CJK is weighed by
 /// characters alone, as before.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn latin_face_on_a_cjk_page(font: &str, tally: &LetterTally) -> bool {
     if !(tally.letters > 0.0) || tally.cjk * 2.0 <= tally.letters {
         return false;
@@ -704,6 +708,8 @@ fn is_single_line_label_box(dom: &dyn Dom, el: ElId, rect: &Rect) -> bool {
 /// A frame around embedded media: an image, a video, a canvas or an iframe
 /// inside it covers at least 60% of its box (a video thumbnail with a play
 /// button, a screenshot in a bordered frame).
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn is_media_frame(dom: &dyn Dom, el: ElId, rect: &Rect) -> bool {
     let area = rect.width * rect.height;
     if !(area > 0.0) {
@@ -983,6 +989,8 @@ fn text_outside_controls(dom: &dyn Dom, el: ElId, controls: &[(ElId, Control, St
 /// `CAPTION_MAX_CHARS` of it: a chart with its legend and source line) and no
 /// control outside the figure. A feature tile with an illustration, a heading,
 /// copy and buttons is ordinary text and controls and keeps reporting.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn is_figure_box(dom: &dyn Dom, el: ElId, rect: &Rect) -> bool {
     let area = rect.width * rect.height;
     if !(area > 0.0) {
@@ -2465,7 +2473,7 @@ pub fn check_heading_rhythm_dom(dom: &dyn Dom) -> Vec<ElFinding> {
                 return Some((bottom - inset, b));
             }
             let parent = dom.parent(n);
-            let Some(p) = parent else { return None };
+            let p = parent?;
             if Some(p) == body {
                 return None;
             }
@@ -3773,6 +3781,8 @@ fn in_page_gutter(inset: f64) -> bool {
 /// fill with alpha or border on the scroller, no bordered or filled panel
 /// edge within 2px of it); `0` on a side where something does or where the
 /// viewport width is unknown, so the card there is judged as before.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn scroller_page_insets(dom: &dyn Dom, scroller: ElId, rect: &Rect) -> (f64, f64) {
     let vw = dom.inner_width();
     if !(vw > 0.0) || !rect.all_finite() {
@@ -4294,6 +4304,8 @@ const FLOW_EM_OVERLAP_MAX: f64 = 0.15;
 /// span reaches 12px up into the 24.6px line above it by its content area,
 /// about 1px by its em box, and not at all by its line box. A text rect,
 /// font size or line-height the capture did not record keeps the answer.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn laid_out_apart(dom: &dyn Dom, a: ElId, b: ElId) -> bool {
     let a_chain: Vec<ElId> = ancestors_inclusive(dom, a);
     let Some(common) = ancestors_inclusive(dom, b).into_iter().find(|n| a_chain.contains(n)) else {
@@ -4550,6 +4562,8 @@ pub(crate) fn drawn_tilted(dom: &dyn Dom, el: ElId) -> bool {
 /// cards, and what a probe answers with is the front card's own text or a
 /// bordered row in it; the card is what covers the text, so the finding
 /// names it. `None` when `occ` is such a box itself or none is found.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn covering_layer(dom: &dyn Dom, occ: ElId, victim: ElId, victim_rect: &Rect) -> Option<ElId> {
     let area = victim_rect.width * victim_rect.height;
     if !(area > 0.0) || paints_opaque_fill(dom, occ) {
@@ -4818,6 +4832,8 @@ fn overprints(dom: &dyn Dom, top: ElId, victim: ElId) -> bool {
 }
 
 /// JS: checks.mjs#checkTextOcclusionDOM()
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn check_text_occlusion_dom(dom: &dyn Dom) -> Vec<ElFinding> {
     let mut findings = Vec::new();
     let mut seen_victims: Vec<ElId> = Vec::new();
@@ -5475,6 +5491,8 @@ const LINK_RAIL_MEAN_CHARS: f64 = 40.0;
 /// tenths of its text, short on average. A section menu set in a sidebar
 /// without a `nav` or a role (fanniemae.com's "About Us" side menu) is short
 /// by design, like the navigation rails the fold test already leaves out.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn is_link_list_rail(dom: &dyn Dom, column: ElId) -> bool {
     let chars = |n: ElId| dom.text_content(n).split_whitespace().map(utf16_len).sum::<usize>() as f64;
     let total = chars(column);

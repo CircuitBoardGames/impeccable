@@ -44,6 +44,7 @@ pub struct ScanOptions {
     /// Whether `detector.ignoreFiles` waives a linked stylesheet (given its
     /// absolute path). The static HTML engine still reads it for the cascade
     /// but leaves it out of the page-level pattern scan.
+    #[allow(clippy::type_complexity)]
     pub ignored_linked_stylesheet: Option<Rc<dyn Fn(&str) -> bool>>,
     /// The canonical directory the scan was started for (`impeccable_common::scan_path::scan_root`): a linked
     /// stylesheet above it is not read (impeccable#77). `None` where no scan was started for a directory, as in the

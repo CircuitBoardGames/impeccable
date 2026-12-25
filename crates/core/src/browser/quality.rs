@@ -126,7 +126,7 @@ fn svg_text_scale(dom: &dyn Dom, el: ElId) -> Option<f64> {
     let mut inner = 1.0;
     let mut cur = Some(el);
     for _ in 0..32 {
-        let Some(c) = cur else { return None };
+        let c = cur?;
         if c == svg {
             break;
         }
@@ -835,6 +835,8 @@ pub fn single_line_glyph_band(dom: &dyn Dom, node: ElId, t: &Rect) -> Option<Rec
 /// transform that shrinks a whole column (people.com.cn lays its desktop
 /// page into a phone at about 0.3) shrinks the rects but not the computed
 /// font size and line height, which are layout pixels.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn glyph_band_at(dom: &dyn Dom, node: ElId, t: &Rect, scale: f64) -> Rect {
     let font_size = parse_float(&dom.style(node, "fontSize")) * scale;
     if !(font_size.is_finite() && font_size > 0.0) {
@@ -1797,6 +1799,8 @@ const PROSE_BLOCK_SKIP_SELECTOR: &str = "a, button, label, summary, select, text
 /// be measured, a generic box is not taken for a paragraph. Nor is text set
 /// at display size ([`LEADING_DISPLAY_TYPE_PX`] and up): fanniemae.com sets
 /// its section titles as 28px `div.corp-h2`, a heading in a generic box.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn is_prose_block(dom: &dyn Dom, el: ElId, tag: &str, has_direct_text: bool) -> bool {
     has_direct_text
         && PROSE_BLOCK_TAGS.contains(&tag)
@@ -1908,6 +1912,8 @@ const RASTER_PLACEHOLDER_MIN_BLUR_PX: f64 = 4.0;
 /// placeholder, or a frame stacked under a painted raster in the same box (a
 /// crossfade whose visible frame is a sibling, a placeholder under a parent
 /// that paints the loaded picture).
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn raster_is_state_layer(dom: &dyn Dom, el: ElId, tag: &str, bg: &str, rect: &Rect) -> bool {
     if crate::checks::measures::raster_source_is_svg(tag == "img", dom.attr(el, "src").as_deref(), bg) {
         return true;
@@ -2030,6 +2036,8 @@ fn is_site_header(dom: &dyn Dom, header: ElId) -> bool {
 /// Prose whose words sit wholly in inline children is measured the same
 /// way. Where the text cannot be measured the box stands in, as before,
 /// except for a generic block, which is measured on its text or not at all.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn body_text_edge_span(dom: &dyn Dom, q: &QualityInput) -> Option<(f64, f64)> {
     let el = q.el;
     let tag = q.tag.as_str();

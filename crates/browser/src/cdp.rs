@@ -934,6 +934,7 @@ impl<'a> Page<'a> {
     /// `Page.getLayoutMetrics`: the visual viewport's document position and
     /// size, `(x, y, width, height)` in CSS pixels, and the layout
     /// viewport's size.
+    #[allow(clippy::type_complexity)]
     pub fn viewport_metrics(&mut self) -> CdpResult<((f64, f64, f64, f64), (f64, f64))> {
         let res = self.send("Page.getLayoutMetrics", json!({}))?;
         let num = |v: Option<&Value>, k: &str| v.and_then(|v| v.get(k)).and_then(Value::as_f64);

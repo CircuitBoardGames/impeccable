@@ -245,6 +245,8 @@ fn parse_stops(args: &[String]) -> Option<Vec<Stop>> {
 /// Stop positions as fractions of `length`, with the CSS fix-ups: the first
 /// and last default to 0% and 100%, a position never goes backwards, and a
 /// run without positions spreads evenly between its neighbours.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn resolve_positions(stops: &[Stop], length: f64) -> Option<Vec<f64>> {
     if stops.is_empty() || !(length > 0.0) {
         return None;

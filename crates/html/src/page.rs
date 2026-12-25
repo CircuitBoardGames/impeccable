@@ -235,6 +235,9 @@ pub fn is_card_like(el: &StaticElement<'_>) -> bool {
     is_card_like_from_props(has_shadow, has_border, has_radius, has_bg)
 }
 
+/// How many elements `frames_embedded_content` reads for one page.
+const MAX_EMBEDDED_READ: usize = 500_000;
+
 /// Tags whose text is set in a monospace face by the user agent: the static
 /// cascade has no UA stylesheet, so the tag stands in for the face.
 const MONOSPACE_TAGS: [&str; 5] = ["pre", "code", "samp", "kbd", "output"];
@@ -242,11 +245,11 @@ const MONOSPACE_TAGS: [&str; 5] = ["pre", "code", "samp", "kbd", "output"];
 /// The controls inside `el` (itself included), with the name each reads by:
 /// its `aria-label`, else its `title`, else its text (the URL engine's
 /// `controls_in`).
-fn controls_in<'a>(el: &StaticElement<'a>) -> Vec<(StaticElement<'a>, Control, String)> {
-    let mut nodes = vec![*el];
-    nodes.extend(el.query_selector_all("*"));
+/// `nodes` is `el` and all in it, in document order.
+fn controls_in<'a>(nodes: &[StaticElement<'a>]) -> Vec<(StaticElement<'a>, Control, String)> {
     nodes
-        .into_iter()
+        .iter()
+        .copied()
         .filter_map(|n| {
             let kind = control_of(&n.tag_lower(), n.get_attribute("type"), n.get_attribute("role"))?;
             let name = n
@@ -273,8 +276,17 @@ fn controls_in<'a>(el: &StaticElement<'a>) -> Vec<(StaticElement<'a>, Control, S
 ///   caption-length and no control sits outside it;
 /// - a monospace output block (see `is_output_block`) whose box holds no
 ///   control but its own chrome (a copy button, an icon button).
-fn frames_embedded_content(el: &StaticElement<'_>, outer: &StaticElement<'_>) -> bool {
-    let controls = controls_in(el);
+///
+/// Cards can be nested hundreds deep, and each reads all that is in it: `read` counts the elements for the whole page, and past
+/// `MAX_EMBEDDED_READ` a card counts as an ordinary one.
+fn frames_embedded_content(el: &StaticElement<'_>, outer: &StaticElement<'_>, read: &mut usize) -> bool {
+    if *read > MAX_EMBEDDED_READ {
+        return false;
+    }
+    let mut nodes = vec![*el];
+    nodes.extend(el.query_selector_all("*"));
+    *read += nodes.len();
+    let controls = controls_in(&nodes);
     // Media the cascade hides (`hidden`, `display: none`) shows no player,
     // as the URL engine, which needs the player's box, also finds.
     let player_media = el
@@ -292,11 +304,15 @@ fn frames_embedded_content(el: &StaticElement<'_>, outer: &StaticElement<'_>) ->
         })
     {
         let total = visible_chars(&el.text_content());
-        let inside: usize = controls
-            .iter()
-            .filter(|(c, _, _)| !controls.iter().any(|(o, _, _)| o != c && o.contains(c)))
-            .map(|(c, _, _)| visible_chars(&c.text_content()))
-            .sum();
+        // In document order a control comes after the one that holds it, so only the last outermost one can hold the next.
+        let mut outermost: Option<StaticElement<'_>> = None;
+        let mut inside = 0;
+        for (c, _, _) in &controls {
+            if !outermost.is_some_and(|o| o.contains(c)) {
+                inside += visible_chars(&c.text_content());
+                outermost = Some(*c);
+            }
+        }
         if total.saturating_sub(inside) <= CAPTION_MAX_CHARS {
             return true;
         }
@@ -316,7 +332,7 @@ fn frames_embedded_content(el: &StaticElement<'_>, outer: &StaticElement<'_>) ->
     controls
         .iter()
         .all(|(c, kind, name)| is_output_chrome(*kind, name, &c.text_content()))
-        && is_output_block(el, outer)
+        && is_output_block(el, &nodes, outer)
 }
 
 /// Inline tags a run of text passes through; the static cascade has no UA
@@ -331,16 +347,11 @@ const INLINE_TAGS: [&str; 16] = [
 /// engine's `is_output_block`: one element holds 60% of the box's text, 90%
 /// of that is in a monospace tag or face, and it is one run of text (a
 /// monospace tag, preserved white space, or inline runs holding 80% of it).
-fn is_output_block(el: &StaticElement<'_>, outer: &StaticElement<'_>) -> bool {
+fn is_output_block(el: &StaticElement<'_>, nodes: &[StaticElement<'_>], outer: &StaticElement<'_>) -> bool {
     let mono_face = |e: &StaticElement<'_>| {
         impeccable_core::checks::text_rules::is_monospace_family(sv(e.style(), "fontFamily"))
     };
-    if mono_face(outer) {
-        return false;
-    }
-    let mut nodes = vec![*el];
-    nodes.extend(el.query_selector_all("*"));
-    if nodes.len() > 2000 {
+    if mono_face(outer) || nodes.len() > 2000 {
         return false;
     }
     let index: std::collections::HashMap<ego_tree::NodeId, usize> =
@@ -440,16 +451,24 @@ pub fn check_page_layout(doc: &StaticDocument) -> Vec<RuleHit> {
     let cards: HashSet<ego_tree::NodeId> = all.iter().filter(|el| is_card_like(el)).map(|el| el.id()).collect();
     // The nearest card above each element that is in one. A parent comes before what is in it.
     let mut card_above: HashMap<ego_tree::NodeId, StaticElement<'_>> = HashMap::new();
-    let mut flagged: Vec<StaticElement<'_>> = Vec::new();
-    // The panel each flagged card sits in, beside it.
-    let mut outers: Vec<StaticElement<'_>> = Vec::new();
+    let mut nested: Vec<(StaticElement<'_>, StaticElement<'_>)> = Vec::new();
     for el in &all {
         let above = el.parent_element().and_then(|p| if cards.contains(&p.id()) { Some(p) } else { card_above.get(&p.id()).copied() });
         let Some(outer) = above else {
             continue;
         };
         card_above.insert(el.id(), outer);
-        if !cards.contains(&el.id()) {
+        if cards.contains(&el.id()) {
+            nested.push((*el, outer));
+        }
+    }
+    // Each flagged card, and the panel it sits in. Only the innermost ones are reported, so the last card in the document comes
+    // first, and one that holds a flagged card is not looked at: that reads all that is in it.
+    let mut flagged: Vec<(StaticElement<'_>, StaticElement<'_>)> = Vec::new();
+    let mut above_a_flagged: HashSet<ego_tree::NodeId> = HashSet::new();
+    let mut read = 0;
+    for (el, outer) in nested.into_iter().rev() {
+        if above_a_flagged.contains(&el.id()) {
             continue;
         }
         let tag = el.tag_lower();
@@ -467,14 +486,10 @@ pub fn check_page_layout(doc: &StaticDocument) -> Vec<RuleHit> {
         if OVERLAY_CLASS_RE.is_match(cls) {
             continue;
         }
-        if is_dialog_card(&outer) || frames_embedded_content(el, &outer) {
+        if is_dialog_card(&outer) || frames_embedded_content(&el, &outer, &mut read) {
             continue;
         }
-        flagged.push(*el);
-        outers.push(outer);
-    }
-    let mut above_a_flagged: HashSet<ego_tree::NodeId> = HashSet::new();
-    for el in &flagged {
+        flagged.push((el, outer));
         let mut parent = el.parent_element();
         while let Some(p) = parent.filter(|p| above_a_flagged.insert(p.id())) {
             parent = p.parent_element();
@@ -485,18 +500,16 @@ pub fn check_page_layout(doc: &StaticDocument) -> Vec<RuleHit> {
     // and a page's panel never share a finding.
     let mut panels: Vec<(StaticElement<'_>, Option<String>, String, usize)> = Vec::new();
     let mut panel_of: HashMap<(ego_tree::NodeId, bool), usize> = HashMap::new();
-    for (el, outer) in flagged.iter().zip(&outers) {
-        if !above_a_flagged.contains(&el.id()) {
-            // A mockup's panels report as advisory
-            // (decision r6-t3-nested-cards-mockups).
-            let in_mockup = crate::decorative_text::box_in_mockup(el);
-            let severity = in_mockup.then(|| impeccable_core::checks::rules::ADVISORY_SEVERITY.to_string());
-            match panel_of.get(&(outer.id(), in_mockup)) {
-                Some(&panel) => panels[panel].3 += 1,
-                None => {
-                    panel_of.insert((outer.id(), in_mockup), panels.len());
-                    panels.push((*outer, severity, el.tag_lower(), 0));
-                }
+    for (el, outer) in flagged.iter().rev() {
+        // A mockup's panels report as advisory
+        // (decision r6-t3-nested-cards-mockups).
+        let in_mockup = crate::decorative_text::box_in_mockup(el);
+        let severity = in_mockup.then(|| impeccable_core::checks::rules::ADVISORY_SEVERITY.to_string());
+        match panel_of.get(&(outer.id(), in_mockup)) {
+            Some(&panel) => panels[panel].3 += 1,
+            None => {
+                panel_of.insert((outer.id(), in_mockup), panels.len());
+                panels.push((*outer, severity, el.tag_lower(), 0));
             }
         }
     }

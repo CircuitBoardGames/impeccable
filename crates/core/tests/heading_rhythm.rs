@@ -660,6 +660,7 @@ fn an_even_gap_under_running_prose_flags() {
 }
 
 #[test]
+#[allow(clippy::type_complexity)]
 fn an_even_gap_under_anything_but_running_prose_passes() {
     // Each shape puts the heading 30px under the block above and 30px over
     // its own content; only the block above changes.

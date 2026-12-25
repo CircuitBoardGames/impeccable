@@ -31,7 +31,7 @@ pub use impeccable_foundation::browser::visual::*;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[0-9.]+:1 \(need ([0-9.]+):1\) — text (#[0-9a-fA-F]{3,8}) on (#[0-9a-fA-F]{3,8})(?: \([^()]*\))?$").expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
     };
 }
 
@@ -747,6 +747,8 @@ struct Quad {
 
 impl Quad {
     /// Whether the box paints at `(x, y)`, give or take a pixel.
+    // `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn contains(&self, x: f64, y: f64) -> bool {
         const SLACK: f64 = 1.0;
         let m = self.m;
@@ -1604,6 +1606,7 @@ impl From<Paint> for LayerUnder {
 
 /// The siblings of `node` that may paint beneath the text, topmost first:
 /// the higher layer first, and at one layer the later box first.
+#[allow(clippy::too_many_arguments)]
 fn sibling_layer(
     dom: &dyn Dom,
     parent: ElId,
@@ -2767,7 +2770,7 @@ pub fn routed_reason(dom: &dyn Dom, el: ElId) -> Option<&'static str> {
         .then_some("unread layer")
 }
 
-re!(HANDED_VERDICT_RE, r"^[0-9.]+:1 \(need ([0-9.]+):1\) — text (#[0-9a-fA-F]{3,8}) on (#[0-9a-fA-F]{3,8})(?: \([^()]*\))?$".to_string());
+re!(HANDED_VERDICT_RE, r"^[0-9.]+:1 \(need ([0-9.]+):1\) — text (#[0-9a-fA-F]{3,8}) on (#[0-9a-fA-F]{3,8})(?: \([^()]*\))?$");
 
 /// Whether a handed-over `low-contrast` verdict on `el` measured nothing a
 /// reader sees: the structural climb found a picture under the run, or
@@ -4127,6 +4130,8 @@ fn placed_size_is_known(size: &str, intrinsic_w: f64, intrinsic_h: f64) -> bool 
 /// and still translucent (the two layers composited) where it is not.
 /// Only a box with one image layer: with more, the layers under the sampled
 /// one lie between it and the fill, and the sample is returned as before.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn css_url_finish(dom: &dyn Dom, node: ElId, sample: Value) -> Value {
     let sample = with_method(sample, "canvas-background-image");
     if sample.get("status").and_then(Value::as_str) != Some("sampled") || sample_is_opaque(&sample) {
@@ -4257,6 +4262,7 @@ fn candidate_match(dom: &dyn Dom, selector: &str, el: ElId) -> Option<Value> {
 
 /// The element a candidate names: the `n`th match its `match` field records
 /// while the page still has that many, the first match otherwise.
+#[allow(clippy::result_unit_err)]
 pub fn candidate_element(dom: &dyn Dom, candidate: &Value) -> Result<Option<ElId>, ()> {
     let selector = str_or_empty(candidate.get("selector"));
     let identity = candidate.get("match").and_then(Value::as_array).and_then(|a| {
@@ -4372,6 +4378,8 @@ pub fn visual_contrast_severity(candidate: &Value, measured: f64, threshold: f64
 
 /// JS: index.mjs#analyzeVisualContrastCandidate — after the sampling loop:
 /// `samples` is one `{ status, color?, method?, reason? }` per point.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn finish_analysis(candidate: &Value, text_color: &Rgba, samples: &[Value], points_len: usize) -> Value {
     let mut ratios: Vec<f64> = Vec::new();
     let mut methods: Vec<String> = Vec::new();

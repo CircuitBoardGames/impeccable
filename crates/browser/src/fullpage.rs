@@ -864,6 +864,8 @@ pub fn longest_uniform_band(img: &RgbImage) -> (u32, u32) {
 
 /// Tile scroll positions along one axis: `0, step, 2 * step, ...` below
 /// `extent`.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn tile_positions(extent: f64, step: f64) -> Vec<f64> {
     if !(step >= 1.0) || !(extent > 0.0) {
         return vec![0.0];

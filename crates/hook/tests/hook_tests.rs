@@ -4295,10 +4295,11 @@ fn admin_on_sees_the_hook_in_a_symlinked_shared_settings_file() {
     // second time into the local file.
     let t = Tmp::new();
     let outside = Tmp::new();
-    let shared = outside.write(
-        "settings.json",
-        r#"{"hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"node \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/hook.mjs\""}]}]}}"#,
-    );
+    // What the command itself installs: an older form of the hook does not count as installed.
+    std::fs::create_dir_all(outside.0.join(".claude/skills/impeccable")).unwrap();
+    let (out, err, code) = admin_run(&rt(&outside.path()), &["on"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let shared = outside.write("settings.json", &outside.read(".claude/settings.local.json"));
     std::fs::create_dir_all(t.0.join(".claude/skills/impeccable")).unwrap();
     std::os::unix::fs::symlink(&shared, t.0.join(".claude/settings.json")).unwrap();
     let (out, err, code) = admin_run(&rt(&t.path()), &["on"]);

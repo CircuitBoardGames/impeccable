@@ -782,6 +782,7 @@ fn results_to_findings(
 
 /// [`results_to_findings`], also returning each kept finding's
 /// [`Evidence::page_anchors`] entry.
+#[allow(clippy::type_complexity)]
 fn results_to_findings_with(
     url: &str,
     results: Vec<RawResult>,
@@ -2189,6 +2190,7 @@ fn analysis_findings(
 /// third value says why; any other error (the document navigated, the
 /// connection closed) still fails the scan.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 fn run_visual_contrast_fallback(
     page: &mut Page<'_>,
     browser_analyses: &[Value],
@@ -2640,6 +2642,7 @@ mod tests {
     /// are advisory, text unchanged; other React invariants and first-party
     /// errors stay the rule's error, and the chain takes no counted slot.
     #[test]
+    #[allow(clippy::unnecessary_literal_unwrap)]
     fn recoverable_hydration_errors_are_advisory() {
         let src = Some("at rK, https://www.example.com/_next/static/chunks/app.js:1:46331");
         let chain = [

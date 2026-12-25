@@ -1,6 +1,7 @@
 //! What recurses once for each level of a file must not end the process when the file is nested deep: `:has` in the page's own CSS
 //! (impeccable#153), and brackets in the CSS (impeccable#156). Below them, files that kept the scan busy.
 
+use impeccable_core::checks::rules::split_more_count;
 use impeccable_html::{detect_html_source, DetectHtmlOptions};
 use std::path::Path;
 use std::process::Command;
@@ -20,6 +21,11 @@ fn passes_in_a_child(test: &str) {
     assert!(out.status.success() && stdout.contains(SCANNED), "{}\n{stdout}{}", out.status, String::from_utf8_lossy(&out.stderr));
 }
 
+/// How many times a page breaks a rule: findings that read the same are one, with `(and 2 more)` behind it.
+fn times(rule: &str, found: &[impeccable_core::findings::Finding]) -> usize {
+    found.iter().filter(|finding| finding.antipattern == rule).map(|finding| 1 + split_more_count(&finding.snippet).1).sum()
+}
+
 /// The rules that a page with this CSS breaks. Its one text has a low contrast.
 fn scan(css: &str, link: &str, spans: usize, dir: &Path) -> (Vec<String>, usize) {
     let open = "<span>".repeat(spans);
@@ -31,7 +37,7 @@ fn scan(css: &str, link: &str, spans: usize, dir: &Path) -> (Vec<String>, usize)
     let warn = |_: &str| warnings.set(warnings.get() + 1);
     let options = DetectHtmlOptions { warn: Some(&warn), ..Default::default() };
     let found = detect_html_source(&html, &dir.join("x.html"), &options);
-    (found.into_iter().map(|finding| finding.antipattern).collect(), warnings.get())
+    (found.into_iter().flat_map(|finding| vec![finding.antipattern; 1 + split_more_count(&finding.snippet).1]).collect(), warnings.get())
 }
 
 #[test]
@@ -180,7 +186,7 @@ fn a_slow_selector_of_many_rules_counts_in_all_of_them() {
             ".a~li{color:#777777;background-color:#888888}".repeat(29), "<li></li>".repeat(3_000)
         );
         let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &options);
-        (found.iter().filter(|finding| finding.antipattern == "low-contrast").count(), warnings.get())
+        (times("low-contrast", &found), warnings.get())
     };
     assert_eq!((scan(""), scan(".a~li{color:#000000;background-color:#ffffff}")), ((1, 0), (0, 0)));
 }
@@ -198,7 +204,7 @@ fn a_long_list_with_many_declarations_is_read() {
         let html = format!("<!doctype html><html><head><style>{css} p{LOW}</style></head><body>{body}<p>some text that is long enough</p></body></html>");
         let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &options);
         let numbers: Vec<usize> = warnings.into_inner().iter().flat_map(|m| m.split(' ')).filter_map(|word| word.parse().ok()).collect();
-        (found.iter().filter(|finding| finding.antipattern == "low-contrast").count(), numbers)
+        (times("low-contrast", &found), numbers)
     };
     let list = |one: &str, n: usize| vec![one; n].join(",");
     let link = "<a>some other text of enough length</a>";

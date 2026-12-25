@@ -1304,6 +1304,7 @@ fn native_capture(io: &Io, state: &Value) -> bool {
     state["capturePolicy"] == "native-html-v1" || io.env("IMPECCABLE_NATIVE_CAPTURE") == Some("1")
 }
 
+#[allow(clippy::result_large_err)]
 fn prepare_native_capture(
     io: &Io,
     state: &mut Value,
@@ -1569,6 +1570,7 @@ fn finish_native_capture(io: &Io, out_dir: &str, gate: &mut Gate, native: &Nativ
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gate_hero(
     io: &Io,
     state: &mut Value,
@@ -2036,9 +2038,8 @@ fn gate_hero_inner(io: &Io, state: &mut Value, build_path: &str, min: f64, out_d
         }
         let id = r.get("id").and_then(Value::as_str).unwrap_or("");
         let message = format!(
-            "control {id} drifts to {}% (structure {}%, color {}%): open {} and compare its lettering and visible shape separately; use the measured readings and preserve the region's control classification",
-            pct0(rscore(r, "overall")), pct0(rscore(r, "structure")), pct0(rscore(r, "color")),
-            format!("{out_dir}/regions/{id}.png")
+            "control {id} drifts to {}% (structure {}%, color {}%): open {out_dir}/regions/{id}.png and compare its lettering and visible shape separately; use the measured readings and preserve the region's control classification",
+            pct0(rscore(r, "overall")), pct0(rscore(r, "structure")), pct0(rscore(r, "color"))
         );
         if !waive(id, &message, &mut advisories) { push_region_blocker(&mut reasons, &mut region_reasons, id, message); }
     }
@@ -3291,7 +3292,7 @@ mod transparency_guidance_tests {
         std::fs::write(dir.join(SPEC_PATH), spec.to_string()).unwrap();
         for partial in [false, true] {
             let mut plate = r::create_image(64, 64, [200, 130, 80, 255]);
-            for (i, pixel) in plate.data.chunks_exact_mut(4).enumerate() {
+            for (i, pixel) in plate.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 if (i / 64 + i % 64) % 16 < 8 {
                     pixel[..3].copy_from_slice(&[70, 160, 210]);
                 }

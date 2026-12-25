@@ -9,8 +9,8 @@ use crate::checks::css_scan::{
     scan_css_text_for_pulsing_dot, scan_css_text_for_radial_halo_with,
     PatternFinding,
 };
-use crate::checks::rules::{RuleHit, B, BEZIER_RE, DOT};
-use crate::js::{self, ci, math_round, number_to_string, parse_float, parse_int, WS};
+use crate::checks::rules::{RuleHit, ANY, B, BEZIER_RE, D, DOT, W};
+use crate::js::{self, ci, math_round, number_to_string, parse_float, parse_int, WS, WS_CHARS};
 use crate::js_ext_a::{advance_utf16, is_word_byte, retreat_utf16};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -21,7 +21,7 @@ pub use impeccable_foundation::rules::html_patterns::*;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)<use\b[^>]*?\bhref\s*=\s*["']#([^"']+)["']"#).expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
     };
 }
 
@@ -38,10 +38,10 @@ re!(
     format!(r"<{defs}{B}[^>]*>{ANY}*?</{defs}>", defs = ci("defs"))
 );
 re!(SVG_USE_RE, format!(r"<{}{B}", ci("use")));
-re!(SVG_ID_RE, r#"(?i)\sid\s*=\s*["']([^"']+)["']"#.to_string());
+re!(SVG_ID_RE, r#"(?i)\sid\s*=\s*["']([^"']+)["']"#);
 re!(
     SVG_USE_HREF_RE,
-    r#"(?i)<use\b[^>]*?\bhref\s*=\s*["']#([^"']+)["']"#.to_string()
+    r#"(?i)<use\b[^>]*?\bhref\s*=\s*["']#([^"']+)["']"#
 );
 re!(SVG_OPEN_RE, format!(r"^<{svg}{B}[^>]*>", svg = ci("svg")));
 re!(
@@ -160,6 +160,8 @@ const BAR_SERIES_MAX_PRIMITIVES: usize = 400;
 /// tall), their other side varying. A skyline of equal windows with a sun
 /// and polygon roofs, and a stack of equal blocks, are scenes. A rect whose
 /// size is not written as attributes is not counted.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 fn svg_is_a_bar_series(painted: &str, primitives: usize) -> bool {
     if primitives > BAR_SERIES_MAX_PRIMITIVES
         || (SVG_ROUND_SHAPE_RE.find_iter(painted).count() as f64) >= primitives as f64 * 0.25

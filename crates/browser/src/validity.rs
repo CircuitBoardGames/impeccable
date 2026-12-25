@@ -775,7 +775,7 @@ mod tests {
         let js = probe_js();
         for (selector, label) in CHALLENGE_MARKERS.iter().chain(CHALLENGE_OVERLAYS) {
             assert!(js.contains(label));
-            assert!(js.contains(&selector.replace('\'', "'")));
+            assert!(js.contains(selector));
         }
     }
 }

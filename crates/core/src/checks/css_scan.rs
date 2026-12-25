@@ -5,13 +5,13 @@
 
 use crate::checks::rules::{
     extract_shadow_lengths, find_shadow_color, glow_is_perceptible, is_radius_property,
-    DeclaredCorners, NOMINAL_CARD_WIDTH_PX,
+    DeclaredCorners, ANY, B, D, NOMINAL_CARD_WIDTH_PX,
 };
 use crate::color::{
     color_to_hex, has_chroma, parse_any_color, relative_luminance, split_top_level_commas, Rgba,
 };
 
-use crate::js::{self, math_max, math_min, number_to_string, parse_float};
+use crate::js::{self, ci, math_max, math_min, number_to_string, parse_float, WS, WS_CHARS};
 
 use crate::js_ext_a::{
     advance_utf16, is_word_byte, last_index_of_byte, split_commas_outside_parens, split_ws,
@@ -27,7 +27,7 @@ pub use impeccable_foundation::css::scan::*;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r"\{([^{}]*)\}").expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
     };
 }
 
@@ -984,7 +984,7 @@ pub fn scan_css_text_for_inset_stripe(content: &str) -> Vec<PatternFinding> {
 // a computed style when it has elements in hand and against the host rule's
 // own declarations when it has only text.
 
-re!(STRIPE_EDGE_RE, r"\((left|right|top|bottom)(?:: 0)?\)$".to_string());
+re!(STRIPE_EDGE_RE, r"\((left|right|top|bottom)(?:: 0)?\)$");
 
 /// The side a CSS-text `side-tab` stripe sits on, as a `[Top, Right, Bottom,
 /// Left]` index, read off the snippet both scans end with: `(left: 0)` /
@@ -1018,12 +1018,11 @@ re!(SELECTOR_WS_RUN_RE, format!("{WS}+"));
 // static engine applies before it looks a stripe's host elements up.
 re!(
     ANY_PSEUDO_STRIP_RE,
-    r"::?[a-zA-Z-]+(?:\([^)]*\))?".to_string()
+    r"::?[a-zA-Z-]+(?:\([^)]*\))?"
 );
 re!(
     SIMPLE_SELECTOR_RE,
     r"::?[-A-Za-z]+(?:\([^)]*\))?|\[[^\]]*\]|[.#](?:\\.|[-_A-Za-z0-9])+|\*|[A-Za-z][-A-Za-z0-9]*"
-        .to_string()
 );
 
 /// The host a `::before` / `::after` rule paints on: the selector with the
@@ -1102,7 +1101,6 @@ pub fn has_interpolation(text: &str) -> bool {
 re!(
     LESS_MIXIN_CALL_RE,
     r"^[.#][-_A-Za-z0-9]+(?:\s*>?\s*[.#][-_A-Za-z0-9]+)*\s*(?:\(.*\))?\s*(?:!important)?$"
-        .to_string()
 );
 
 /// Whether one declaration-level statement brings in declarations the text
@@ -1142,7 +1140,7 @@ pub fn is_unseen_declaration_source(statement: &str) -> bool {
         && LESS_MIXIN_CALL_RE.is_match(s)
 }
 
-re!(HEX_COLOR_RE, r"^#[0-9a-fA-F]{3,8}\b".to_string());
+re!(HEX_COLOR_RE, r"^#[0-9a-fA-F]{3,8}\b");
 
 /// Whether an at-rule block could style an element's own box the static
 /// cascade never applies. Keyframes, font faces, pages and property
@@ -1960,8 +1958,8 @@ re!(
         path = ci("path")
     )
 );
-re!(CURVE_CMD_RE, "[CSQTAcsqta]".to_string());
-re!(SIGNED_NUM_RE, r"-?[0-9.]+".to_string());
+re!(CURVE_CMD_RE, "[CSQTAcsqta]");
+re!(SIGNED_NUM_RE, r"-?[0-9.]+");
 
 /// Split `s` at `sep` where it sits outside parentheses, stopping at the
 /// parenthesis that closes the enclosing function. Empty parts are dropped.
@@ -2127,7 +2125,7 @@ fn teeth_alternate(along: &[f64], step: f64, across: &[f64]) -> bool {
     swings >= 3
 }
 
-re!(PATH_TOKEN_RE, r"[A-Za-z]|[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?".to_string());
+re!(PATH_TOKEN_RE, r"[A-Za-z]|[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?");
 
 /// Whether a `path()` body draws a rounded rectangle: every straight
 /// segment (`L`, `H`, `V`, a closing `Z`) runs along an edge of the box the
@@ -2139,6 +2137,7 @@ re!(PATH_TOKEN_RE, r"[A-Za-z]|[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]
 /// edge. The box is spanned by points sampled along every curve as well as
 /// the segment ends, so a curve that bulges outside the straight sides
 /// moves the box off them. Path data the reader cannot follow answers no.
+#[allow(clippy::type_complexity)]
 fn path_is_rounded_rectangle(body: &str) -> bool {
     // Path data holds no parentheses: the body ends at the first one. An
     // inline style escapes the quotes, and a fill rule may lead.
@@ -2511,7 +2510,7 @@ re!(
         hsl = ci("hsl")
     )
 );
-re!(BURIED_HEX_RE, r"#([0-9a-fA-F]{3,8})(?-u:\b)".to_string());
+re!(BURIED_HEX_RE, r"#([0-9a-fA-F]{3,8})(?-u:\b)");
 re!(
     BURIED_NAMED_RE,
     format!(
@@ -2568,6 +2567,8 @@ fn blend_mode_declared_not_normal(rule: &str, re: &Regex) -> bool {
                 break;
             }
         }
+        // Slicing the str keeps its char-boundary panic; slicing the bytes would not.
+        #[allow(clippy::sliced_string_as_bytes)]
         for &k in &positions {
             let probe = after_colon[k..].as_bytes();
             let starts_normal = probe.len() >= 6 && probe[..6].eq_ignore_ascii_case(b"normal");
@@ -2685,7 +2686,7 @@ re!(
     NAMED_KEYFRAMES_RE,
     format!(r"@(?:-webkit-)?keyframes{WS}+([A-Za-z0-9_-]+){WS}*\{{")
 );
-re!(KEYFRAME_STEP_RE, r"\{([^{}]*)\}".to_string());
+re!(KEYFRAME_STEP_RE, r"\{([^{}]*)\}");
 re!(
     SCALE_FN_RE,
     format!(r"^{}(?:[xXyYzZ]|3[dD])?\(([^()]*)\)", ci("scale"))

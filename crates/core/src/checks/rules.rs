@@ -13,7 +13,7 @@ use crate::constants::{
     WCAG_LARGE_TEXT_PX,
 };
 use crate::js::{
-    self, math_max, math_round, number_to_string, parse_float, parse_int, string_to_number,
+    self, ci, math_max, math_round, number_to_string, parse_float, parse_int, string_to_number,
     to_fixed, WS,
 };
 use crate::js_ext_a::{num_truthy, slice_utf16_start, split_commas_outside_parens, utf16_length};
@@ -26,7 +26,7 @@ pub use impeccable_foundation::rules::types::*;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r#"[\s"'`{}]+"#).expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
     };
 }
 
@@ -182,7 +182,7 @@ impl DeclaredCorners {
             _ => return false,
         };
         re!(IMPORTANT_TAIL, format!(r"(?i){WS}*!{WS}*important{WS}*$"));
-        re!(BARE_NUMBER, r"^-?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$".to_string());
+        re!(BARE_NUMBER, r"^-?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$");
         let unquoted = js::trim(value).trim_matches(|c| c == '"' || c == '\'' || c == '`');
         let cleaned = IMPORTANT_TAIL.replace(js::trim(unquoted), "");
         let mut v = js::trim(&cleaned).to_string();
@@ -231,9 +231,8 @@ impl DeclaredCorners {
 re!(
     TW_ROUNDED_CLASS_RE,
     r"^rounded(?:-(tl|tr|br|bl|ss|se|ee|es|t|r|b|l|s|e))?(?:-([a-z0-9-]+|\[[^\]]*\]|\([^)]*\)))?$"
-        .to_string()
 );
-re!(TW_CLASS_SPLIT_RE, r#"[\s"'`{}]+"#.to_string());
+re!(TW_CLASS_SPLIT_RE, r#"[\s"'`{}]+"#);
 
 /// The corners a run of utility classes gives a box. `rounded-*` classes set
 /// every corner, then the side classes (`rounded-r-lg`), then the corner
@@ -607,6 +606,7 @@ pub struct SafeTagTextSeen {
     /// for it only where the copy's own verdict is the same, so a copy that
     /// shares a gradient box at another bar or severity is never counted
     /// under it.
+    #[allow(clippy::type_complexity)]
     owners: Vec<((String, String), u64, String, Option<String>)>,
     /// Copies of a claimed pair this dedupe dropped, as `(owner, copy)`:
     /// the element whose report speaks for the copy, and the copy. A
@@ -848,6 +848,8 @@ pub const NEAR_BAR_FLOOR_LARGE: f64 = 2.8;
 /// reports the same way, whether the ratio underneath is 4.196 or 4.204. A
 /// ratio at or over the bar is not a failure and is not near it; any other
 /// bar (a NaN from a candidate with no threshold) has no margin.
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn contrast_near_bar(ratio: f64, threshold: f64) -> bool {
     if !ratio.is_finite() || !(ratio < threshold) {
         return false;

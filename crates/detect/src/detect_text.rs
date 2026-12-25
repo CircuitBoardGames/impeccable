@@ -11,7 +11,7 @@ use impeccable_core::checks::row_stripe::scan_css_text_for_row_stripe;
 use impeccable_core::checks::rules::DeclaredCorners;
 use impeccable_core::findings::{finding, Finding};
 use impeccable_core::inline_ignores::apply_inline_ignores;
-use impeccable_core::js::{self, number_to_string, string_to_number};
+use impeccable_core::js::{self, ci, number_to_string, string_to_number};
 use impeccable_core::page::is_full_page;
 use impeccable_core::rule_pack::RulePack;
 
@@ -24,7 +24,7 @@ use crate::regex_matchers::{
     ElementSource, MatchCtx, Scope, SourceText,
     REGEX_ANALYZERS, REGEX_MATCHERS, TEXT_CONTENT_ANALYZER_IDS,
 };
-use crate::util::{line_of_offset, re};
+use crate::util::{line_of_offset, re, ANY, B, D, W, WS, WS_CHARS};
 
 /// Options for `detect_text` (the JS `options` object).
 #[derive(Default)]
@@ -1441,6 +1441,7 @@ pub struct FileSheet<'a> {
     source: &'a str,
     ext: String,
     corners: once_cell::unsync::OnceCell<DeclaredCorners>,
+    #[allow(clippy::type_complexity)]
     style_text: once_cell::unsync::OnceCell<Option<(String, Vec<(usize, usize)>)>>,
     style_sources: once_cell::unsync::OnceCell<String>,
     imports_stylesheet: once_cell::unsync::OnceCell<bool>,
@@ -1449,9 +1450,8 @@ pub struct FileSheet<'a> {
 re!(
     STYLESHEET_IMPORT_RE,
     r#"(?i)\bimport\s*(?:[\w$*{}\s,]+?\s*from\s*)?\(?\s*['"][^'"\n]+\.(?:css|scss|sass|less|styl|stylus|pcss|postcss)(?:\?[^'"\n]*)?['"]|\brequire\s*\(\s*['"][^'"\n]+\.(?:css|scss|sass|less|styl|stylus|pcss|postcss)(?:\?[^'"\n]*)?['"]\s*\)|@import\b|<style\b[^>]*\bsrc\s*=|<link\b[^>]*\brel\s*=\s*['"]?stylesheet"#
-        .to_string()
 );
-re!(SASS_USE_RE, r#"@use\s+['"]([^'"\n]*)['"]"#.to_string());
+re!(SASS_USE_RE, r#"@use\s+['"]([^'"\n]*)['"]"#);
 
 impl<'a> FileSheet<'a> {
     /// `content` is the file as read, `source` the comment-blanked text the
@@ -1593,7 +1593,7 @@ re!(
 
 re!(
     SASS_STYLE_TAG_RE,
-    r#"(?i)\blang\s*=\s*["']?sass["'\s>]"#.to_string()
+    r#"(?i)\blang\s*=\s*["']?sass["'\s>]"#
 );
 
 /// JS: detect-text.mjs#extractStyleBlocks
@@ -1817,7 +1817,7 @@ fn find_css_in_js_templates(content: &str) -> Vec<Template> {
 
 re!(
     GLOBAL_STYLE_TEMPLATE_RE,
-    r"\b(?:createGlobalStyle|injectGlobal)\s*`|<style\b[^>]*>\s*\{\s*`".to_string()
+    r"\b(?:createGlobalStyle|injectGlobal)\s*`|<style\b[^>]*>\s*\{\s*`"
 );
 
 /// The global style templates a script file carries that [`extract_css_in_js`]
@@ -1885,6 +1885,7 @@ fn strip_css_in_js_comments(content: &str, ext: &str) -> String {
 // ─── Matchers over lines ─────────────────────────────────────────────────────
 
 /// JS: detect-text.mjs#runRegexMatchers
+#[allow(clippy::too_many_arguments)]
 pub fn run_regex_matchers(
     lines: &[&str],
     file_path: &str,
@@ -2387,7 +2388,7 @@ mod tests {
     /// impeccable#56 took the line of a block for 1 or more, and the two that are taken from it for an underflow. It is 2 or more.
     #[test]
     fn a_style_block_at_the_start_has_the_right_lines() {
-        let block = "<style>\n.card { box-shadow: inset 4px 0 0 red; }\n</style>\n<div class=\"card\">x</div>\n";
+        let block = "<style>\n.card { border-radius: 8px; box-shadow: inset 4px 0 0 red; }\n</style>\n<div class=\"card\">x</div>\n";
         for before in ["", "\n\n"] {
             let src = format!("{before}{block}");
             assert_eq!(extract_style_blocks(&src, ".svelte")[0].start_line, before.len() + 2);

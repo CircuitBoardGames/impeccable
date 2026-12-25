@@ -598,7 +598,7 @@ fn gradient_stops_walk(dom: &dyn Dom, el: ElId, q: &Query<'_>) -> Option<Vec<Rgb
         }
         if let Some(stops) = stops {
             let composited = composite_gradient_stops(dom, stops, &bg_image, cur, q);
-            let Some(composited) = composited else { return None };
+            let composited = composited?;
             if overlays.is_empty() {
                 return Some(composited);
             }

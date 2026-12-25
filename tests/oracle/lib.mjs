@@ -271,7 +271,8 @@ export function homeOf(ws) {
 export function runCase(c, { impl = 'js', bin = process.env.IMPECCABLE_BIN } = {}) {
   const ws = stageWorkspace(c.workspace);
   try {
-    const isolatedHome = homeOf(ws);
+    // `homeInside`: a case that lists files of the home, or has their path in the output. No engine key is in such a home.
+    const isolatedHome = c.homeInside ? path.join(ws, '.oracle-home') : homeOf(ws);
     if (c.isolateHome !== false) fs.mkdirSync(isolatedHome, { recursive: true });
     if (typeof c.setup === 'function') c.setup(ws);
     const steps = c.steps || [c];

@@ -245,6 +245,7 @@ pub fn collect_static_css_text(
 
 /// `collect_static_css_text` with the home directory given, so a test can bound the marker walk to its own scratch
 /// directory whatever lies above `TMPDIR`.
+#[allow(clippy::too_many_arguments)]
 fn collect_static_css_text_below(
     doc: &StaticDocument,
     file_dir: &Path,
