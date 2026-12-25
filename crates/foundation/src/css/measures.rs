@@ -1241,7 +1241,7 @@ fn css_unescape(s: &str) -> String {
             continue;
         }
         let mut hex = String::new();
-        while hex.len() < 6 && chars.peek().map_or(false, |h| h.is_ascii_hexdigit()) {
+        while hex.len() < 6 && chars.peek().is_some_and(|h| h.is_ascii_hexdigit()) {
             hex.push(chars.next().unwrap_or_default());
         }
         if hex.is_empty() {
@@ -1250,7 +1250,7 @@ fn css_unescape(s: &str) -> String {
             }
             continue;
         }
-        if chars.peek().map_or(false, |w| *w == ' ') {
+        if chars.peek().is_some_and(|w| *w == ' ') {
             chars.next();
         }
         out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));

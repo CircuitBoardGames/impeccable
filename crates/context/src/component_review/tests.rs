@@ -27,7 +27,7 @@ fn first_viewport_acceptance_closes_both_review_stages_after_later_edits() {
     )
     .unwrap();
     let result =
-        super::lifecycle::inspect(&[dir.clone()], &["components".into(), "hero".into()]).unwrap();
+        super::lifecycle::inspect(std::slice::from_ref(&dir), &["components".into(), "hero".into()]).unwrap();
     assert_eq!(result["status"], "accepted");
     assert_eq!(result["scope"], "first-viewport");
     assert_eq!(result["completionFeedback"], Value::Null);
@@ -992,7 +992,7 @@ fn forged_acceptance_never_closes_review_in_lifecycle() {
     forged["receipt"]["captureVerified"] = json!(true);
     store::write(&dir.join("current.json"), &forged).unwrap();
     assert!(super::lifecycle::accepted(&forged));
-    let result = super::lifecycle::inspect(&[dir.clone()], &["components".into(), "hero".into()]).unwrap();
+    let result = super::lifecycle::inspect(std::slice::from_ref(&dir), &["components".into(), "hero".into()]).unwrap();
     assert_eq!(result["status"], "pending");
     assert!(super::lifecycle::final_session(&f.store, &f.project.canonicalize().unwrap()).unwrap().is_none());
 }
@@ -1092,7 +1092,7 @@ fn plan_capture_needs_no_browser_and_approval_verifies_against_the_pinned_spec()
     let receipt = store::submit(&dir, &approve(&state)).unwrap();
     assert_eq!((receipt["visualDecision"].as_str(), receipt["captureVerified"].as_bool()), (Some("approved"), Some(true)));
     assert_eq!(super::verify::approved(&f.store, &f.project, ".impeccable/review/components.json").unwrap(), receipt);
-    assert_eq!(super::lifecycle::inspect(&[dir.clone()], &["components".into()]).unwrap()["status"], "approved");
+    assert_eq!(super::lifecycle::inspect(std::slice::from_ref(&dir), &["components".into()]).unwrap()["status"], "approved");
     f.gate().unwrap();
     // Stored flags are claims: a packet digest that no longer matches the pinned spec fails integrity.
     let mut forged = store::read(&dir.join("current.json")).unwrap();
@@ -1257,27 +1257,27 @@ fn hosted_gate_requires_an_accepted_intact_review_in_the_named_sessions() {
     let hosted = |dirs: &[PathBuf]| super::plan::gate_hosted(dirs, &f.project, "impeccable", "component_review");
     assert!(hosted(&[]).unwrap_err().contains("not accepted"));
     let dir = f.plan_round();
-    let err = hosted(&[dir.clone()]).unwrap_err();
+    let err = hosted(std::slice::from_ref(&dir)).unwrap_err();
     assert!(err.contains("not accepted") && err.contains("call component_review"), "{err}");
     let state = store::read(&dir.join("current.json")).unwrap();
     store::submit(&dir, &approve(&state)).unwrap();
-    hosted(&[dir.clone()]).unwrap();
+    hosted(std::slice::from_ref(&dir)).unwrap();
     // A forged or tampered session is not acceptance.
     let good = store::read(&dir.join("current.json")).unwrap();
     let mut forged = good.clone();
     forged["capture"]["components"].as_array_mut().unwrap().pop();
     forged["receipt"]["capture"] = forged["capture"].clone();
     store::write(&dir.join("current.json"), &forged).unwrap();
-    assert!(hosted(&[dir.clone()]).is_err());
+    assert!(hosted(std::slice::from_ref(&dir)).is_err());
     store::write(&dir.join("current.json"), &good).unwrap();
     let blob = good["files"]["assets/art.png"].as_str().unwrap();
     fs::write(dir.join("blobs").join(blob), b"swapped").unwrap();
-    assert!(hosted(&[dir.clone()]).is_err());
+    assert!(hosted(std::slice::from_ref(&dir)).is_err());
     fs::write(dir.join("blobs").join(blob), b"art plate").unwrap();
-    hosted(&[dir.clone()]).unwrap();
+    hosted(std::slice::from_ref(&dir)).unwrap();
     // A spec changed since the review, or an unreadable session, refuses.
     fs::write(f.project.join(".impeccable/build/spec.json"), PLAN_SPEC.replace("Top bar", "Top rail")).unwrap();
-    assert!(hosted(&[dir.clone()]).unwrap_err().contains("earlier spec.json"));
+    assert!(hosted(std::slice::from_ref(&dir)).unwrap_err().contains("earlier spec.json"));
     assert!(hosted(&[f.root.join("nowhere")]).is_err());
 }
 

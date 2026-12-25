@@ -225,7 +225,7 @@ fn hidden_by_closed_details(details: &StaticElement<'_>, child: &StaticElement<'
         .children()
         .into_iter()
         .find(|c| c.tag_lower() == "summary");
-    summary.map_or(true, |s| s.id() != child.id())
+    summary.is_none_or(|s| s.id() != child.id())
 }
 
 /// Markup a browser lays out nowhere, at any viewport: a `<template>`'s
@@ -339,7 +339,7 @@ fn is_button_label(el: &StaticElement<'_>) -> bool {
         {
             return false;
         }
-        if c.get_attribute("class").is_some_and(|cls| names_button(cls)) {
+        if c.get_attribute("class").is_some_and(&names_button) {
             return !crate::text_context::is_fine_print(el);
         }
         cur = c.parent_element();

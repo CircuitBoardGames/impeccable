@@ -189,10 +189,9 @@ fn mask_alpha_at(dom: &dyn Dom, el: ElId, x: f64, y: f64) -> Option<f64> {
             Some(p) => {
                 let v = if let Some(n) = p.strip_suffix("px") {
                     js::parse_float(n)
-                } else if let Some(n) = p.strip_suffix('%') {
-                    js::parse_float(n) / 100.0 * length
                 } else {
-                    return None;
+                    let n = p.strip_suffix('%')?;
+                    js::parse_float(n) / 100.0 * length
                 };
                 if !v.is_finite() {
                     return None;
@@ -1242,10 +1241,9 @@ fn individual_rotate_z(value: &str) -> Option<f64> {
         (n, std::f64::consts::PI / 200.0)
     } else if let Some(n) = angle.strip_suffix("rad") {
         (n, 1.0)
-    } else if let Some(n) = angle.strip_suffix("turn") {
-        (n, std::f64::consts::TAU)
     } else {
-        return None;
+        let n = angle.strip_suffix("turn")?;
+        (n, std::f64::consts::TAU)
     };
     let n = js::parse_float(n);
     n.is_finite().then_some(n * per_unit)
@@ -2091,7 +2089,7 @@ fn opacity_at_offset(dom: &dyn Dom, name: &str, at: f64) -> Option<f64> {
         .zip(keys.iter())
         .filter(|(_, key)| key_names_offset(key, at))
         .filter_map(|(frame, _)| frame_opacity(frame))
-        .last()
+        .next_back()
 }
 
 /// The opacity a finite animation holds once it has played, where it holds
@@ -2140,10 +2138,9 @@ fn css_time(value: &str) -> Option<f64> {
     let v = js::trim(value);
     let n = if let Some(ms) = v.strip_suffix("ms") {
         js::parse_float(ms) / 1000.0
-    } else if let Some(s) = v.strip_suffix('s') {
-        js::parse_float(s)
     } else {
-        return None;
+        let s = v.strip_suffix('s')?;
+        js::parse_float(s)
     };
     n.is_finite().then_some(n)
 }
@@ -3074,7 +3071,7 @@ fn lazy_raster_pending(dom: &dyn Dom, el: ElId) -> bool {
         .iter()
         .filter(|name| !matches!(**name, "data-loaded" | "data-ll-status"))
         .any(|name| dom.attr(el, name).is_some());
-    if holds_source && dom.attr(el, "src").map_or(true, |v| js::trim(&v).is_empty()) {
+    if holds_source && dom.attr(el, "src").is_none_or(|v| js::trim(&v).is_empty()) {
         return true;
     }
     let tokens: Vec<String> = [Some(el), dom.parent(el)]

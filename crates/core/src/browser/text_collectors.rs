@@ -132,7 +132,7 @@ fn kicker_is_badge(dom: &dyn Dom, kicker: ElId, card: ElId) -> bool {
         .filter(|f| f.alpha_or_one() >= BADGE_MIN_FILL_ALPHA)
         .is_some_and(|f| {
             let card_fill = crate::color::parse_any_color(Some(&dom.style(card, "backgroundColor")));
-            card_fill.map_or(true, |cf| {
+            card_fill.is_none_or(|cf| {
                 (f.r - cf.r).abs() > 3.0 || (f.g - cf.g).abs() > 3.0 || (f.b - cf.b).abs() > 3.0
             })
         });

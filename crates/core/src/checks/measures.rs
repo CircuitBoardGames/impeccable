@@ -351,7 +351,7 @@ pub fn radial_glow_prominent_stop(
             }
             None => effective,
         };
-        if best.map_or(true, |(_, s)| score > s) {
+        if best.is_none_or(|(_, s)| score > s) {
             best = Some((*stop, score));
         }
     }

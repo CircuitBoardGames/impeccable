@@ -615,7 +615,7 @@ fn gate_plates_for(io: &Io, spec: &Value, only_id: Option<&str>) -> Gate {
         return gate;
     }
     if let Some(issue) = crate::comp_spec::region_source_issue(io,spec) { return Gate::fail(vec![issue]); }
-    let regions = spec_regions(&spec);
+    let regions = spec_regions(spec);
     let raster_regions: Vec<Value> = regions.iter().filter(|r| r.get("medium").and_then(Value::as_str) == Some("raster")
         && only_id.is_none_or(|id| r["id"] == id)).cloned().collect();
     if raster_regions.is_empty() {
@@ -670,7 +670,7 @@ fn gate_plates_for(io: &Io, spec: &Value, only_id: Option<&str>) -> Gate {
             ));
         }
         let mut score_val = None;
-        let reference = prepare_plate_reference(&comp, &spec, rr);
+        let reference = prepare_plate_reference(&comp, spec, rr);
         let reference_audit = reference.audit();
         {
             let comp = &comp;
@@ -725,7 +725,7 @@ fn gate_plates_for(io: &Io, spec: &Value, only_id: Option<&str>) -> Gate {
             "id": id, "file": file, "status": if reasons.len() == reasons_before { "ok" } else { "invalid" },
             "assetHash": sha256_file(io, &file),
             "regionHash": sha256_bytes(util::json_pretty(rr).as_bytes()),
-            "referenceHash": plate_reference_hash(&spec),
+            "referenceHash": plate_reference_hash(spec),
             "reference": reference_audit,
             "compHash": spec.get("comp").and_then(Value::as_str).and_then(|p| sha256_file(io, p)),
             "size": format!("{}x{}", img.image.width, img.image.height),

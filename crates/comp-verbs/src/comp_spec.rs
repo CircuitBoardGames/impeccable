@@ -469,7 +469,7 @@ pub fn painted_pixels_window(img: &Image, skip: &dyn Fn(usize, usize) -> bool, w
     let mut best: Option<PaintedPixels> = None;
     for &y in &starts(img.height) { for &x in &starts(img.width) {
         let Some(p) = painted_window(img, skip, x, y, ww, wh) else { continue; };
-        if best.as_ref().map_or(true, |b| score(&p) > score(b)) { best = Some(p); }
+        if best.as_ref().is_none_or(|b| score(&p) > score(b)) { best = Some(p); }
     }}
     best
 }

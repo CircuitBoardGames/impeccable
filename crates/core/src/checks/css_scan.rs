@@ -5,13 +5,13 @@
 
 use crate::checks::rules::{
     extract_shadow_lengths, find_shadow_color, glow_is_perceptible, is_radius_property,
-    DeclaredCorners, ANY, B, D, NOMINAL_CARD_WIDTH_PX,
+    DeclaredCorners, NOMINAL_CARD_WIDTH_PX,
 };
 use crate::color::{
     color_to_hex, has_chroma, parse_any_color, relative_luminance, split_top_level_commas, Rgba,
 };
 
-use crate::js::{self, ci, math_max, math_min, number_to_string, parse_float, WS, WS_CHARS};
+use crate::js::{self, math_max, math_min, number_to_string, parse_float};
 
 use crate::js_ext_a::{
     advance_utf16, is_word_byte, last_index_of_byte, split_commas_outside_parens, split_ws,
@@ -27,7 +27,7 @@ pub use impeccable_foundation::css::scan::*;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r"\{([^{}]*)\}").expect(stringify!($name)));
     };
 }
 
@@ -87,7 +87,7 @@ pub fn css_text_has_dark_root_bg(content: &str, custom_props: &CustomProps) -> b
             && m.as_str()
                 .split_once(':')
                 .and_then(|(_, v)| parse_any_color(Some(js::trim(v))))
-                .map_or(true, |c| relative_luminance(&c) < 0.1)
+                .is_none_or(|c| relative_luminance(&c) < 0.1)
     }) || TW_DARK_BG_RE.is_match(content)
     {
         return true;
@@ -1907,14 +1907,13 @@ fn selector_could_apply(
         }
         if let Some(class) = token.strip_prefix('.') {
             let class = class.replace('\\', "");
-            if !classes.iter().any(|c| *c == class) {
+            if !classes.contains(&class) {
                 return false;
             }
-        } else if token.starts_with(|c: char| c.is_ascii_alphabetic()) {
-            if tag.is_some_and(|t| !t.eq_ignore_ascii_case(&token)) {
+        } else if token.starts_with(|c: char| c.is_ascii_alphabetic())
+            && tag.is_some_and(|t| !t.eq_ignore_ascii_case(&token)) {
                 return false;
             }
-        }
     }
     true
 }

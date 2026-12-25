@@ -50,7 +50,7 @@ pub fn project_roots(file_path: &str) -> Vec<String> {
         }
     };
     let git = nearest(".git");
-    let package = nearest("package.json").filter(|p| git.as_ref().map_or(true, |g| p.len() > g.len()));
+    let package = nearest("package.json").filter(|p| git.as_ref().is_none_or(|g| p.len() > g.len()));
     let mut roots: Vec<String> = package.into_iter().chain(git).collect();
     if roots.is_empty() {
         roots.push(start);

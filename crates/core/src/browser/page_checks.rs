@@ -1947,7 +1947,7 @@ fn rhythm_set_apart(dom: &dyn Dom, line: ElId, heading: ElId, words: ElId) -> bo
         .unwrap_or(size * 1.2);
     let one_line = dom
         .direct_text_rect(words)
-        .map_or(false, |t| t.height > 0.0 && t.height < math_max(pitch, size * 1.2) * 1.5);
+        .is_some_and(|t| t.height > 0.0 && t.height < math_max(pitch, size * 1.2) * 1.5);
     if !one_line {
         return false;
     }
@@ -2073,7 +2073,7 @@ fn rhythm_shape_of(dom: &dyn Dom, el: ElId) -> String {
 /// How much two outlines share: the Dice coefficient of their tag multisets.
 fn rhythm_shape_similarity(a: &str, b: &str) -> f64 {
     let tokens = |s: &str| -> Vec<String> {
-        s.split(|c: char| c == '(' || c == ')' || c == ' ')
+        s.split(['(', ')', ' '])
             .filter(|t| !t.is_empty())
             .map(String::from)
             .collect()
@@ -2454,7 +2454,7 @@ pub fn check_heading_rhythm_dom(dom: &dyn Dom) -> Vec<ElFinding> {
                 if let Some(b) = rhythm_flow_box(dom, s, rect, true, &pick) {
                     if !rhythm_is_spacer(dom, b) {
                         let bottom = rhythm_content_bottom(dom, b);
-                        if nearest.map_or(true, |(nb, _)| bottom > nb) {
+                        if nearest.is_none_or(|(nb, _)| bottom > nb) {
                             nearest = Some((bottom, b));
                         }
                     }
@@ -2506,7 +2506,7 @@ pub fn check_heading_rhythm_dom(dom: &dyn Dom) -> Vec<ElFinding> {
                 if let Some(b) = rhythm_flow_box(dom, s, rect, false, &pick) {
                     if !rhythm_is_spacer(dom, b) {
                         let t = dom.rect(b).top;
-                        if nearest.map_or(true, |(nt, _)| t < nt) {
+                        if nearest.is_none_or(|(nt, _)| t < nt) {
                             nearest = Some((t, b));
                         }
                     }
@@ -2722,7 +2722,7 @@ fn covering_ground(dom: &dyn Dom, body: ElId) -> Option<crate::color::Rgba> {
                 Some(f) if opaque && f.alpha_or_one() >= 0.95 && (image.is_empty() || image == "none") => {
                     bands.push((r.top + sy, r.bottom + sy, f));
                 }
-                _ if depth + 1 < GROUND_BAND_MAX_DEPTH && fill.map_or(true, |f| f.alpha_or_one() <= 0.0) => {
+                _ if depth + 1 < GROUND_BAND_MAX_DEPTH && fill.is_none_or(|f| f.alpha_or_one() <= 0.0) => {
                     stack.push((child, depth + 1));
                 }
                 _ => {}
@@ -2896,7 +2896,7 @@ pub(crate) fn unpainted_root_reads_light(dom: &dyn Dom) -> bool {
                 continue;
             }
             let transparent =
-                super::background::read_own_background_color(dom, child).map_or(true, |f| f.alpha_or_one() <= 0.0);
+                super::background::read_own_background_color(dom, child).is_none_or(|f| f.alpha_or_one() <= 0.0);
             let r = dom.rect(child);
             // A wrapper with no box or no height of its own (SvelteKit's
             // `display: contents` root) holds the page's boxes without
@@ -3207,11 +3207,10 @@ fn class_words(token: &str) -> Vec<String> {
     let mut word = String::new();
     let mut prev_lower = false;
     for c in token.chars() {
-        if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && prev_lower) {
-            if !word.is_empty() {
+        if (!c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && prev_lower))
+            && !word.is_empty() {
                 words.push(std::mem::take(&mut word));
             }
-        }
         if c.is_ascii_alphanumeric() {
             word.push(c.to_ascii_lowercase());
         }
@@ -4708,7 +4707,7 @@ fn occlusion_points_on_lines(dom: &dyn Dom, el: ElId, rect: &Rect, vw: f64, vh: 
             .map(|l| {
                 l.into_iter()
                     .filter(|r| {
-                        own.as_ref().map_or(true, |o| {
+                        own.as_ref().is_none_or(|o| {
                             r.top < o.bottom && r.bottom > o.top && r.left < o.right && r.right > o.left
                         })
                     })
@@ -6695,7 +6694,7 @@ mod tests {
         let track = d.add(Some(clip), "div");
         d.set_styles(track, &flow);
         d.set_rect(track, -900.0, 400.0, 800.0, 200.0);
-        let mut group = |d: &mut FakeDom, parent: ElId, x: f64, y: f64, title: &str| {
+        let group = |d: &mut FakeDom, parent: ElId, x: f64, y: f64, title: &str| {
             let p0 = d.add(Some(parent), "p");
             d.add_text(p0, "Intro paragraph text that runs well past forty characters");
             d.set_styles(p0, &flow);

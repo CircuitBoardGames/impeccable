@@ -286,7 +286,7 @@ pub fn freeze(project: &Path, input: &Value) -> Result<(Value, BTreeMap<String, 
                     return Err("PNG exceeds 32 megapixels".into());
                 }
                 let image = impeccable_comp::png_io::decode_png(bytes)?.image;
-                let transparent = image.data.chunks_exact(4).any(|p| p[3] < 255);
+                let transparent = image.data.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
                 c["material"] = json!({"format":"PNG","width":image.width,"height":image.height,"alpha":if transparent{"transparent"}else{"opaque"}});
             }
         }

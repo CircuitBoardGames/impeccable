@@ -119,7 +119,7 @@ fn marks(dom: &dyn Dom, el: ElId, vendor: &WidgetVendor) -> bool {
     }
     let class = dom.attr(el, "class").unwrap_or_default();
     class
-        .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r'))
+        .split([' ', '\t', '\n', '\x0C', '\r'])
         .filter(|t| !t.is_empty())
         .any(|token| {
             vendor.classes.contains(&token) || vendor.class_prefixes.iter().any(|p| token.starts_with(p))

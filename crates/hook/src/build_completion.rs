@@ -106,7 +106,7 @@ pub fn persist_session_identity(rt: &Runtime, session: &str) {
     // inlines into each Bash command) does not grow.
     let line = format!("export IMPECCABLE_SESSION_ID='{session}'");
     let effective = |s: String| s.lines().rev().find(|l| l.starts_with("export IMPECCABLE_SESSION_ID=")).is_some_and(|l| l == line);
-    if std::fs::read_to_string(&path).is_ok_and(effective) { return; }
+    if std::fs::read_to_string(path).is_ok_and(effective) { return; }
     if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
         let _ = writeln!(file, "{line}");
     }

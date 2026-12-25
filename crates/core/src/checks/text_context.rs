@@ -1418,7 +1418,7 @@ pub fn fine_print<N: ContextNode>(el: &N) -> FinePrint {
     let beside = el.parent().is_some_and(|p| {
         let kids = p.children();
         kids.iter().position(|k| k.key() == el.key()).is_some_and(|i| {
-            (i > 0 && check_beside(&kids[i - 1])) || kids.get(i + 1).is_some_and(|k| check_beside(k))
+            (i > 0 && check_beside(&kids[i - 1])) || kids.get(i + 1).is_some_and(check_beside)
         })
     });
     if el.children().iter().any(control) || beside {

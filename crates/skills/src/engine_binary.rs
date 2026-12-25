@@ -213,7 +213,7 @@ mod tests {
         // A refused port: reaching the network would fail with a different error.
         let env: util::Env = [("IMPECCABLE_DOWNLOAD_BASE".to_string(), "http://127.0.0.1:9".to_string())].into();
         let (mut io, captured) = Io::captured("", dir.clone(), env.clone());
-        install_engine_binaries(&Sys::new(env, skill_dir.clone()), &mut io, &[skill_dir.clone()]);
+        install_engine_binaries(&Sys::new(env, skill_dir.clone()), &mut io, std::slice::from_ref(&skill_dir));
         let stderr = String::from_utf8_lossy(&captured.stderr.borrow()).into_owned();
         assert!(stderr.contains("no checksum for engine 9.9.9"), "{stderr}");
         assert!(!util::exists(&binary_path(&skill_dir, os, arch)));

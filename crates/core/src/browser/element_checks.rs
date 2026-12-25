@@ -131,7 +131,7 @@ pub fn check_element_borders_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
         colors[i] = dom.style(el, &format!("border{s}Color"));
     }
     let own_bg = parse_rgb_or_any(&dom.style(el, "backgroundColor"));
-    let badge_like = own_bg.map_or(false, |c| c.alpha_or_one() > 0.1);
+    let badge_like = own_bg.is_some_and(|c| c.alpha_or_one() > 0.1);
     let radius_value = dom.style(el, "borderRadius");
     // An accent on any edge is gated on the corners (left and right by the
     // rounded-card decision, top and bottom by r6-t2-side-tab-bands), so read
@@ -660,7 +660,7 @@ pub fn check_element_inset_stripe_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
                 })
         };
         let bare = parse_rgb_or_any(&dom.style(el, "backgroundColor"))
-            .map_or(true, |c| c.alpha_or_one() < 0.1)
+            .is_none_or(|c| c.alpha_or_one() < 0.1)
             && matches!(dom.style(el, "backgroundImage").as_str(), "" | "none");
         let flagged = status(el) || hosts.iter().any(|&e| status(e));
         (inset && (flagged || bare))
@@ -1178,7 +1178,7 @@ fn layer_entry_fills(entry: &str) -> bool {
             None => plain.push(t.as_str()),
         }
     }
-    if plain.iter().any(|w| *w == "text") {
+    if plain.contains(&"text") {
         return false;
     }
     let slash = plain.iter().position(|w| *w == "/");
@@ -1300,7 +1300,7 @@ fn surface_hidden_in_unrecorded_shadow_tree(dom: &dyn Dom, el: ElId, host: Optio
 /// Whether the box that ended a surface walk is the page ground: `html`,
 /// `body`, or the canvas past them (`None`).
 fn on_page_ground(dom: &dyn Dom, host: Option<ElId>) -> bool {
-    host.map_or(true, |h| matches!(tag_lower(dom, h).as_str(), "html" | "body"))
+    host.is_none_or(|h| matches!(tag_lower(dom, h).as_str(), "html" | "body"))
 }
 
 /// Whether this element's `color` comes from an ancestor the contrast pass
@@ -1322,7 +1322,7 @@ fn inherits_scored_text_color(dom: &dyn Dom, el: ElId, text_color: Option<Rgba>)
         if !js::trim(&direct).is_empty() {
             return ancestor_scores_its_text(dom, c, &direct);
         }
-        if read_own_background_color(dom, c).map_or(false, |b| b.alpha_or_one() > 0.0) {
+        if read_own_background_color(dom, c).is_some_and(|b| b.alpha_or_one() > 0.0) {
             return false;
         }
         cur = dom.parent(c);
@@ -1376,7 +1376,7 @@ fn text_clipped_by_an_ancestor(dom: &dyn Dom, el: ElId) -> bool {
         {
             return true;
         }
-        if read_own_background_color(dom, c).map_or(false, |b| b.alpha_or_one() >= 0.95) {
+        if read_own_background_color(dom, c).is_some_and(|b| b.alpha_or_one() >= 0.95) {
             return false;
         }
         cur = dom.parent(c);
@@ -1423,7 +1423,7 @@ fn safe_tag_text_hit_stands(
 ) -> bool {
     !crate::browser::driver::scoped_ignore_active(dom, el, &hit.id)
         && (crate::browser::visual::layer_matches_surface(under, resolved) || certain())
-        && crate::browser::painted::paint_gate(&hit.id).map_or(true, |gate| {
+        && crate::browser::painted::paint_gate(&hit.id).is_none_or(|gate| {
             crate::browser::painted::unpainted_for(dom, el, gate).is_none()
         })
 }
@@ -1527,7 +1527,7 @@ fn inline_value(dom: &dyn Dom, el: ElId, property: &str) -> Option<String> {
             Some(at) if js::trim(&value[at + 1..]).eq_ignore_ascii_case("important") => (js::trim(&value[..at]), true),
             _ => (value, false),
         };
-        if winner.as_ref().map_or(true, |(_, held)| important || !held) {
+        if winner.as_ref().is_none_or(|(_, held)| important || !held) {
             winner = Some((value.to_string(), important));
         }
     }
@@ -1659,7 +1659,7 @@ fn scrubbed_opacity(dom: &dyn Dom, el: ElId, value: &str) -> bool {
         .split("var(")
         .skip(1)
         .filter_map(|rest| {
-            let name = js::trim(rest.split(|c| c == ',' || c == ')').next().unwrap_or(""));
+            let name = js::trim(rest.split([',', ')']).next().unwrap_or(""));
             name.starts_with("--").then(|| name.to_string())
         })
         .collect();
@@ -1757,7 +1757,7 @@ fn names_a_control(dom: &dyn Dom, el: ElId) -> bool {
         return true;
     }
     if js::trim(&dom.style(el, "cursor")) == "pointer"
-        && dom.parent(el).map_or(true, |p| js::trim(&dom.style(p, "cursor")) != "pointer")
+        && dom.parent(el).is_none_or(|p| js::trim(&dom.style(p, "cursor")) != "pointer")
         && crate::js_ext_b::utf16_len(js::trim(&collapse_ws(&dom.text_content(el)))) <= POINTER_CONTROL_MAX_CHARS
     {
         return true;
@@ -2324,7 +2324,7 @@ pub(crate) fn opacity_fold_scores_fades(dom: &dyn Dom, el: ElId, faded: &[ElId])
     };
     let rect = dom.rect(el);
     let own = read_own_background_color(dom, el);
-    if own.map_or(true, |c| c.alpha_or_one() <= 0.5)
+    if own.is_none_or(|c| c.alpha_or_one() <= 0.5)
         && (read_pseudo_surface_dom(dom, el, &rect).is_some() || read_pseudo_gradient_face(dom, el, &rect).is_some())
     {
         return false;
@@ -2728,7 +2728,7 @@ pub fn check_element_colors_dom_in(
     let mut own_bg = read_own_background_color(dom, el);
     let mut pseudo_surface_read = false;
     let mut pseudo_face: Option<(Vec<Rgba>, &'static str)> = None;
-    if own_bg.map_or(true, |c| c.alpha_or_one() <= 0.5) {
+    if own_bg.is_none_or(|c| c.alpha_or_one() <= 0.5) {
         if let Some(pseudo_surface) = read_pseudo_surface_dom(dom, el, &rect) {
             own_bg = Some(pseudo_surface);
             effective_bg = Some(pseudo_surface);
@@ -2785,7 +2785,7 @@ pub fn check_element_colors_dom_in(
         }
         _ => None,
     }
-    .or_else(|| text_color.filter(|c| c.a.map_or(false, |a| a < 1.0)));
+    .or_else(|| text_color.filter(|c| c.a.is_some_and(|a| a < 1.0)));
     // An element's own gradient that paints nowhere under its text (a hover
     // underline) does not make it a styled control.
     let own_image = if surface.skipped_images.contains(&el) {
@@ -3171,7 +3171,7 @@ pub fn check_element_colors_dom_in(
             // `color`.
             let fill = dom.style(ink_el, "webkitTextFillColor");
             if fill.trim().is_empty() {
-                text_color.map_or(false, |c| c.alpha_or_one() <= crate::checks::rules::TRANSPARENT_INK_FLOOR)
+                text_color.is_some_and(|c| c.alpha_or_one() <= crate::checks::rules::TRANSPARENT_INK_FLOOR)
             } else {
                 text_fill_is_transparent(&fill)
             }
@@ -3506,7 +3506,7 @@ pub fn dom_accent_dash_pseudo(dom: &dyn Dom, el: ElId) -> bool {
         }
         let w = pseudo_px(dom, el, which, "width");
         let h = pseudo_px(dom, el, which, "height");
-        if !(w >= 8.0 && w <= 80.0 && h >= 1.0 && h <= 6.0) {
+        if !((8.0..=80.0).contains(&w) && (1.0..=6.0).contains(&h)) {
             continue;
         }
         let Some(bg) = parse_rgb_or_any(&pseudo_str(dom, el, which, "backgroundColor")) else {
@@ -6266,7 +6266,7 @@ pub fn check_element_blinking_cursor_dom(dom: &dyn Dom, el: ElId) -> Vec<Browser
             return Vec::new();
         }
         let bg = parse_any_color(Some(&dom.style(el, "backgroundColor")));
-        let filled = bg.map_or(false, |b| b.alpha_or_one() > 0.2);
+        let filled = bg.is_some_and(|b| b.alpha_or_one() > 0.2);
         let has_border_fill = ["Left", "Right", "Bottom"]
             .iter()
             .any(|side| style_px(dom, el, &format!("border{side}Width")) >= 1.0);

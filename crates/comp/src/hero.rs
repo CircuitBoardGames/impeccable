@@ -558,7 +558,7 @@ mod foreground_tests {
     fn button(ink: [u8;4]) -> Image {
         let mut image = create_image(120, 40, [248,216,71,255]);
         for y in 0..40 { for x in 0..120 {
-            let colour = if y < 3 || y >= 37 {[190,70,27,255]}
+            let colour = if !(3..37).contains(&y) {[190,70,27,255]}
                 else if (12..28).contains(&y) && x > 15 && x < 105 && x % 8 < 3 {ink}
                 else {continue};
             image.data[(y*120+x)*4..(y*120+x)*4+4].copy_from_slice(&colour);
@@ -598,7 +598,7 @@ mod foreground_tests {
         let (w, h) = (8 * 14 - 4 + 2 * margin, 16 + 2 * margin);
         let mut image = create_image(w, h, [255,255,255,255]);
         for g in 0..8 { for y in 0..16 { for x in 0..10 {
-            if x < 3 || x >= 7 || (7..10).contains(&y) {
+            if !(3..7).contains(&x) || (7..10).contains(&y) {
                 let (px, py) = (margin + g * 14 + x, margin + y);
                 image.data[(py*w+px)*4..(py*w+px)*4+4].copy_from_slice(&ink);
             }

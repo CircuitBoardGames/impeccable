@@ -31,7 +31,7 @@ pub use impeccable_foundation::browser::visual::*;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[0-9.]+:1 \(need ([0-9.]+):1\) — text (#[0-9a-fA-F]{3,8}) on (#[0-9a-fA-F]{3,8})(?: \([^()]*\))?$").expect(stringify!($name)));
     };
 }
 
@@ -373,7 +373,7 @@ fn raster_tiles_as_texture(dom: &dyn Dom, node: ElId) -> bool {
         return false;
     }
     drawn_image_size(dom, node)
-        .map_or(false, |(w, h)| w <= TEXTURE_MAX_TILE_PX && h <= TEXTURE_MAX_TILE_PX)
+        .is_some_and(|(w, h)| w <= TEXTURE_MAX_TILE_PX && h <= TEXTURE_MAX_TILE_PX)
 }
 
 /// Whether the page ground carries a picture: `body` or `html` paints a
@@ -402,7 +402,7 @@ fn background_is_icon(dom: &dyn Dom, node: ElId) -> bool {
     if !js::to_lower_case(&dom.style(node, "background")).contains("no-repeat") {
         return false;
     }
-    drawn_image_size(dom, node).map_or(false, |(w, h)| w <= ICON_MAX_PX && h <= ICON_MAX_PX)
+    drawn_image_size(dom, node).is_some_and(|(w, h)| w <= ICON_MAX_PX && h <= ICON_MAX_PX)
 }
 
 /// The boxes whose background image is an icon beside this element's text:
@@ -1354,7 +1354,7 @@ fn z_index_applies(dom: &dyn Dom, node: ElId) -> bool {
     !z.is_empty() && z != "auto" && parse_float(z).is_finite() && {
         let position = dom.style(node, "position");
         !matches!(js::trim(&position), "" | "static")
-            || dom.parent(node).map_or(false, |p| {
+            || dom.parent(node).is_some_and(|p| {
                 let display = dom.style(p, "display");
                 display.contains("flex") || display.contains("grid")
             })
@@ -1366,7 +1366,7 @@ fn box_layer(dom: &dyn Dom, node: ElId) -> BoxLayer {
     let position = js::trim(&position);
     let positioned = !position.is_empty() && position != "static";
     let z_applies = positioned
-        || dom.parent(node).map_or(false, |p| {
+        || dom.parent(node).is_some_and(|p| {
             let display = dom.style(p, "display");
             display.contains("flex") || display.contains("grid")
         });
@@ -1832,11 +1832,11 @@ pub fn resolved_surface_is_under_text(dom: &dyn Dom, el: ElId, resolved: Option<
 pub fn layer_matches_surface(under: LayerUnder, resolved: Option<Rgba>) -> bool {
     match under {
         LayerUnder::Picture | LayerUnder::Unmodelled => false,
-        LayerUnder::Detached(surface) => resolved.map_or(false, |bg| {
+        LayerUnder::Detached(surface) => resolved.is_some_and(|bg| {
             (bg.r - surface.r).abs() + (bg.g - surface.g).abs() + (bg.b - surface.b).abs()
                 <= SAME_SURFACE_DISTANCE
         }),
-        LayerUnder::Gradient { lo, hi } => resolved.map_or(false, |bg| {
+        LayerUnder::Gradient { lo, hi } => resolved.is_some_and(|bg| {
             let far = |l: f64, h: f64, b: f64| math_max((l - b).abs(), (h - b).abs());
             far(lo.r, hi.r, bg.r) + far(lo.g, hi.g, bg.g) + far(lo.b, hi.b, bg.b)
                 <= SAME_SURFACE_DISTANCE
@@ -2324,7 +2324,7 @@ pub fn text_outlined(dom: &dyn Dom, el: ElId) -> bool {
     let ink = parse_rgb_or_any(&dom.style(el, "color"));
     let distinct = |c: &Rgba| {
         c.alpha_or_one() >= 0.5
-            && ink.map_or(true, |i| {
+            && ink.is_none_or(|i| {
                 (i.r - c.r).abs() + (i.g - c.g).abs() + (i.b - c.b).abs() > SAME_SURFACE_DISTANCE
             })
     };
@@ -2403,7 +2403,7 @@ fn candidate_text_reads_at_rest(dom: &dyn Dom, el: ElId) -> bool {
     };
     if !crate::checks::rules::background_clips_to_text(&clip) {
         let ink_gone = parse_rgb_or_any(&dom.style(el, "color"))
-            .map_or(false, |c| c.alpha_or_one() <= TRANSPARENT_INK_FLOOR);
+            .is_some_and(|c| c.alpha_or_one() <= TRANSPARENT_INK_FLOOR);
         if ink_gone || text_fill_is_transparent(&dom.style(el, "webkitTextFillColor")) {
             return false;
         }
@@ -2430,7 +2430,7 @@ fn candidate_text_reads_at_rest(dom: &dyn Dom, el: ElId) -> bool {
 /// budget that the element pass hands over carries it as `routed` too.
 pub fn collect_visual_contrast_candidates(dom: &dyn Dom, options: &Value) -> Vec<Value> {
     let budget = |key: &str, default: f64| match options.get(key) {
-        Some(Value::Number(n)) if n.as_f64().map_or(false, f64::is_finite) => n.as_f64().unwrap(),
+        Some(Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite) => n.as_f64().unwrap(),
         _ => default,
     };
     let max_candidates = budget("maxCandidates", 12.0);
@@ -2550,7 +2550,7 @@ fn routed_repeat_key(dom: &dyn Dom, el: ElId) -> String {
 fn base_candidate(dom: &dyn Dom, el: ElId, tag: &str, direct: &str, image_only: bool) -> Option<Value> {
     let bg_color = super::background::read_own_background_color(dom, el);
     let is_styled_button = (tag == "a" || tag == "button")
-        && bg_color.map_or(false, |c| c.a.map_or(false, |a| a > 0.5));
+        && bg_color.is_some_and(|c| c.a.is_some_and(|a| a > 0.5));
     if SAFE_TAGS.contains(&tag) && !is_styled_button {
         return None;
     }
@@ -3047,7 +3047,7 @@ fn candidate_value(dom: &dyn Dom, el: ElId, tag: &str, direct: &str, rect: &Rect
         "height": math_max(1.0, (rect.height + 4.0).ceil()),
     });
     let prefer_rendered = text_color.is_none()
-        || text_color.map_or(false, |c| c.a.unwrap_or(f64::NAN) < 0.99)
+        || text_color.is_some_and(|c| c.a.unwrap_or(f64::NAN) < 0.99)
         || reasons.iter().any(|r| {
             matches!(
                 r.as_str(),
@@ -4168,7 +4168,7 @@ pub fn sample_is_opaque(sample: &Value) -> bool {
     }
     match color.get("a") {
         None | Some(Value::Null) => true,
-        Some(Value::Number(n)) => n.as_f64().map_or(false, |a| a >= 0.95),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|a| a >= 0.95),
         // JS `>=` on a non-number coerces; a non-numeric alpha never occurs.
         Some(_) => false,
     }
@@ -6084,7 +6084,7 @@ mod tests {
         d.set_style(body, "backgroundColor", "rgb(255, 255, 255)");
         let wrap = d.add(Some(body), "div");
         d.set_rect(wrap, 135.0, 224.0, 1009.0, 221.0);
-        let mut copy = |d: &mut FakeDom, color: &str, styles: &[(&str, &str)]| {
+        let copy = |d: &mut FakeDom, color: &str, styles: &[(&str, &str)]| {
             let h1 = d.add(Some(wrap), "h1");
             d.set_rect(h1, 135.0, 224.0, 1009.0, 221.0);
             d.set_styles(h1, &[("position", "relative"), ("opacity", "1")]);

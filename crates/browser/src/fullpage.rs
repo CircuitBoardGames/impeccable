@@ -1202,9 +1202,9 @@ fn decode_png(png_base64: &str) -> Option<RgbImage> {
     let data = &buf[..info.buffer_size()];
     let rgb: Vec<u8> = match samples {
         3 => data.to_vec(),
-        4 => data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
+        4 => data.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(),
         1 => data.iter().flat_map(|&g| [g, g, g]).collect(),
-        2 => data.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0]]).collect(),
+        2 => data.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0]]).collect(),
         _ => return None,
     };
     if rgb.len() != pixels * 3 {

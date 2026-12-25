@@ -1644,14 +1644,14 @@ fn is_light_surface(surface: &crate::color::Rgba) -> bool {
 fn dark_claim_stands(root_dark: Option<bool>, surfaces: &[Option<crate::color::Rgba>]) -> bool {
     if surfaces
         .iter()
-        .any(|s| s.as_ref().map_or(false, |c| !is_light_surface(c)))
+        .any(|s| s.as_ref().is_some_and(|c| !is_light_surface(c)))
     {
         return true;
     }
     if surfaces.is_empty() {
         return root_dark != Some(false);
     }
-    !surfaces.iter().all(|s| s.as_ref().map_or(false, is_light_surface))
+    !surfaces.iter().all(|s| s.as_ref().is_some_and(is_light_surface))
 }
 
 /// The page-level forms of gradient-text, bounce-easing, dark-glow,
@@ -2069,12 +2069,12 @@ fn elements_casting_glow(dom: &dyn Dom, prop: &str, hex: &str) -> Vec<ElId> {
             let value = dom.style(el, computed);
             value != "none"
                 && crate::js_ext_a::split_commas_outside_parens(&value).into_iter().any(|layer| {
-                    crate::checks::rules::find_shadow_color(layer).map_or(false, |info| {
+                    crate::checks::rules::find_shadow_color(layer).is_some_and(|info| {
                         let blur = crate::checks::rules::extract_shadow_lengths(layer, Some((info.start, info.end)))
                             .get(2)
                             .copied();
                         blur.is_some_and(|b| b > 4.0)
-                            && info.color.map_or(false, |c| crate::color::color_to_hex(Some(&c)) == hex)
+                            && info.color.is_some_and(|c| crate::color::color_to_hex(Some(&c)) == hex)
                     })
                 })
         })
@@ -2251,10 +2251,10 @@ fn pseudo_parts_carry_content(dom: &dyn Dom, selector: &str, elements: &[ElId]) 
 /// read or look at: a string that is not empty, an image (`content: url()`
 /// is not empty either), or a `url()` background.
 fn pseudo_carries_content(dom: &dyn Dom, el: ElId, which: &str) -> bool {
-    dom.pseudo_style(el, which, "content").map_or(false, |c| {
+    dom.pseudo_style(el, which, "content").is_some_and(|c| {
         let c = crate::js::trim(&c).to_string();
         !(c.is_empty() || c == "none" || c == "normal" || c == "\"\"" || c == "''")
-            || dom.pseudo_style(el, which, "backgroundImage").map_or(false, |b| b.contains("url("))
+            || dom.pseudo_style(el, which, "backgroundImage").is_some_and(|b| b.contains("url("))
     })
 }
 
@@ -4955,7 +4955,7 @@ mod page_level_form_tests {
     fn size_findings_defer_to_a_low_contrast_finding_under_1_25() {
         let run = |ratio: &str| {
             let mut findings = vec![
-                BrowserFinding::new("low-contrast", &format!("{ratio}:1 (need 4.5:1) — text #eeeeee on #f8f8f8")),
+                BrowserFinding::new("low-contrast", format!("{ratio}:1 (need 4.5:1) — text #eeeeee on #f8f8f8")),
                 BrowserFinding::new("undersized-ui-text", "10px functional text \"bwhkg\" (below 11px floor)"),
                 BrowserFinding::new("tiny-text", "10px body text"),
             ];
@@ -5309,7 +5309,7 @@ mod page_level_form_tests {
     fn dark_page_is_read_off_the_painted_root() {
         // A glow in a keyframe step names no rule, so only the page decides.
         let style = ".player{background-color:#000}@keyframes lift{50%{box-shadow:0 8px 24px rgba(99,102,241,.6)}}";
-        let on_dark = vec![(0, "Colored box-shadow glow (#6366f1) on dark page".to_string())];
+        let on_dark = [(0, "Colored box-shadow glow (#6366f1) on dark page".to_string())];
         let with_body = |body: ElId| -> Vec<(ElId, String)> {
             on_dark.iter().map(|(_, s)| (body, s.clone())).collect()
         };

@@ -199,7 +199,7 @@ fn walk_surface(dom: &dyn Dom, el: ElId, q: &Query<'_>) -> TextSurface {
 
         match bg {
             Some(b) if alpha_gt(&b, q.min_fill_alpha) => {
-                if b.a.map_or(false, |a| a >= 0.99) {
+                if b.a.is_some_and(|a| a >= 0.99) {
                     // A gradient on the same box paints over its fill, so
                     // the fill is the surface only where the gradient lets
                     // it show.
@@ -607,7 +607,7 @@ fn gradient_stops_walk(dom: &dyn Dom, el: ElId, q: &Query<'_>) -> Option<Vec<Rgb
         let bg = read_cascade_background_color(dom, cur);
         if let Some(b) = bg {
             if alpha_gt(&b, q.min_fill_alpha) {
-                if b.a.map_or(false, |a| a >= 0.99) {
+                if b.a.is_some_and(|a| a >= 0.99) {
                     return None;
                 }
                 overlays.push((cur, b));

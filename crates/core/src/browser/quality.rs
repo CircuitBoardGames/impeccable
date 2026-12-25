@@ -3428,7 +3428,7 @@ fn widest_past_edge(dom: &dyn Dom, side: Side, vw: f64, limit: f64) -> Option<(E
         let r = dom.rect(el);
         if display != "contents" && r.all_finite() && (r.width > 0.0 || r.height > 0.0) {
             let d = side.past(r.left, r.right, vw);
-            if d >= 1.0 && d <= limit && best.map_or(true, |(_, b)| d > b + 0.5) {
+            if d >= 1.0 && d <= limit && best.is_none_or(|(_, b)| d > b + 0.5) {
                 best = Some((el, d));
             }
         }
@@ -3478,14 +3478,14 @@ fn widest_holding_text(dom: &dyn Dom, past: &[(ElId, Side, f64)], side: Side, vw
                     && (other - d).abs() > TRACK_MIN_ASYMMETRY_PX
                     && super::text_geometry::holds_row(dom, c)
                     && (translates_x(dom, c) || dom.parent(c).is_some_and(|p| translates_x(dom, p)));
-                if d >= 1.0 && !track && chain.map_or(true, |(_, b)| d + 0.5 >= b) {
+                if d >= 1.0 && !track && chain.is_none_or(|(_, b)| d + 0.5 >= b) {
                     chain = Some((c, d));
                 }
             }
             cur = dom.parent(c);
         }
         if let Some((c, d)) = chain {
-            if best.map_or(true, |(_, b)| d > b + 0.5) {
+            if best.is_none_or(|(_, b)| d > b + 0.5) {
                 best = Some((c, d));
             }
         }
@@ -3688,7 +3688,7 @@ pub fn check_page_overflow_dom(dom: &dyn Dom) -> Vec<BrowserFinding> {
     let root_scroll = dom.document_element().and_then(|root| {
         let (scroll, client) = (dom.scroll_width(root), dom.client_width(root));
         let client = if client.is_finite() && client > 0.0 { client } else { vw };
-        scroll.is_finite().then(|| scroll - client)
+        scroll.is_finite().then_some(scroll - client)
     });
     let cut_off = viewport_clips_x(dom)
         || side != scroll_side(dom)

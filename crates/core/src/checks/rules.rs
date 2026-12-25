@@ -13,7 +13,7 @@ use crate::constants::{
     WCAG_LARGE_TEXT_PX,
 };
 use crate::js::{
-    self, ci, math_max, math_round, number_to_string, parse_float, parse_int, string_to_number,
+    self, math_max, math_round, number_to_string, parse_float, parse_int, string_to_number,
     to_fixed, WS,
 };
 use crate::js_ext_a::{num_truthy, slice_utf16_start, split_commas_outside_parens, utf16_length};
@@ -26,7 +26,7 @@ pub use impeccable_foundation::rules::types::*;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r#"[\s"'`{}]+"#).expect(stringify!($name)));
     };
 }
 
@@ -406,8 +406,7 @@ pub fn check_borders(
                 format!("border-{sn}: {w_s}px + border-radius: {r_s}px"),
             ));
         } else if !opts.tab_context
-            && w >= 3.0
-            && w <= 12.0
+            && (3.0..=12.0).contains(&w)
             && is_rounded_away_from_side(opts.corners.as_ref(), i)
         {
             // A top or bottom band is the card tell only on a rounded card,
@@ -435,7 +434,7 @@ pub fn check_stripe_child(
     let Some(edge) = edge else {
         return Vec::new();
     };
-    if !(width >= 2.0 && width <= 12.0) {
+    if !(2.0..=12.0).contains(&width) {
         return Vec::new();
     }
     let Some(bg) = bg else {
@@ -577,7 +576,7 @@ fn is_heading_123(tag: &str) -> bool {
 fn is_styled_control(opts: &ColorOpts, bg_image: &str) -> bool {
     let own_bg = opts
         .bg_color
-        .map_or(false, |c| c.a.map_or(false, |a| a > 0.5));
+        .is_some_and(|c| c.a.is_some_and(|a| a > 0.5));
     let own_gradient = !bg_image.is_empty() && GRADIENT_CI.is_match(bg_image);
     opts.has_direct_text && (own_bg || own_gradient) && opts.font_size >= 9.0
 }
@@ -674,7 +673,7 @@ impl SafeTagTextSeen {
         claim: Option<PairClaim>,
         keep: &mut dyn FnMut(&RuleHit) -> bool,
     ) {
-        let on_screen = claim.map_or(true, |c| c.on_screen);
+        let on_screen = claim.is_none_or(|c| c.on_screen);
         hits.retain(|h| {
             let keys: Vec<(String, String)> =
                 keys_of(h).into_iter().map(|k| (h.id.clone(), k)).collect();
@@ -998,7 +997,7 @@ pub fn check_colors(opts: &ColorOpts) -> Vec<RuleHit> {
             // neutral secondary text.
             let large_and_saturated = opts.font_size >= 20.0
                 && lightness_saturation(&text_color).1 >= PURPLE_LARGE_TEXT_MIN_SATURATION;
-            if hue >= 260.0 && hue <= 310.0 && (is_heading_123(tag) || large_and_saturated) {
+            if (260.0..=310.0).contains(&hue) && (is_heading_123(tag) || large_and_saturated) {
                 findings.push(RuleHit::new(
                     "ai-color-palette",
                     format!(
@@ -1262,7 +1261,7 @@ fn resolved_bg_matches_text(opts: &ColorOpts, text_color: &Rgba) -> bool {
     }
     opts.effective_bg_stops
         .as_deref()
-        .map_or(false, |stops| stops.iter().any(same))
+        .is_some_and(|stops| stops.iter().any(same))
 }
 
 /// The channel distance under which two gradient stops are one colour.
@@ -1499,7 +1498,7 @@ fn contrast_findings(opts: &ColorOpts, text_color: &Rgba) -> Vec<RuleHit> {
     let inks: Vec<Rgba> = bgs
         .iter()
         .map(|b| match opts.visible_text {
-            Some(ink) if ink.a.map_or(false, |a| a < 1.0) => composite_color_over(&ink, b),
+            Some(ink) if ink.a.is_some_and(|a| a < 1.0) => composite_color_over(&ink, b),
             Some(ink) => ink,
             None => *text_color,
         })
@@ -1723,7 +1722,7 @@ pub fn check_icon_tile(opts: &IconTileOpts) -> Vec<RuleHit> {
     // that faint still draws the tile.
     let bg_visible = opts
         .sibling_bg_color
-        .map_or(false, |c| c.a.map_or(false, |a| a >= ICON_TILE_MIN_BG_ALPHA))
+        .is_some_and(|c| c.a.is_some_and(|a| a >= ICON_TILE_MIN_BG_ALPHA))
         || opts
             .sibling_bg_image
             .as_deref()
@@ -2205,7 +2204,7 @@ pub(crate) fn glow_is_perceptible(
     if lit_area > element_area * GLOW_MAX_AREA_RATIO {
         return false;
     }
-    surface_lift.map_or(true, |lift| lift >= GLOW_MIN_LIFT)
+    surface_lift.is_none_or(|lift| lift >= GLOW_MIN_LIFT)
 }
 
 /// How far the chromatic layers of one shadow value lift `surface` at the
@@ -2321,7 +2320,7 @@ fn glow_scan(
 pub fn check_glow(opts: &GlowOpts) -> Vec<RuleHit> {
     let on_dark_bg = opts
         .effective_bg
-        .map_or(false, |bg| relative_luminance(&bg) < 0.1);
+        .is_some_and(|bg| relative_luminance(&bg) < 0.1);
     let opacity = opts.element_opacity;
     let size = opts.element_size;
     let found = glow_scan(

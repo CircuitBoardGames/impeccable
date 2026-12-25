@@ -302,7 +302,7 @@ pub(crate) fn gradient_layers_are_dot_texture(dom: &dyn Dom, node: ElId, image: 
     let mut ink = 0.0;
     for (i, layer) in layers.iter().enumerate() {
         let lower = js::to_lower_case(layer);
-        let repeats = !shorthand.get(i).map_or(false, |s| s.contains("no-repeat"));
+        let repeats = !shorthand.get(i).is_some_and(|s| s.contains("no-repeat"));
         let Some((w, h)) = explicit_cell(sizes[i % sizes.len()].as_str()) else {
             return false;
         };
@@ -413,7 +413,7 @@ fn background_images(dom: &dyn Dom, node: ElId, image: &str) -> Images {
         } else {
             sizes[i % sizes.len()].as_str()
         };
-        let repeats = !shorthand.get(i).map_or(false, |s| s.contains("no-repeat"));
+        let repeats = !shorthand.get(i).is_some_and(|s| s.contains("no-repeat"));
         if lower.contains("url(") {
             match drawn_tile(layer, size) {
                 Some((w, h)) if repeats && w <= TEXTURE_MAX_TILE_PX && h <= TEXTURE_MAX_TILE_PX => {}
@@ -430,7 +430,7 @@ fn background_images(dom: &dyn Dom, node: ElId, image: &str) -> Images {
         } else if lower.contains("gradient(") {
             let small_cell = repeats
                 && explicit_cell(size)
-                    .map_or(false, |(w, h)| w <= TEXTURE_MAX_CELL_PX && h <= TEXTURE_MAX_CELL_PX);
+                    .is_some_and(|(w, h)| w <= TEXTURE_MAX_CELL_PX && h <= TEXTURE_MAX_CELL_PX);
             if js::trim(&lower).starts_with("repeating-") || small_cell || gradient_is_decoration(&lower) {
                 continue;
             }
@@ -530,7 +530,7 @@ fn detached_paint(dom: &dyn Dom, node: ElId) -> Option<Paint> {
     }
     let fill = parse_rgb_or_any(&dom.style(node, "backgroundColor"))?;
     let alpha = fill.alpha_or_one() * opacity;
-    (alpha > FAINT_PAINT).then(|| Paint::Fill(Rgba { a: Some(alpha), ..fill }))
+    (alpha > FAINT_PAINT).then_some(Paint::Fill(Rgba { a: Some(alpha), ..fill }))
 }
 
 /// Whether paint laid over the named surface moves it by more than one
@@ -699,13 +699,13 @@ fn at_point(
     }
     // The walk found no surface of its own and fell back to the document, so
     // paint under the text is better evidence than the ground it named.
-    let on_ground = host.map_or(true, |h| is_document_surface(dom, h));
+    let on_ground = host.is_none_or(|h| is_document_surface(dom, h));
     let last = stack.iter().rposition(|&n| in_text(n)).unwrap_or(first);
     for &node in &stack[last + 1..] {
         // The host can sit inside a shadow tree (a component's own fill), and
         // a stack names only the shadow host, so containment is read through
         // the flat tree.
-        if host.map_or(false, |h| flat_contains(dom, node, h)) || is_document_surface(dom, node) {
+        if host.is_some_and(|h| flat_contains(dom, node, h)) || is_document_surface(dom, node) {
             return AtPoint::Consistent;
         }
         if in_text(node) || dom.contains(node, el) {

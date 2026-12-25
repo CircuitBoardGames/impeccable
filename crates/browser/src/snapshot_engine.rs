@@ -674,8 +674,8 @@ pub fn analyze_visual_contrast(
             }
         }
         let mut result = analyze_candidate(page, base, candidate)?;
-        if scroll_offscreen && visual::needs_scroll_retry(&result) {
-            if scroll_into_view(page, candidate)? {
+        if scroll_offscreen && visual::needs_scroll_retry(&result)
+            && scroll_into_view(page, candidate)? {
                 retried = true;
                 wait_for_paint(page)?;
                 // Only geometry changed (the page scrolled); patch it onto the
@@ -683,7 +683,6 @@ pub fn analyze_visual_contrast(
                 let scrolled = recapture_geometry(page, base)?;
                 result = analyze_candidate(page, &scrolled, candidate)?;
             }
-        }
         results.push(result);
     }
     if scroll_offscreen {

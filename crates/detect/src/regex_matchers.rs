@@ -19,7 +19,7 @@ use impeccable_core::js_ext_a::{advance_utf16, slice_utf16_start, utf16_index, u
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::util::{line_of_offset, re, ANY, B, D, W, WS, WS_CHARS};
+use crate::util::{line_of_offset, re, B, WS};
 
 /// A regex match handed to a matcher's `test` / `fmt`: the whole match and
 /// its capture groups (JS `m[0]`, `m[1]`, ...; `None` where a group did not
@@ -755,7 +755,7 @@ fn in_style_attribute(line: &str, index: usize) -> bool {
     }) || STYLE_OBJECT_ATTR_RE.find_iter(line).any(|m| {
         m.start() < index
             && balanced_braces(line, m.end() - 1)
-                .map_or(true, |object| index <= m.end() + object.len())
+                .is_none_or(|object| index <= m.end() + object.len())
     })
 }
 
@@ -1833,7 +1833,7 @@ pub fn names_image_source(name: &str) -> bool {
     let base = name.split('.').next().unwrap_or(name);
     is_source(base)
         || base
-            .rsplit_once(|c| c == ':' || c == '-')
+            .rsplit_once([':', '-'])
             .is_some_and(|(_, last)| is_source(last))
 }
 

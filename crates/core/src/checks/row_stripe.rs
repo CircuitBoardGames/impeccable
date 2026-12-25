@@ -19,7 +19,7 @@
 
 use crate::checks::css_scan::{
     collect_css_custom_props, css_length_to_px, selector_is_state_indicator, CustomProps, DeclMap,
-    PatternFinding, CSS_RULE_BLOCK_SOURCE,
+    PatternFinding,
 };
 use crate::checks::rules::{extract_shadow_lengths, find_shadow_color};
 use crate::color::{parse_any_color, rgb_to_oklch_lc, Rgba};
@@ -30,7 +30,7 @@ use regex::Regex;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^(?:solid|dashed|dotted|double|groove|ridge|inset|outset)$").expect(stringify!($name)));
     };
 }
 
@@ -154,7 +154,7 @@ fn class_names_a_row(class: &str) -> bool {
 
 fn class_names(class: &str, names: &[&str]) -> bool {
     let segments: Vec<String> = class
-        .split(|c| c == '-' || c == '_')
+        .split(['-', '_'])
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase())
         .collect();

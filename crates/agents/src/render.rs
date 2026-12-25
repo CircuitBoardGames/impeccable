@@ -585,14 +585,14 @@ fn render_codex_features(
     let text = std::str::from_utf8(bytes).map_err(|_| invalid_toml("Codex TOML is not UTF-8"))?;
     let document = parse_codex_document(text)?;
     match feature_hooks(Some(&document))? {
-        Some(true) => return Ok(before.unwrap_or_default().to_vec()),
+        Some(true) => Ok(before.unwrap_or_default().to_vec()),
         Some(false) => {
             // An explicit off switch also silences the person's other hooks; never flip it for them.
-            return Err((
+            Err((
                 "hooks_disabled",
                 "Codex hooks are turned off (features.hooks = false); turn them on first".into(),
                 4,
-            ));
+            ))
         }
         None => match document.as_table().get("features") {
             Some(Item::Table(table)) => {
@@ -613,7 +613,7 @@ fn render_codex_features(
                 };
                 let mut output = text.to_owned();
                 output.insert_str(insertion, &format!("hooks = true{newline}"));
-                return Ok(output.into_bytes());
+                Ok(output.into_bytes())
             }
             Some(Item::Value(TomlValue::InlineTable(table))) => {
                 let span = table
@@ -625,7 +625,7 @@ fn render_codex_features(
                 } else {
                     ", hooks = true"
                 };
-                return Ok(splice(text, at..at, separator).into_bytes());
+                Ok(splice(text, at..at, separator).into_bytes())
             }
             None => {
                 let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -634,12 +634,12 @@ fn render_codex_features(
                 } else {
                     &format!("{newline}{newline}")
                 };
-                return Ok(
+                Ok(
                     format!("{text}{separator}[features]{newline}hooks = true{newline}")
                         .into_bytes(),
-                );
+                )
             }
-            Some(_) => return Err(invalid_toml("features must be a table or inline table")),
+            Some(_) => Err(invalid_toml("features must be a table or inline table")),
         },
     }
 }

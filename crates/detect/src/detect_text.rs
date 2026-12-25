@@ -11,7 +11,7 @@ use impeccable_core::checks::row_stripe::scan_css_text_for_row_stripe;
 use impeccable_core::checks::rules::DeclaredCorners;
 use impeccable_core::findings::{finding, Finding};
 use impeccable_core::inline_ignores::apply_inline_ignores;
-use impeccable_core::js::{self, ci, number_to_string, string_to_number};
+use impeccable_core::js::{self, number_to_string, string_to_number};
 use impeccable_core::page::is_full_page;
 use impeccable_core::rule_pack::RulePack;
 
@@ -24,7 +24,7 @@ use crate::regex_matchers::{
     ElementSource, MatchCtx, Scope, SourceText,
     REGEX_ANALYZERS, REGEX_MATCHERS, TEXT_CONTENT_ANALYZER_IDS,
 };
-use crate::util::{line_of_offset, re, ANY, B, D, W, WS, WS_CHARS};
+use crate::util::{line_of_offset, re};
 
 /// Options for `detect_text` (the JS `options` object).
 #[derive(Default)]
@@ -765,7 +765,7 @@ fn mask_js_literals(content: &str, jsx: bool) -> String {
     let mut out = String::with_capacity(content.len());
     for (ch, hidden) in chars.iter().zip(mask.hidden) {
         if hidden && !matches!(ch, '\n' | '\r') {
-            out.extend(std::iter::repeat(' ').take(ch.len_utf8()));
+            out.extend(std::iter::repeat_n(' ', ch.len_utf8()));
         } else {
             out.push(*ch);
         }
@@ -1533,7 +1533,7 @@ impl<'a> FileSheet<'a> {
                         if ch == '\n' {
                             out.push('\n');
                         } else {
-                            out.extend(std::iter::repeat(' ').take(ch.len_utf8()));
+                            out.extend(std::iter::repeat_n(' ', ch.len_utf8()));
                         }
                     }
                 };

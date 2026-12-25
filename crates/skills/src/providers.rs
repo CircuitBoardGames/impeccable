@@ -878,7 +878,7 @@ mod tests {
         let home = if cfg!(windows) { r"C:\Users\u" } else { "/home/u" };
         let sys = Sys { env: Env::new(), cwd: home.into(), home: home.into() };
 
-        assert_eq!(sys.user_provider_skills_dir(&home, ".omp"), jsp::join(&[&home, ".omp", "agent", "skills"]));
+        assert_eq!(sys.user_provider_skills_dir(home, ".omp"), jsp::join(&[home, ".omp", "agent", "skills"]));
         assert_eq!(sys.provider_skills_dir_candidates("/project", ".omp", Some(Scope::Project)), vec![jsp::join(&["/project", ".omp", "skills"])]);
 
     }

@@ -1337,7 +1337,7 @@ fn scan_loaded(
             let els = collected
                 .groups
                 .iter()
-                .flat_map(|g| std::iter::repeat(g.el).take(g.findings.len()));
+                .flat_map(|g| std::iter::repeat_n(g.el, g.findings.len()));
             for (r, el) in results.iter_mut().zip(els) {
                 r.scan_el = Some(el);
             }

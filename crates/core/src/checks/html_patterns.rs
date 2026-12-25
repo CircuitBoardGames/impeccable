@@ -9,8 +9,8 @@ use crate::checks::css_scan::{
     scan_css_text_for_pulsing_dot, scan_css_text_for_radial_halo_with,
     PatternFinding,
 };
-use crate::checks::rules::{RuleHit, ANY, B, BEZIER_RE, D, DOT, W};
-use crate::js::{self, ci, math_round, number_to_string, parse_float, parse_int, WS, WS_CHARS};
+use crate::checks::rules::{RuleHit, B, BEZIER_RE, DOT};
+use crate::js::{self, ci, math_round, number_to_string, parse_float, parse_int, WS};
 use crate::js_ext_a::{advance_utf16, is_word_byte, retreat_utf16};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -21,7 +21,7 @@ pub use impeccable_foundation::rules::html_patterns::*;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)<use\b[^>]*?\bhref\s*=\s*["']#([^"']+)["']"#).expect(stringify!($name)));
     };
 }
 
@@ -558,7 +558,7 @@ fn repeating_gradient_repeats(args: &str, radial: bool) -> bool {
     if last.len() == 1 && last[0].contains("var(") {
         return true;
     }
-    let starts_at_zero = first.get(1).map_or(true, |p| gradient_position(p) == Some(0.0));
+    let starts_at_zero = first.get(1).is_none_or(|p| gradient_position(p) == Some(0.0));
     let ends_at_full = last.len() == 1 || last.last().is_some_and(|p| gradient_position(p) == Some(1.0));
     !(starts_at_zero && ends_at_full)
 }

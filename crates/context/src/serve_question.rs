@@ -903,9 +903,8 @@ fn read_hand(qdir: &str, key: &str) -> Option<Map<String, Value>> {
 fn write_atomic(target: &str, text: &str) -> std::io::Result<()> {
     let temp = format!("{}.tmp-{}", target, std::process::id());
     std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, target).map_err(|e| {
+    std::fs::rename(&temp, target).inspect_err(|_e| {
         let _ = std::fs::remove_file(&temp);
-        e
     })
 }
 

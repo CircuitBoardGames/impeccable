@@ -700,7 +700,7 @@ fn inherits_scored_text_color(
         if !js::trim(&direct).is_empty() {
             return ancestor_scores_its_text(&c, &direct);
         }
-        if read_own_background_color(&c, c.style()).map_or(false, |b| a_gt(&b, 0.0)) {
+        if read_own_background_color(&c, c.style()).is_some_and(|b| a_gt(&b, 0.0)) {
             return false;
         }
         cur = c.parent_element();
@@ -737,7 +737,7 @@ fn text_clipped_by_an_ancestor(el: &StaticElement<'_>) -> bool {
         {
             return true;
         }
-        if read_own_background_color(&c, style).map_or(false, |b| b.alpha_or_one() >= 0.95) {
+        if read_own_background_color(&c, style).is_some_and(|b| b.alpha_or_one() >= 0.95) {
             return false;
         }
         cur = c.parent_element();
@@ -753,7 +753,7 @@ fn text_clipped_by_an_ancestor(el: &StaticElement<'_>) -> bool {
 fn background_is_icon(el: &StaticElement<'_>) -> bool {
     let image = sv(el.style(), "backgroundImage");
     !js::to_lower_case(image).contains("gradient")
-        && data_svg_intrinsic_size(image).map_or(false, |(w, h)| w <= ICON_MAX_PX && h <= ICON_MAX_PX)
+        && data_svg_intrinsic_size(image).is_some_and(|(w, h)| w <= ICON_MAX_PX && h <= ICON_MAX_PX)
 }
 
 /// The boxes whose background image is an icon beside this element's text:
@@ -947,13 +947,13 @@ pub fn check_element_stripe_child(el: &StaticElement<'_>, style: &StyleValues) -
         // Opposing insets stretch only an auto-height box. With a definite
         // height CSS drops the bottom constraint instead of stretching it.
         let height_stretches = height_raw == "100%"
-            || (auto_height && static_edge_hugs(&inset[0]) && static_edge_hugs(&inset[2]));
+            || (auto_height && static_edge_hugs(inset[0]) && static_edge_hugs(inset[2]));
         if !height_stretches {
             return Vec::new();
         }
-        if static_edge_hugs(&inset[3]) {
+        if static_edge_hugs(inset[3]) {
             Some("left")
-        } else if static_edge_hugs(&inset[1]) {
+        } else if static_edge_hugs(inset[1]) {
             Some("right")
         } else {
             None
@@ -1007,7 +1007,7 @@ pub fn check_element_stripe_child(el: &StaticElement<'_>, style: &StyleValues) -
         }
     }
     let bg_raw = sv(style, "backgroundColor");
-    let bg = parse_rgb(Some(&bg_raw)).or_else(|| parse_any_color(Some(&bg_raw)));
+    let bg = parse_rgb(Some(bg_raw)).or_else(|| parse_any_color(Some(bg_raw)));
     check_stripe_child(&class_selector(el), width, edge, bg)
 }
 
@@ -1399,7 +1399,7 @@ pub fn check_element_italic_serif(
                 || matches!(sv(s, "visibility"), "hidden" | "collapse")
                 || sv(s, "contentVisibility") == "hidden"
                 || sv_opt(s, "opacity").is_some_and(|v| parse_float(v) <= 0.01)
-                || parent.get_attribute("aria-hidden").as_deref() == Some("true")
+                || parent.get_attribute("aria-hidden") == Some("true")
                 || parent.get_attribute("hidden").is_some()
             {
                 hidden = true;
@@ -1616,7 +1616,7 @@ fn gpt_border_shadow_paints_at_rest(el: &StaticElement<'_>) -> bool {
     let mut hidden = false;
     let mut out_of_flow = false;
     let mut depth = 0usize;
-    let mut current = Some(el.clone());
+    let mut current = Some(*el);
     while let Some(node) = current {
         if node.get_attribute("hidden").is_some() {
             return false;

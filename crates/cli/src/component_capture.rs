@@ -30,7 +30,7 @@ fn material(png: &[u8], format: &str) -> Result<Value, String> {
     let (image, source_format) = impeccable_comp::png_io::decode_review_image(png)?;
     let format = if format == "Captured HTML / CSS / SVG" { format } else { source_format };
     Ok(
-        json!({"format":format,"width":image.width,"height":image.height,"alpha":if image.data.chunks_exact(4).any(|p|p[3]<255){"transparent"}else{"opaque"}}),
+        json!({"format":format,"width":image.width,"height":image.height,"alpha":if image.data.as_chunks::<4>().0.iter().any(|p|p[3]<255){"transparent"}else{"opaque"}}),
     )
 }
 // Region capture must not resize Chromium's surface: clipped CDP captures can
