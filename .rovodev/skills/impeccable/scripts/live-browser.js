@@ -1043,7 +1043,9 @@
       tagName: el.tagName.toLowerCase(), id: el.id || null,
       classes: [...el.classList],
       anchor, anchorMatches,
-      textContent: (clone.textContent || '').slice(0, 500),
+      // Its indentation goes before it is cut: deep, that was all that was left of it (impeccable#100). The line ends stay, as a
+      // copy edit finds its context by the lines.
+      textContent: (clone.textContent || '').slice(0, 20000).replace(/[^\S\n]+/g, ' ').replace(/ ?\n\s*/g, '\n').trim().slice(0, 500),
       outerHTML: (clone.outerHTML || '').slice(0, 10000),
       computedStyles: {
         'font-family': cs.fontFamily, 'font-size': cs.fontSize,
@@ -3818,7 +3820,9 @@
       classes: el.classList ? [...el.classList].filter((cls) => cls.indexOf('impeccable-') !== 0) : [],
       originalText,
       newText,
-      textContent: (clone.textContent || '').slice(0, 500),
+      // Its indentation goes before it is cut: deep, that was all that was left of it (impeccable#100). The line ends stay, as a
+      // copy edit finds its context by the lines.
+      textContent: (clone.textContent || '').slice(0, 20000).replace(/[^\S\n]+/g, ' ').replace(/ ?\n\s*/g, '\n').trim().slice(0, 500),
       outerHTML: (clone.outerHTML || '').slice(0, 3000) || null,
     };
   }
@@ -4448,6 +4452,12 @@
       } else {
         showToast('Discarded ' + count + ' edit' + (count === 1 ? '' : 's'), 2500);
       }
+      const left = notRolledBackText(result)
+        || (result.unreadApply ? 'An earlier Apply was cut short and is not undone: see ' + result.unreadApply.file : '');
+      if (left) {
+        console.warn('[impeccable] discard:', result);
+        showToast('Discarded ' + count + ' copy edit' + (count === 1 ? '' : 's') + '. ' + left, 12000);
+      }
     } catch (err) {
       console.error('[impeccable] discard failed:', err);
       showToast('Discard failed - see console', 4000);
@@ -4478,12 +4488,45 @@
         'http://localhost:' + PORT + '/manual-edit-commit?token=' + encodeURIComponent(TOKEN) + '&pageUrl=' + encodeURIComponent(location.pathname) + '&async=1&repair=1',
         { method: 'POST', keepalive: true },
       );
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        if (endManualApplyDecision(await res.json().catch(() => ({})), count)) return;
+        throw new Error('HTTP ' + res.status);
+      }
     } catch (err) {
       console.error('[impeccable] repair retry failed:', err);
       showToast('Repair retry failed - see console', 4000);
       showManualApplyDecision({ remainingCount: count, repair: readStoredManualApplyState() });
     }
+  }
+
+  // Offers Apply and Discard again, in place of Keep fixing and Rollback.
+  function closeManualApplyDecision(count) {
+    setPendingApplyLoading(false);
+    updatePendingCounter(count);
+  }
+
+  // What a rollback could not write back, or '' if there is nothing.
+  function notRolledBackText(rollback) {
+    const files = (rollback?.rollbackFailures || []).map((failure) => failure.file).join(', ');
+    if (!files) return '';
+    return 'Not rolled back: ' + files + (rollback.keptIn ? '. What could be read of the text from before is in ' + rollback.keptIn : '');
+  }
+
+  // The server has nothing (more) to roll back or to repair: says so and closes the decision. False for any other error.
+  function endManualApplyDecision(answer, count) {
+    const kept = answer.rollback?.keptIn ? [answer.rollback.keptIn] : answer.keptApplies || [];
+    const moved = 'there is no copy from before this Apply in place' + (kept.length ? '. See ' + kept.join(', ') : '') + '. Check the source files.';
+    const text = {
+      manual_edit_rollback_incomplete: notRolledBackText(answer.rollback),
+      manual_edit_transaction_missing: 'Nothing was rolled back: ' + moved,
+      manual_edit_transaction_not_read: 'Nothing was rolled back: ' + answer.file + ' was not written on this machine. Check the source files.',
+      manual_edit_repair_transaction_missing: 'Cannot go on fixing: ' + moved,
+    }[answer.error];
+    if (!text) return false;
+    console.warn('[impeccable] manual Apply decision:', answer);
+    closeManualApplyDecision(numberOrNull(answer.remainingCount) ?? count);
+    showToast(text, 12000);
+    return true;
   }
 
   async function onPendingRollbackClick() {
@@ -4498,10 +4541,13 @@
           body: JSON.stringify({ token: TOKEN, pageUrl: location.pathname, action: 'rollback' }),
         },
       );
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        const count = parseInt(pendingPillEl?.dataset.count || '0', 10) || 0;
+        if (endManualApplyDecision(await res.json().catch(() => ({})), count)) return;
+        throw new Error('HTTP ' + res.status);
+      }
       const result = await res.json().catch(() => ({}));
-      setPendingApplyLoading(false);
-      updatePendingCounter(numberOrNull(result.remainingCount) || 0);
+      closeManualApplyDecision(numberOrNull(result.remainingCount) || 0);
       showToast('Rolled back source; edits are still staged.', 3500);
     } catch (err) {
       console.error('[impeccable] manual Apply rollback failed:', err);
@@ -4584,7 +4630,15 @@
       if (wasApplying) {
         const failedCount = numberOrNull(msg.failedCount) || 0;
         const appliedCount = numberOrNull(msg.appliedCount) || numberOrNull(msg.cleared) || 0;
-        if (failedCount > 0) {
+        const left = notRolledBackText(msg);
+        const staged = (msg.warnings || []).find((warning) => warning.reason === 'applied_edits_still_staged');
+        if (staged) console.warn('[impeccable] copy edits still staged:', msg);
+        if (failedCount > 0 || left) console.warn('[impeccable] copy edits failed:', msg);
+        if (left) {
+          showToast('Applied ' + appliedCount + ', ' + failedCount + ' failed. ' + left, 12000);
+        } else if (staged) {
+          showToast('Applied ' + appliedCount + ', ' + failedCount + ' failed. ' + staged.message, 12000);
+        } else if (failedCount > 0) {
           showToast('Applied ' + appliedCount + ', ' + failedCount + ' failed - see console', 5000);
         } else if (appliedCount > 0) {
           showToast('Applied ' + appliedCount + ' edit' + (appliedCount === 1 ? '' : 's'), 2500);
@@ -4594,6 +4648,10 @@
     }
 
     if (msg.type === 'manual_edit_commit_failed') {
+      if (pendingApplyInFlight) {
+        console.error('[impeccable] apply failed:', msg);
+        showToast('Apply failed' + (msg.message ? ': ' + msg.message : ' - see console'), 12000);
+      }
       setPendingApplyLoading(false);
       fetchPendingCount();
       return;
@@ -7995,8 +8053,13 @@
             break;
           }
           // A stored-but-not-current checkpoint naming the errored session
-          // (the error raced a reload) must not resurrect either.
-          if (msg.id && loadSession()?.id === msg.id) clearSession();
+          // (the error raced a reload) must not resurrect either. An error for
+          // any other session is not about this page's bar: on every connect
+          // the server names each session it could not restore.
+          if (msg.id) {
+            if (loadSession()?.id !== msg.id) break;
+            clearSession();
+          }
           hideBar();
           renderEditBadge('hidden');
           setLiveState('PICKING');
@@ -9512,11 +9575,16 @@ void main() {
         awaitingAcceptResult = { id: acceptedSessionId };
         scheduleAcceptCleanup(pending);
       })
-      .catch(() => {
+      .catch((err) => {
         if (pendingAcceptedSession?.id === acceptedSessionId) pendingAcceptedSession = null;
         setLiveState('CYCLING');
         hideShaderOverlay();
         showOrUpdateCyclingBar();
+        // The same accept would be refused again (impeccable#42).
+        if (err?.message?.startsWith('accept: paramValues')) {
+          showToast('A knob of this variant has a value that cannot go into the source. Ask your agent to change it, or accept another variant.', 12000);
+          return;
+        }
         showToast('Could not confirm accept with the live server. Session kept for recovery; try Accept again.', 5000);
       });
   }
