@@ -83,6 +83,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::rc::Rc;
 
 /// The cascade metadata carried by a specified declaration
 /// (`{ important, specificity, order, inline }`).
@@ -240,6 +241,10 @@ impl<K: Hash + Eq> SpecifiedStore<K> {
     pub fn get_mut(&mut self, node: &K) -> Option<&mut IndexMap<String, SpecifiedDecl>> {
         self.map.get_mut(node)
     }
+    /// The map of `node`, made if there is none.
+    pub(crate) fn of(&mut self, node: K) -> &mut IndexMap<String, SpecifiedDecl> {
+        self.map.entry(node).or_default()
+    }
     pub fn contains(&self, node: &K) -> bool {
         self.map.contains_key(node)
     }
@@ -254,9 +259,6 @@ impl<K: Hash + Eq> SpecifiedStore<K> {
     }
 }
 
-/// Layout properties the stripe-child static adapter needs that are not in
-/// the frozen `expandStaticDeclaration` allowlist. Applied here so the
-/// recorded vectors stay byte-equal.
 /// The alignment values in a `place-*` shorthand, one per axis. An overflow
 /// keyword (`safe`, `unsafe`) belongs to the position after it and a
 /// `first`/`last` to the `baseline` after it, so `safe center` is one value
@@ -301,6 +303,9 @@ mod place_alignment_tests {
     }
 }
 
+/// Layout properties the stripe-child static adapter needs that are not in
+/// the frozen `expandStaticDeclaration` allowlist. Applied here so the
+/// recorded vectors stay byte-equal.
 fn extra_specified_expansions(prop: &str, value: &str) -> Vec<Expanded> {
     let p = js::to_lower_case(prop);
     let v = js::trim(value);
@@ -388,6 +393,29 @@ fn extra_specified_expansions(prop: &str, value: &str) -> Vec<Expanded> {
     }
 }
 
+/// The longhands of a declaration, with those that the engine's own checks read beside them.
+fn expand_declaration(prop: &str, value: &str) -> Vec<Expanded> {
+    let mut expanded = expand_static_declaration(prop, value);
+    expanded.extend(expand_border_radius_corners(prop, value));
+    expanded.extend(internal_border_style_expansion(prop, value));
+    expanded.extend(extra_specified_expansions(prop, value));
+    expanded
+}
+
+/// What the declarations of a rule come to, each longhand once with the value that wins in the rule.
+pub(crate) fn expand_rule(declarations: &[RuleDecl]) -> Vec<(String, String, bool)> {
+    let mut winners: IndexMap<String, (String, bool)> = IndexMap::new();
+    for decl in declarations {
+        for (prop, value) in expand_declaration(&decl.prop, &decl.value) {
+            match winners.get(&prop) {
+                Some((_, true)) if !decl.important => {}
+                _ => { winners.insert(prop, (value, decl.important)); }
+            }
+        }
+    }
+    winners.into_iter().map(|(prop, (value, important))| (prop, value, important)).collect()
+}
+
 /// JS: css-cascade.mjs#applyStaticDeclaration(specified, node, prop, value, meta)
 pub fn apply_static_declaration<K: Hash + Eq>(
     specified: &mut SpecifiedStore<K>,
@@ -397,21 +425,30 @@ pub fn apply_static_declaration<K: Hash + Eq>(
     meta: &DeclMeta,
 ) {
     let map = specified.map.entry(node).or_default();
-    let mut expanded = expand_static_declaration(prop, value);
-    expanded.extend(expand_border_radius_corners(prop, value));
-    expanded.extend(internal_border_style_expansion(prop, value));
-    expanded.extend(extra_specified_expansions(prop, value));
-    for (expanded_prop, expanded_value) in expanded {
-        let existing = map.get(&expanded_prop).map(|d| &d.meta);
-        if compare_static_priority(existing, meta) {
-            let next = SpecifiedDecl {
-                meta: meta.clone(),
-                prop: expanded_prop.clone(),
-                value: expanded_value,
-            };
-            map.insert(expanded_prop, next);
-        }
+    for (expanded_prop, expanded_value) in expand_declaration(prop, value) {
+        apply_longhand(map, &expanded_prop, &expanded_value, meta);
     }
+}
+
+/// What a value takes: its place in the two maps of its element, `specified` and the computed or the custom ones, and its text in both.
+pub(crate) fn value_cost(prop: &str, value: &str) -> usize {
+    500 + 2 * (prop.len() + value.len())
+}
+
+/// The bytes by which `map` grows with this value, or `None` if another one wins.
+pub(crate) fn growth(map: Option<&IndexMap<String, SpecifiedDecl>>, prop: &str, value: &str, meta: &DeclMeta) -> Option<i64> {
+    let there = map.and_then(|map| map.get(prop));
+    let old = there.map_or(0, |decl| value_cost(prop, &decl.value));
+    compare_static_priority(there.map(|decl| &decl.meta), meta).then(|| value_cost(prop, value) as i64 - old as i64)
+}
+
+/// Sets the value if it wins, and returns the bytes by which `map` has grown.
+pub(crate) fn apply_longhand(map: &mut IndexMap<String, SpecifiedDecl>, prop: &str, value: &str, meta: &DeclMeta) -> i64 {
+    let grown = growth(Some(map), prop, value, meta);
+    if grown.is_some() {
+        map.insert(prop.to_string(), SpecifiedDecl { meta: meta.clone(), prop: prop.to_string(), value: value.to_string() });
+    }
+    grown.unwrap_or(0)
 }
 
 /// The corner longhands a `border-radius` shorthand sets, entered into the
@@ -518,7 +555,8 @@ pub struct RuleDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssRule {
     pub selector: String,
-    pub declarations: Vec<RuleDecl>,
+    /// One for all selectors of a rule: a list of them could else take the square of the file (impeccable#160).
+    pub declarations: Rc<[RuleDecl]>,
     pub specificity: [u32; 3],
     pub order: i64,
     pub is_hover: bool,
@@ -621,6 +659,7 @@ fn walk_list(list: &[Node], at_rule_stack: &[String], rules: &mut Vec<CssRule>, 
                         }
                     }
                 }
+                let declarations: Rc<[RuleDecl]> = declarations.into();
                 for selector in super::values::split_css_list(selector_text) {
                     if selector.is_empty() {
                         continue;

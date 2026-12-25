@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
- * Kills the live servers of one test process once that process is gone.
+ * Kills what one test process started, its live servers and dev servers, once that
+ * process is gone.
  *
  * In-process cleanup (an `after()` hook, a `process.on('exit')` handler) cannot
  * run when the process is `SIGKILL`ed, and that is exactly the case that left
  * 197 orphaned servers on a laptop. So the last line of defence lives outside
  * the process: this reaper is spawned detached, holding the write end of a pipe
  * on its stdin. When its parent dies, for any reason at all, the pipe closes,
- * the reaper wakes on EOF, and it kills every live server carrying the parent's
+ * the reaper wakes on EOF, and it kills every process carrying the parent's
  * process marker.
  *
- * Scope is the marker, never a name or a port: only servers this exact test
+ * Scope is the marker, never a name or a port: only what this exact test
  * process started are matched.
  *
  *   node scripts/lib/test-orphan-reaper.mjs <procId> [maxLifetimeMs]
@@ -35,7 +36,7 @@ function sweepAndExit(code = 0) {
   if (done) return;
   done = true;
   try {
-    const leaked = findLiveServers({ procId });
+    const leaked = findLiveServers({ procId, anyCommand: true });
     if (leaked.length) killLiveServers(leaked);
   } catch { /* nothing useful to report: no one is reading our output */ }
   process.exit(code);

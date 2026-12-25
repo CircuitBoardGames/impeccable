@@ -1,10 +1,10 @@
 //! JS: context-signals.mjs -> `impeccable signals` (alias: context-signals)
 
 use crate::context::{extract_platform, load_context};
-use crate::critique_storage::{js_number, read_latest_snapshot_across_targets};
+use crate::critique_storage::{critique_links, js_number, read_latest_snapshot_across_targets};
 use crate::jsp;
 use crate::target_args::TargetOptions;
-use crate::util::{exists, js_num, js_trim, json_pretty, opt_string, Env};
+use crate::util::{exists, homedir, js_num, js_trim, json_pretty, opt_string, Env};
 use impeccable_common::Io;
 use serde_json::{Map, Value};
 use std::process::{Command, Stdio};
@@ -258,7 +258,7 @@ fn dev_server_signals() -> Value {
     open.sort();
     let mut m = Map::new();
     m.insert("running".into(), Value::Bool(!open.is_empty()));
-    m.insert("ports".into(), Value::Array(open.into_iter().map(|p| Value::from(p)).collect()));
+    m.insert("ports".into(), Value::Array(open.into_iter().map(Value::from).collect()));
     Value::Object(m)
 }
 
@@ -266,7 +266,7 @@ const SCANNABLE_EXT: [&str; 11] = [".html", ".htm", ".css", ".scss", ".jsx", ".t
 const SOURCE_DIRS: [&str; 5] = ["src", "app", "components", "pages", "public"];
 
 fn is_vendored_path(rel: &str) -> bool {
-    let segs: Vec<&str> = rel.split(|c| c == '/' || c == '\\').collect();
+    let segs: Vec<&str> = rel.split(['/', '\\']).collect();
     let dirs = &segs[..segs.len().saturating_sub(1)];
     dirs.iter().any(|seg| {
         (seg.starts_with('.') && *seg != ".vitepress" && *seg != ".vuepress" && *seg != ".storybook")
@@ -277,7 +277,14 @@ fn is_vendored_path(rel: &str) -> bool {
     })
 }
 
-fn scan_targets(cwd: &str, git: &Value) -> Value {
+/// Whether `name` exists in `cwd` and is not a link out of the project: these targets are picked by name, and nobody
+/// has looked at where they lead (impeccable#79).
+fn stays_inside(cwd: &str, name: &str, home: Option<&std::path::Path>) -> bool {
+    let path = jsp::join(&[cwd, name]);
+    impeccable_common::scan_path::found_path_stays_inside(cwd.as_ref(), path.as_ref(), home)
+}
+
+fn scan_targets(cwd: &str, git: &Value, home: Option<&std::path::Path>) -> Value {
     let is_repo = git.get("isRepo").and_then(|v| v.as_bool()).unwrap_or(false);
     let changed: Vec<String> = git
         .get("changedFiles")
@@ -290,7 +297,7 @@ fn scan_targets(cwd: &str, git: &Value) -> Value {
             .into_iter()
             .filter(|f| SCANNABLE_EXT.contains(&jsp::extname(f).to_lowercase().as_str()))
             .filter(|f| !is_vendored_path(f))
-            .filter(|f| exists(&jsp::join(&[cwd, f])))
+            .filter(|f| stays_inside(cwd, f, home))
             .collect();
         if !c.is_empty() {
             m.insert("targets".into(), Value::Array(c.into_iter().take(50).map(Value::String).collect()));
@@ -298,13 +305,13 @@ fn scan_targets(cwd: &str, git: &Value) -> Value {
             return Value::Object(m);
         }
     }
-    let dirs: Vec<&str> = SOURCE_DIRS.iter().copied().filter(|d| exists(&jsp::join(&[cwd, d]))).collect();
+    let dirs: Vec<&str> = SOURCE_DIRS.iter().copied().filter(|d| stays_inside(cwd, d, home)).collect();
     if !dirs.is_empty() {
         m.insert("targets".into(), Value::Array(dirs.into_iter().map(|d| Value::String(d.to_string())).collect()));
         m.insert("via".into(), Value::String("source-dir".into()));
         return Value::Object(m);
     }
-    if exists(&jsp::join(&[cwd, "index.html"])) {
+    if stays_inside(cwd, "index.html", home) {
         m.insert("targets".into(), Value::Array(vec![Value::String("index.html".into())]));
         m.insert("via".into(), Value::String("html".into()));
         return Value::Object(m);
@@ -329,10 +336,20 @@ pub fn gather_signals(cwd: &str, env: &Env) -> Value {
     setup.insert("designPath".into(), opt_string(&ctx.design_path));
     setup.insert("hasCode".into(), Value::Bool(has_code(cwd)));
     setup.insert("platform".into(), opt_string(&extract_platform(ctx.product.as_deref())));
+    if !ctx.links.is_empty() {
+        setup.insert("contextLinks".into(), serde_json::to_value(&ctx.links).unwrap());
+        setup.insert("contextLinksNote".into(), Value::String(crate::links::links_message(&ctx.links)));
+    }
     let mut critique = Map::new();
-    critique.insert("latest".into(), latest_critique(cwd, env));
+    let links = critique_links(&[".md".to_string()], cwd, env);
+    critique.insert("latest".into(), if links.is_empty() { latest_critique(cwd, env) } else { Value::Null });
+    if !links.is_empty() {
+        critique.insert("links".into(), serde_json::to_value(&links).unwrap());
+        critique.insert("linksNote".into(), Value::String(crate::links::critique_links_message(&links)));
+    }
     let dev = dev_server_signals();
-    let scan = scan_targets(cwd, &git);
+    let home = std::fs::canonicalize(homedir(env)).ok();
+    let scan = scan_targets(cwd, &git, home.as_deref());
     let mut m = Map::new();
     m.insert("setup".into(), Value::Object(setup));
     m.insert("critique".into(), Value::Object(critique));

@@ -2,14 +2,14 @@
 //! appRoot / repoRoot / contextRoot resolved once, persisted by the boot, and
 //! re-entered by every helper through `enter_live_root`.
 
-use crate::manifests::{read_manifest_at, read_pointer_entries, RootsManifest};
+use crate::manifests::{in_repo, read_manifest_at, read_pointer_entries, RootsManifest};
 use crate::server;
 use crate::util::{
-    exists, inside_or_equal, is_dir, jsp, kill0, read_dir_names_raw, read_dir_raw, read_json,
+    exists, inside_or_equal, is_dir, jsp, kill0, read_dir_raw,
     rel_fwd, Env,
 };
 use impeccable_common::Io;
-use impeccable_context::context::resolve_project_root;
+use impeccable_context::context::{first_existing, resolve_project_root};
 use impeccable_context::target_args::TargetOptions;
 use impeccable_context::util::homedir;
 
@@ -60,16 +60,6 @@ const CANDIDATE_SCAN_IGNORED: &[&str] = &[
     ".vercel",
 ];
 const CANDIDATE_SCAN_DEPTH: usize = 2;
-
-fn first_existing(dir: &str, names: &[&str]) -> Option<String> {
-    for name in names {
-        let abs = jsp::join(&[dir, name]);
-        if exists(&abs) {
-            return Some(abs);
-        }
-    }
-    None
-}
 
 /// JS: hasDevConfig(dir)
 pub fn has_dev_config(dir: &str) -> bool {
@@ -316,13 +306,8 @@ pub fn resolve_roots(cwd: &str, target_path: Option<&str>, env: &Env) -> RootsRe
 
 /// JS: hasLiveServer(appRoot). The identity probe (authenticated `/status`)
 /// runs natively (see `server::probe_status`) instead of via `node -e`.
-fn has_live_server(app_root: &str) -> bool {
-    let Some(info) = read_json(&jsp::join(&[
-        app_root,
-        ".impeccable",
-        "live",
-        "server.json",
-    ])) else {
+fn has_live_server(app_root: &str, env: &Env) -> bool {
+    let Some(info) = crate::paths::own_server_info(app_root, env) else {
         return false;
     };
     let Some(pid) = info.get("pid").and_then(|p| p.as_i64()) else {
@@ -346,29 +331,6 @@ fn has_live_server(app_root: &str) -> bool {
     }
 }
 
-const TERMINAL_SESSION_PHASES: [&str; 2] = ["completed", "discarded"];
-
-/// JS: hasActiveDurableSession(appRoot)
-fn has_active_durable_session(app_root: &str) -> bool {
-    let dir = jsp::join(&[app_root, ".impeccable", "live", "sessions"]);
-    let Some(entries) = read_dir_names_raw(&dir) else {
-        return false;
-    };
-    for name in entries {
-        if !name.ends_with(".snapshot.json") {
-            continue;
-        }
-        if let Some(snap) = read_json(&jsp::join(&[&dir, &name])) {
-            if let Some(phase) = snap.get("phase").and_then(|p| p.as_str()) {
-                if !phase.is_empty() && !TERMINAL_SESSION_PHASES.contains(&phase) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 pub struct LiveRootsResolution {
     pub manifest: Option<RootsManifest>,
     pub selection: Option<Vec<SelectionCandidate>>,
@@ -386,7 +348,7 @@ pub fn resolve_live_roots(
     let env = io.env.clone();
     if target_path.is_none() {
         let bound = find_git_root(&abs_cwd, &env).unwrap_or_else(|| abs_cwd.clone());
-        if let Some(persisted) = walk_up(&abs_cwd, &bound, &env, read_manifest_at) {
+        if let Some(persisted) = walk_up(&abs_cwd, &bound, &env, |dir| read_manifest_at(dir, &env)) {
             return LiveRootsResolution {
                 manifest: Some(persisted),
                 selection: None,
@@ -396,22 +358,41 @@ pub fn resolve_live_roots(
         if let Some(git_root) = find_git_root(&abs_cwd, &env) {
             let candidates: Vec<RootsManifest> = read_pointer_entries(&git_root)
                 .iter()
-                .filter_map(|e| read_manifest_at(&e.app_root))
+                // A checkout can commit the pointer too (impeccable#113). What is asked about is the path that is used:
+                // `/repo/link/../app` and `repo/app` are others for the disk.
+                .map(|e| jsp::resolve(&e.app_root, &[]))
+                .filter(|app| in_repo(app, &git_root))
+                .filter_map(|app| read_manifest_at(&app, &env))
                 .collect();
             if !candidates.is_empty() {
                 let live_apps: Vec<RootsManifest> = candidates
                     .iter()
-                    .filter(|m| has_live_server(&m.app_root))
+                    .filter(|m| has_live_server(&m.app_root, &env))
                     .cloned()
                     .collect();
                 let recovering: Vec<RootsManifest> = if !live_apps.is_empty() {
                     live_apps
                 } else {
-                    candidates
+                    // An open session that this machine wrote. A checkout can commit a snapshot or a journal, and with it
+                    // chose the app (impeccable#106).
+                    let stores: Vec<_> = candidates
                         .iter()
-                        .filter(|m| has_active_durable_session(&m.app_root))
-                        .cloned()
-                        .collect()
+                        .map(|m| crate::session::open_live_session_store(&m.app_root, &env, None))
+                        .collect();
+                    let open: Vec<RootsManifest> = std::iter::zip(&candidates, &stores)
+                        .filter(|(_, store)| store.has_active_session())
+                        .map(|(m, _)| m.clone())
+                        .collect();
+                    // The commands say what they cannot read in the app they use, which is the first one now.
+                    for (m, store) in std::iter::zip(&candidates, &stores).skip(1) {
+                        if open.is_empty() && !store.refused_sessions().is_empty() {
+                            io.err(&format!(
+                                "[impeccable live] {} has a session that this process cannot read, so it was not chosen for it. Run live-status from that directory to see why.\n",
+                                crate::instructions::one_line(&m.app_root)
+                            ));
+                        }
+                    }
+                    open
                 };
                 let tier = if !recovering.is_empty() {
                     recovering
@@ -495,6 +476,7 @@ pub fn enter_live_root(args: &mut Vec<String>, io: &mut Io) -> Result<Option<Roo
     let cwd = io.cwd.to_string_lossy().into_owned();
     let resolved = resolve_live_roots(&cwd, target.as_deref(), io);
     let Some(manifest) = resolved.manifest else {
+        refuse_linked_state(io)?;
         return Ok(None);
     };
     let app_root = manifest.app_root.clone();
@@ -508,5 +490,36 @@ pub fn enter_live_root(args: &mut Vec<String>, io: &mut Io) -> Result<Option<Roo
         }
         io.cwd = std::path::PathBuf::from(&app_root);
     }
+    refuse_linked_state(io)?;
     Ok(Some(manifest))
+}
+
+/// impeccable#116: a folder that live mode keeps its own files in, and that is a link or no folder, as a path from `root`: the
+/// first one down, so that nobody who is told of it takes a real folder behind the link for the link. A checkout can commit one,
+/// and what live mode writes and clears there is then outside the project. One that stays in the project is refused too, as in
+/// `session_root_inside`. The folders that are not in this list are asked for where they are used.
+pub fn linked_state_folder(root: &str) -> Option<String> {
+    ["", "/live", "/live/annotations", "/live/accept-receipts", "/live/locks"]
+        .into_iter()
+        .map(|sub| format!(".impeccable{sub}"))
+        .find(|rel| !crate::svelte_component::session_root_inside(root, rel))
+}
+
+pub const LINKED_STATE_HINT: &str = "Live mode keeps its own files there and follows no link. Ask the user whether it is theirs. If it is a link and is to go, remove only the link, never what it leads to. If a live server was started here before, it may still run: end its process, and take what it put into the page out again.";
+
+/// The first such folder of the state that a command run in `cwd` uses: that of `cwd`, or of its project where that is another.
+/// What a server does later asks again: a checkout can put a link there while it runs.
+pub fn linked_state(cwd: &str, env: &Env) -> Option<String> {
+    let project = jsp::dirname(&crate::paths::impeccable_dir(cwd, env));
+    let at = |root: &str| linked_state_folder(root).map(|rel| jsp::join(&[root, &rel]));
+    at(cwd).or_else(|| at(&project))
+}
+
+/// The check above for a command that is about to use the state of `io.cwd`. `Err(1)` if it must stop.
+pub fn refuse_linked_state(io: &mut Io) -> Result<(), i32> {
+    let Some(at) = linked_state(&io.cwd.to_string_lossy(), &io.env) else {
+        return Ok(());
+    };
+    io.err(&format!("[impeccable live] {at} is a link or not a folder. {LINKED_STATE_HINT}\n"));
+    Err(1)
 }

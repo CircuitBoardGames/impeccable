@@ -6,16 +6,14 @@
 //! and the computed style and hands plain data over.
 
 use crate::background::{
-    a_ge, a_gt, read_cascade_background_color, read_own_background_color, resolve_background,
-    resolve_border_radius_px, resolve_side_accent_corners, resolve_text_gradient_stops,
-    resolve_text_surface, sv, sv_opt, CustomPropMap, TextSurface,
+    a_ge, a_gt, faded_from, own_opacity, read_cascade_background_color, read_own_background_color,
+    resolve_background, resolve_border_radius_px, resolve_font_size_px, resolve_side_accent_corners,
+    resolve_text_gradient_stops, resolve_text_surface, sv, sv_opt, CustomPropMap, TextSurface,
 };
 use crate::cascade::StyleValues;
 use crate::layer::picture_under_text;
 use crate::dom::{StaticDocument, StaticElement};
-use crate::quality::{
-    collapse_ws, is_in_non_rendered_markup, is_visually_hidden, pf0, resolve_font_size_px,
-};
+use crate::quality::{collapse_ws, is_in_non_rendered_markup, is_visually_hidden, pf0};
 use impeccable_core::checks::css_scan::css_length_to_px;
 use impeccable_core::checks::measures::{
     self, border_colors_from_style, border_widths_from_style, check_oversized_h1,
@@ -1025,6 +1023,8 @@ pub fn element_handle(el: &StaticElement<'_>) -> u64 {
 }
 
 /// JS: checks.mjs#checkElementColors(el, style, tag, window, customPropMap, hasAnchorInheritRule)
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn check_element_colors(
     el: &StaticElement<'_>,
     style: &StyleValues,
@@ -1044,15 +1044,13 @@ pub fn check_element_colors(
         return Vec::new();
     }
     let mut eff_opacity = 1.0f64;
-    let mut cur = Some(*el);
+    let mut cur = faded_from(el);
     while let Some(c) = cur {
         if !(eff_opacity > 0.02) {
             break;
         }
-        let op = sv(c.style(), "opacity");
-        let op = if op.is_empty() { "1" } else { op };
-        eff_opacity *= parse_float(op);
-        cur = c.parent_element();
+        eff_opacity *= own_opacity(&c);
+        cur = c.parent_element().and_then(|p| faded_from(&p));
     }
     if eff_opacity <= 0.02 {
         return Vec::new();

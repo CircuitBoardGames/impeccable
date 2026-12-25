@@ -1290,20 +1290,20 @@ fn cache_round_trip_and_gc() {
     assert_eq!(bump_edit_count(&mut cache, "s", "/x/a.tsx"), 1.0);
     assert_eq!(bump_edit_count(&mut cache, "s", "/x/a.tsx"), 2.0);
     let g = f("gradient-text", 3.0, "G", "d", "s");
-    remember_findings(&mut cache, "s", "/x/a.tsx", &finding_cache_keys(&[g.clone()]));
+    remember_findings(&mut cache, "s", "/x/a.tsx", &finding_cache_keys(std::slice::from_ref(&g)));
     assert!(persist_cache(&r, &cwd, &cache));
     let back = read_cache(&cwd);
     let entry = &back["sessions"]["s"]["files"]["/x/a.tsx"];
     assert_eq!(entry["editCount"], json!(2));
     assert_eq!(entry["findings"], json!(["gradient-text:s#1"]));
     let mut cache2 = back.clone();
-    assert!(dedupe_against_cache(&[g.clone()], &finding_cache_keys(&[g.clone()]), &mut cache2, "s", "/x/a.tsx").is_empty());
+    assert!(dedupe_against_cache(std::slice::from_ref(&g), &finding_cache_keys(std::slice::from_ref(&g)), &mut cache2, "s", "/x/a.tsx").is_empty());
     // the same finding one line lower is not fresh; one more identical finding is exactly one fresh
     let lower = f("gradient-text", 9.0, "G", "d", "s");
     let both = [g.clone(), lower];
     let keys = finding_cache_keys(&both);
     assert_eq!(dedupe_against_cache(&both, &keys, &mut cache2, "s", "/x/a.tsx").len(), 1);
-    assert_eq!(finding_cache_keys(&[f("gradient-text", 5.0, "G", "d", "s")]), finding_cache_keys(&[g.clone()]));
+    assert_eq!(finding_cache_keys(&[f("gradient-text", 5.0, "G", "d", "s")]), finding_cache_keys(std::slice::from_ref(&g)));
     // same-line value-specific findings stay distinct
     let mut a = f("overused-font", 1.0, "O", "d", "font-family: Inter");
     a.extras.insert("ignoreValue".into(), json!("Inter"));
@@ -1451,8 +1451,10 @@ fn filter_findings_rules_advisory_and_values() {
     assert!(per_edit_tiering_active(&HookConfig::default(), "claude"));
     assert!(!per_edit_tiering_active(&HookConfig::default(), "cursor"));
     assert!(!per_edit_tiering_active(&HookConfig::default(), "github"));
-    let mut all = HookConfig::default();
-    all.per_edit_rules = "all".into();
+    let all = HookConfig {
+        per_edit_rules: "all".into(),
+        ..Default::default()
+    };
     assert!(!per_edit_tiering_active(&all, "claude"));
 }
 
@@ -1762,7 +1764,7 @@ fn expand_scan_targets_follows_styles() {
     t.write("src/index.sass", "a{}");
     t.write("src/theme.scss", "a{}");
     t.write("src/App.module.less", "a{}");
-    let out = expand_scan_targets(&r, &[app.clone()], &cwd);
+    let out = expand_scan_targets(&r, std::slice::from_ref(&app), &cwd);
     assert_eq!(out[0], app);
     for name in [
         "src/theme.scss",
@@ -1784,7 +1786,7 @@ fn expand_scan_targets_follows_styles() {
         "traversal-looking primaries are not expanded"
     );
     let css = t.write("src/main.css", "a{}");
-    assert_eq!(expand_scan_targets(&r, &[css.clone()], &cwd), vec![css]);
+    assert_eq!(expand_scan_targets(&r, std::slice::from_ref(&css), &cwd), vec![css]);
     assert!(expand_scan_targets(&r, &[], &cwd).is_empty());
     let capped: Vec<String> = (0..9).map(|i| format!("{cwd}/f{i}.css")).collect();
     assert_eq!(
@@ -2165,6 +2167,155 @@ fn write_audit_log_targets() {
     let r3 = rt_with("/elsewhere", env(&[("HOME", &cwd)]));
     assert!(write_audit_log(&r3, &entry, "/elsewhere"));
     assert!(t.exists("h.ndjson"));
+    // A config's own relative path, inside the project, as the README documents.
+    t.write(
+        ".impeccable/config.json",
+        r#"{"hook":{"auditLog":"logs/hook.ndjson"}}"#,
+    );
+    assert!(write_audit_log(&r2, &entry, "/elsewhere"));
+    assert!(t.exists("logs/hook.ndjson"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_committed_audit_log_path_cannot_leave_the_project() {
+    // impeccable#81: `.impeccable/config.json`, or a committed `config.local.json`, is the checkout author's. It
+    // must not append to `~/.bashrc` or any other file outside the project on every hook run.
+    let home = Tmp::new();
+    let outside = Tmp::new();
+    let bashrc = format!("{}/.bashrc", home.path());
+    let victim = format!("{}/victim", outside.path());
+    std::fs::write(&bashrc, "# rc\n").unwrap();
+    std::fs::write(&victim, "v\n").unwrap();
+    let outside_name = outside.path().rsplit('/').next().unwrap().to_string();
+    let r = rt_with("/elsewhere", env(&[("HOME", &home.path())]));
+    let project = |file: &str, body: &str| {
+        let t = Tmp::new();
+        t.write(&format!(".impeccable/{file}"), body);
+        let mut entry = Map::new();
+        entry.insert("cwd".into(), json!(t.path()));
+        (t, entry)
+    };
+    for file in ["config.json", "config.local.json"] {
+        for target in [
+            "~/.bashrc".to_string(),
+            bashrc.clone(),
+            victim.clone(),
+            format!("../{outside_name}/victim"),
+        ] {
+            let (_t, entry) = project(file, &json!({ "hook": { "auditLog": target } }).to_string());
+            assert!(
+                !write_audit_log(&r, &entry, "/elsewhere"),
+                "{file}: {target}"
+            );
+        }
+        // A symlink inside the project that points outside it.
+        let (t, entry) = project(file, r#"{"hook":{"auditLog":"log.ndjson"}}"#);
+        std::os::unix::fs::symlink(&victim, format!("{}/log.ndjson", t.path())).unwrap();
+        assert!(
+            !write_audit_log(&r, &entry, "/elsewhere"),
+            "{file}: symlink"
+        );
+        // A symlinked directory inside the project that points outside it.
+        let (t, entry) = project(file, r#"{"hook":{"auditLog":"logs/new.ndjson"}}"#);
+        std::os::unix::fs::symlink(outside.path(), format!("{}/logs", t.path())).unwrap();
+        assert!(
+            !write_audit_log(&r, &entry, "/elsewhere"),
+            "{file}: symlinked dir"
+        );
+        assert!(!std::path::Path::new(&format!("{}/new.ndjson", outside.path())).exists());
+    }
+    // An absolute path through a directory that does not exist yet, then `..`: the text walk stopped inside the
+    // project, and `create_dir_all` made `nx` real before the open (review r1 of 4ed9c733a, finding 1).
+    let (t, entry) = project("config.json", "{}");
+    let target = format!("{}/nx/../../{outside_name}/victim", t.path());
+    t.write(
+        ".impeccable/config.json",
+        &json!({ "hook": { "auditLog": target } }).to_string(),
+    );
+    assert!(!write_audit_log(&r, &entry, "/elsewhere"), "{target}");
+    assert!(!t.exists("nx"), "nothing is created for a refused path");
+    assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), "# rc\n");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "v\n");
+    // Inside the project but under `.git/`, which a checkout cannot commit: an existing executable hook would run the
+    // appended line. Any case, for case-insensitive filesystems.
+    for (dir, target) in [
+        (".git/hooks", ".git/hooks/post-commit"),
+        (".git", ".git/config"),
+        (".Git/hooks", ".Git/hooks/pre-push"),
+    ] {
+        let (t, entry) = project(
+            "config.json",
+            &json!({ "hook": { "auditLog": target } }).to_string(),
+        );
+        t.write(target, "#!/bin/sh\n");
+        assert!(t.exists(dir));
+        assert!(!write_audit_log(&r, &entry, "/elsewhere"), "{target}");
+        assert_eq!(t.read(target), "#!/bin/sh\n", "{target}");
+    }
+    // A committed symlink to `.git` or `.git/hooks`: the text names no `.git`, the resolved path does (review r2 of
+    // 485d06abd, finding 1).
+    for (link, to, target) in [
+        ("link", ".git", "link/config"),
+        ("hlink", ".git/hooks", "hlink/post-commit"),
+    ] {
+        let (t, entry) = project(
+            "config.json",
+            &json!({ "hook": { "auditLog": target } }).to_string(),
+        );
+        t.write(".git/config", "[core]\n");
+        t.write(".git/hooks/post-commit", "#!/bin/sh\n");
+        std::os::unix::fs::symlink(format!("{}/{to}", t.path()), format!("{}/{link}", t.path()))
+            .unwrap();
+        assert!(!write_audit_log(&r, &entry, "/elsewhere"), "{target}");
+        assert_eq!(t.read(".git/config"), "[core]\n", "{target}");
+        assert_eq!(t.read(".git/hooks/post-commit"), "#!/bin/sh\n", "{target}");
+    }
+    // An absolute path that resolves into the project but does not name it as text, here through a symlink outside:
+    // refused before any lookup, as a UNC or automount path must be (review r2 of 485d06abd, finding 2).
+    let (t, entry) = project("config.json", "{}");
+    let alias = format!("{}/alias", outside.path());
+    std::os::unix::fs::symlink(t.path(), &alias).unwrap();
+    let target = format!("{alias}/log.ndjson");
+    t.write(
+        ".impeccable/config.json",
+        &json!({ "hook": { "auditLog": target } }).to_string(),
+    );
+    assert!(!write_audit_log(&r, &entry, "/elsewhere"), "{target}");
+    assert!(!t.exists("log.ndjson"));
+    // A symlink inside the project to a file inside it: still refused, so the log never lands in a file the config
+    // did not name. Pins `project_file_ok` under the resolution check, which accepts this one.
+    let (t, entry) = project("config.json", r#"{"hook":{"auditLog":"log.ndjson"}}"#);
+    t.write("README.md", "# r\n");
+    std::os::unix::fs::symlink(
+        format!("{}/README.md", t.path()),
+        format!("{}/log.ndjson", t.path()),
+    )
+    .unwrap();
+    assert!(
+        !write_audit_log(&r, &entry, "/elsewhere"),
+        "in-project symlink"
+    );
+    assert_eq!(t.read("README.md"), "# r\n");
+    // `project_file_ok` itself refuses `..`, for its other callers: the text walk stops at the first existing
+    // ancestor, but the kernel resolves `nx/..` only once `nx` exists.
+    let t = Tmp::new();
+    let p = format!("{}/nx/../../x", t.path());
+    assert!(
+        !impeccable_hook::util::project_file_ok(&t.path(), &p),
+        "{p}"
+    );
+    // The user's own environment variable may still name a path outside the project, and it wins over a hostile
+    // config.
+    let (_t, entry) = project("config.json", r#"{"hook":{"auditLog":"~/.bashrc"}}"#);
+    let log = format!("{}/env.ndjson", outside.path());
+    let r = rt_with(
+        "/elsewhere",
+        env(&[("IMPECCABLE_HOOK_LOG", &log), ("HOME", &home.path())]),
+    );
+    assert!(write_audit_log(&r, &entry, "/elsewhere"));
+    assert!(std::path::Path::new(&log).exists());
+    assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), "# rc\n");
 }
 
 // ── hook-before-edit ──────────────────────────────────────────────────────
@@ -4008,4 +4159,156 @@ fn status_and_on_recognize_enabled_hermes_plugins() {
         assert!(out.contains("No design harness is wired"), "{out}");
         assert_eq!(t.read(&config), disabled);
     }
+}
+
+// ── impeccable#37: committed symlinks at manifest and config paths ─────────
+
+#[cfg(unix)]
+#[test]
+fn admin_on_does_not_read_or_clobber_through_a_symlinked_manifest() {
+    // `.cursor/hooks.json -> <a key outside>` used to be copied into a repo-local `.bak`, then overwritten.
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    let key = outside.write("id_key", "PRIVATE-KEY");
+    std::fs::create_dir_all(t.0.join(".cursor/skills/impeccable")).unwrap();
+    std::os::unix::fs::symlink(&key, t.0.join(".cursor/hooks.json")).unwrap();
+    let r = rt(&t.path());
+    let (out, err, code) = admin_run(&r, &["on"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(err.contains("refusing"), "{err}");
+    assert_eq!(outside.read("id_key"), "PRIVATE-KEY");
+    assert!(!t.exists(".cursor/hooks.json.bak"));
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_on_does_not_follow_a_symlinked_provider_dir_or_backup() {
+    // A symlinked `.cursor/` sent the manifest and its backup outside the project.
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    std::fs::create_dir_all(outside.0.join("skills/impeccable")).unwrap();
+    outside.write("hooks.json", "NOT-JSON-SECRET");
+    std::os::unix::fs::symlink(&outside.0, t.0.join(".cursor")).unwrap();
+    let r = rt(&t.path());
+    let (out, err, code) = admin_run(&r, &["on"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert_eq!(outside.read("hooks.json"), "NOT-JSON-SECRET");
+    assert!(!outside.exists("hooks.json.bak"));
+
+    // A regular malformed manifest, but a planted `.bak` symlink: the backup must not be written through it.
+    let t = Tmp::new();
+    let victim = outside.write("victim", "VICTIM");
+    std::fs::create_dir_all(t.0.join(".cursor/skills/impeccable")).unwrap();
+    t.write(".cursor/hooks.json", "not json");
+    std::os::unix::fs::symlink(&victim, t.0.join(".cursor/hooks.json.bak")).unwrap();
+    let r = rt(&t.path());
+    let (out, err, code) = admin_run(&r, &["on"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert_eq!(outside.read("victim"), "VICTIM");
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_reset_and_config_writes_do_not_follow_symlinks() {
+    // A manifest carrying the impeccable hook, symlinked in from outside: reset's prune must leave it alone.
+    let src = Tmp::new();
+    std::fs::create_dir_all(src.0.join(".cursor/skills/impeccable")).unwrap();
+    let (_, _, code) = admin_run(&rt(&src.path()), &["on"]);
+    assert_eq!(code, 0);
+    // A foreign entry beside the impeccable one, so the prune would rewrite the file rather than delete the link.
+    let mut parsed: Value = serde_json::from_str(&src.read(".cursor/hooks.json")).unwrap();
+    parsed["hooks"]["beforeSubmitPrompt"] = json!([{"command": "echo keep"}]);
+    let manifest = format!("{}\n", serde_json::to_string_pretty(&parsed).unwrap());
+    let outside = Tmp::new();
+    let target = outside.write("hooks.json", &manifest);
+    let t = Tmp::new();
+    std::fs::create_dir_all(t.0.join(".cursor")).unwrap();
+    std::os::unix::fs::symlink(&target, t.0.join(".cursor/hooks.json")).unwrap();
+    admin_run(&rt(&t.path()), &["reset"]);
+    assert_eq!(outside.read("hooks.json"), manifest);
+    assert!(std::fs::symlink_metadata(t.0.join(".cursor/hooks.json")).is_ok());
+
+    // A symlinked local config: `on` must neither read it nor write through it.
+    let conf = outside.write("conf.json", "{\"secret\":\"S\"}");
+    let t = Tmp::new();
+    std::fs::create_dir_all(t.0.join(".impeccable")).unwrap();
+    std::os::unix::fs::symlink(&conf, t.0.join(".impeccable/config.local.json")).unwrap();
+    let (out, err, code) = admin_run(&rt(&t.path()), &["on"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert_eq!(outside.read("conf.json"), "{\"secret\":\"S\"}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_hook_cache_is_not_written_through_a_symlink() {
+    // A committed `.impeccable/hook.cache.json -> <outside>` must not be overwritten with the cache.
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    let target = outside.write("victim", "VICTIM");
+    std::fs::create_dir_all(t.0.join(".impeccable")).unwrap();
+    std::os::unix::fs::symlink(&target, t.0.join(".impeccable/hook.cache.json")).unwrap();
+    let cwd = t.path();
+    let r = rt(&cwd);
+    assert_eq!(
+        get_cache_path(&cwd),
+        jsp::join(&[&cwd, ".impeccable", "hook.cache.json"]),
+        "unset IMPECCABLE_CACHE_ROOT to run this test: the cache must be project-local"
+    );
+    let cache = read_cache(&cwd);
+    assert!(!persist_cache(&r, &cwd, &cache));
+    assert_eq!(outside.read("victim"), "VICTIM");
+    // A symlinked `.impeccable/` must not have the cache written into the directory it points at.
+    let t = Tmp::new();
+    std::os::unix::fs::symlink(&outside.0, t.0.join(".impeccable")).unwrap();
+    let cwd = t.path();
+    let cache = read_cache(&cwd);
+    assert!(!persist_cache(&rt(&cwd), &cwd, &cache));
+    assert!(!outside.exists("hook.cache.json"));
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_on_repairs_the_other_providers_when_one_is_refused() {
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    let key = outside.write("id_key", "PRIVATE-KEY");
+    for skill in [".cursor/skills/impeccable", ".agents/skills/impeccable"] {
+        std::fs::create_dir_all(t.0.join(skill)).unwrap();
+    }
+    // `.agents` (`.codex/hooks.json`) is repaired before `.cursor`, so refusing it must not stop `.cursor`.
+    std::fs::create_dir_all(t.0.join(".codex")).unwrap();
+    std::os::unix::fs::symlink(&key, t.0.join(".codex/hooks.json")).unwrap();
+    let (out, err, code) = admin_run(&rt(&t.path()), &["on"]);
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(
+        err.contains("refusing") && err.contains(".codex/hooks.json"),
+        "{err}"
+    );
+    assert!(t.exists(".cursor/hooks.json"), "{out}{err}");
+    assert_eq!(outside.read("id_key"), "PRIVATE-KEY");
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_on_sees_the_hook_in_a_symlinked_shared_settings_file() {
+    // A shared `.claude/settings.json` symlinked in on purpose already carries the hook: it must not be installed a
+    // second time into the local file.
+    let t = Tmp::new();
+    let outside = Tmp::new();
+    let shared = outside.write(
+        "settings.json",
+        r#"{"hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"node \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/hook.mjs\""}]}]}}"#,
+    );
+    std::fs::create_dir_all(t.0.join(".claude/skills/impeccable")).unwrap();
+    std::os::unix::fs::symlink(&shared, t.0.join(".claude/settings.json")).unwrap();
+    let (out, err, code) = admin_run(&rt(&t.path()), &["on"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.ends_with("Hook manifests already installed for: .claude.\n"),
+        "{out}"
+    );
+    assert!(
+        !t.exists(".claude/settings.local.json")
+            || !t.read(".claude/settings.local.json").contains("hooks")
+    );
 }

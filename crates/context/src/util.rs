@@ -17,9 +17,17 @@ pub fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
+/// The largest digit count JS `toFixed` accepts: it throws a `RangeError` for
+/// anything above. [`to_fixed`] clamps a larger count to this instead.
+const TO_FIXED_MAX_DIGITS: usize = 100;
+
 /// JS `Number.prototype.toFixed(digits)` (round-half-up on the exact decimal
 /// expansion, which is what ties pick under "the larger n").
+///
+/// A `digits` above 100, which JS rejects with a `RangeError`, is clamped to
+/// 100, so the result is the value to 100 places and never a panic.
 pub fn to_fixed(v: f64, digits: usize) -> String {
+    let digits = digits.min(TO_FIXED_MAX_DIGITS);
     if !v.is_finite() {
         return js_number_to_string(v);
     }
@@ -85,7 +93,7 @@ pub fn js_number_to_string(v: f64) -> String {
         return format!("{}", v as i128);
     }
     let a = v.abs();
-    if a >= 1e-6 && a < 1e21 {
+    if (1e-6..1e21).contains(&a) {
         let s = format!("{}", v);
         return s;
     }
@@ -111,6 +119,11 @@ pub fn exists(p: &str) -> bool {
     Path::new(p).exists()
 }
 
+/// Whether something has this name, be it a link that leads nowhere.
+pub fn is_there(p: &str) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
 pub fn is_dir(p: &str) -> bool {
     Path::new(p).is_dir()
 }
@@ -119,9 +132,24 @@ pub fn is_file(p: &str) -> bool {
     Path::new(p).is_file()
 }
 
-/// `fs.readFileSync(p, 'utf-8')` or null.
+/// `fs.readFileSync(p, 'utf-8')` or null. Null too for what is not a regular file or is longer than
+/// `MAX_PROJECT_FILE_BYTES`: a checkout can link `PRODUCT.md` to `/dev/zero`, or to `/dev/stdout`, where a read waits for
+/// the process itself (impeccable#79). `/dev/stdin` and `/dev/fd/63` come from whoever called, and
+/// are read, up to that length.
 pub fn safe_read(p: &str) -> Option<String> {
-    std::fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    use impeccable_common::scan_path::{read_at_most, read_project_file, MAX_PROJECT_FILE_BYTES};
+    let path = Path::new(p);
+    let read = if is_a_given_stream(path) {
+        read_at_most(path, MAX_PROJECT_FILE_BYTES)
+    } else {
+        read_project_file(path)
+    };
+    read.ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// A name directly in `/dev` or `/dev/fd`. Not all below `/dev`, as a checkout can lie in `/dev/shm`.
+fn is_a_given_stream(path: &Path) -> bool {
+    path.parent().is_some_and(|dir| dir == Path::new("/dev") || dir == Path::new("/dev/fd"))
 }
 
 /// `JSON.parse(fs.readFileSync(p))` or null.
@@ -297,7 +325,7 @@ pub fn node_read_error(p: &str, err: &std::io::Error) -> String {
         std::io::ErrorKind::PermissionDenied => format!("EACCES: permission denied, open '{}'", p),
         _ => {
             if err.raw_os_error() == Some(21) {
-                format!("EISDIR: illegal operation on a directory, read")
+                "EISDIR: illegal operation on a directory, read".to_string()
             } else {
                 format!("{}", err)
             }
@@ -308,6 +336,13 @@ pub fn node_read_error(p: &str, err: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_file_in_dev_shm_is_not_a_given_stream() {
+        let given = |p: &str| is_a_given_stream(Path::new(p));
+        assert!(given("/dev/stdin") && given("/dev/fd/63"));
+        assert!(!given("/dev/shm/repo/PRODUCT.md") && !given("/repo/PRODUCT.md") && !given("PRODUCT.md"));
+    }
+
     #[test]
     fn fixed() {
         assert_eq!(to_fixed(2.5, 0), "3");
@@ -321,6 +356,16 @@ mod tests {
         assert_eq!(to_fixed(-99.999, 2), "-100.00");
         assert_eq!(to_fixed(-0.0001, 2), "-0.00");
         assert_eq!(to_fixed(-0.0, 2), "0.00");
+    }
+    #[test]
+    fn to_fixed_clamps_digit_count_above_100() {
+        // JS throws a RangeError above 100 digits; this clamps to 100.
+        let exact = "0.1000000000000000055511151231257827021181583404541015625";
+        assert_eq!(to_fixed(0.1, 100), format!("{exact}{}", "0".repeat(45)));
+        for d in [101, 1100, 1101, usize::MAX] {
+            assert_eq!(to_fixed(0.1, d), to_fixed(0.1, 100));
+            assert_eq!(to_fixed(-2.5, d), to_fixed(-2.5, 100));
+        }
     }
     #[test]
     fn iso() {

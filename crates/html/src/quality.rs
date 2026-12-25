@@ -5,7 +5,7 @@
 //! ported; the browser-only rules (line-length, the rect-gated
 //! cramped-padding, body-text-viewport-edge) never fire here.
 
-use crate::background::{sv, sv_opt};
+use crate::background::{colored_ancestor, resolve_font_size_px, sv, sv_opt};
 use crate::cascade::StyleValues;
 use crate::dom::{ChildNode, StaticElement};
 use impeccable_core::checks::measures::{
@@ -52,59 +52,15 @@ pub fn pf0(s: &str) -> f64 {
     }
 }
 
-/// JS: checks.mjs#resolveFontSizePx(el, win). `None` when the font size is
-/// an unresolved var() (not defined in any stylesheet this engine read): the
-/// inherited size is not the element's, so nothing may be built on it.
-pub fn resolve_font_size_px(el: &StaticElement<'_>) -> Option<f64> {
-    if has_unresolved_var(sv(el.style(), "fontSize")) {
-        return None;
-    }
-    let mut chain: Vec<String> = Vec::new();
-    let mut cur = Some(*el);
-    while let Some(e) = cur {
-        chain.push(sv(e.style(), "fontSize").to_string());
-        cur = e.parent_element();
-    }
-    let mut px = 16.0;
-    for v in chain.iter().rev() {
-        if v.is_empty() || v == "inherit" {
-            continue;
-        }
-        let num = parse_float(v);
-        if num.is_nan() {
-            continue;
-        }
-        if v.ends_with("px") {
-            px = num;
-        } else if v.ends_with("rem") {
-            px = num * 16.0;
-        } else if v.ends_with("em") {
-            px = num * px;
-        } else if v.ends_with('%') {
-            px = (num / 100.0) * px;
-        } else {
-            px = num;
-        }
-    }
-    Some(px)
-}
-
 /// JS: checks.mjs#hasVisibleBackgroundBoundary(style, el, win)
 pub fn has_visible_background_boundary(style: &StyleValues, el: &StaticElement<'_>) -> bool {
     let bg = sv(style, "backgroundColor");
     if has_unresolved_var(bg) || css_color_is_transparent(Some(bg)) {
         return false;
     }
-    let mut parent = el.parent_element();
-    while let Some(p) = parent {
-        let parent_bg = sv(p.style(), "backgroundColor");
-        if has_unresolved_var(parent_bg) {
-            return false;
-        }
-        if !css_color_is_transparent(Some(parent_bg)) {
-            return !colors_nearly_match(Some(bg), Some(parent_bg));
-        }
-        parent = p.parent_element();
+    if let Some(above) = colored_ancestor(el) {
+        let above = sv(above.style(), "backgroundColor");
+        return !has_unresolved_var(above) && !colors_nearly_match(Some(bg), Some(above));
     }
     // Nothing in the chain paints, so the ground is the canvas: a white box
     // on an unpainted light page draws no edge. A page that asks for a dark
@@ -414,7 +370,7 @@ fn has_furniture_class(el: StaticElement<'_>) -> bool {
     false
 }
 
-fn has_unresolved_var(value: &str) -> bool {
+pub(crate) fn has_unresolved_var(value: &str) -> bool {
     js::to_lower_case(value).contains("var(")
 }
 
@@ -711,7 +667,7 @@ pub fn check_quality(q: &QualityInput<'_, '_>) -> Vec<RuleHit> {
     // catches computed opacity on the element itself (both engines).
     {
         let op = parse_float(sv(style, "opacity"));
-        if op.is_finite() && op < 0.15 && op >= 0.0 {
+        if op.is_finite() && (0.0..0.15).contains(&op) {
             let bg = sv(style, "backgroundImage");
             if (tag == "img" || RASTER_URL_RE.is_match(bg))
                 && !impeccable_core::checks::measures::raster_source_is_svg(

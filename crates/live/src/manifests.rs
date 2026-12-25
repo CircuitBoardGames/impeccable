@@ -3,7 +3,9 @@
 //! `<repoRoot>/.impeccable/live/app-root.json`. JS: live/roots.mjs (the
 //! read/write half).
 
-use crate::util::{iso_now, json_pretty, jsp, read_json, write_file};
+use crate::roots::find_git_root;
+use impeccable_context::links::is_git_name;
+use crate::util::{inside_or_equal, iso_now, json_pretty, jsp, read_json, write_state_file, Env};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -85,9 +87,8 @@ pub fn read_pointer_entries(repo_root: &str) -> Vec<PointerEntry> {
 /// JS: writeRootsManifest(manifest). Returns the roots.json path.
 pub fn write_roots_manifest(manifest: &RootsManifest) -> String {
     let file = roots_file_path(&manifest.app_root);
-    let _ = write_file(&file, &json_pretty(&manifest.to_value()));
+    let _ = write_state_file(&manifest.app_root, &format!(".impeccable/live/{ROOTS_FILE}"), &json_pretty(&manifest.to_value()));
     if jsp::resolve(&manifest.repo_root, &[]) != jsp::resolve(&manifest.app_root, &[]) {
-        let pointer = pointer_file_path(&manifest.repo_root);
         let mut entries: Vec<Value> = read_pointer_entries(&manifest.repo_root)
             .into_iter()
             .filter(|e| jsp::resolve(&e.app_root, &[]) != jsp::resolve(&manifest.app_root, &[]))
@@ -97,8 +98,9 @@ pub fn write_roots_manifest(manifest: &RootsManifest) -> String {
             0,
             json!({ "appRoot": manifest.app_root, "bootedAt": iso_now() }),
         );
-        let _ = write_file(
-            &pointer,
+        let _ = write_state_file(
+            &manifest.repo_root,
+            &format!(".impeccable/live/{POINTER_FILE}"),
             &serde_json::to_string(&json!({ "version": 2, "appRoots": entries }))
                 .unwrap_or_default(),
         );
@@ -106,15 +108,39 @@ pub fn write_roots_manifest(manifest: &RootsManifest) -> String {
     file
 }
 
+/// Whether `path` is in the repository at `repo`, both with their links followed, and not in its `.git`. On Windows, to ask the
+/// disk about `\\host\share` is to sign in there, and that has more than one name: only a path with a drive, or one that is
+/// in the repository by its text, is asked for.
+pub fn in_repo(path: &str, repo: &str) -> bool {
+    let real = || std::fs::canonicalize(path).ok()?.strip_prefix(std::fs::canonicalize(repo).ok()?).ok().map(|rel| rel.to_path_buf());
+    let on_drive = matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    (cfg!(not(windows)) || on_drive || inside_or_equal(path, repo)) && real().is_some_and(|rel| !rel.components().any(|c| is_git_name(c.as_os_str())))
+}
+
 /// JS: readManifestAt(appRoot): the roots.json in `appRoot`, trusted only
-/// when its `appRoot` resolves to that directory.
-pub fn read_manifest_at(app_root: &str) -> Option<RootsManifest> {
-    let raw = read_json(&roots_file_path(app_root))?;
+/// when its `appRoot` resolves to that directory. impeccable#114: a checkout can commit the file, so it chooses no folder but
+/// one that `live` could have written: a repository around the app, and paths in it that no link leads out of it.
+pub fn read_manifest_at(app_root: &str, env: &Env) -> Option<RootsManifest> {
+    // As a file spells it, `home/me/app` or `/home/me/app/link/..` can be another folder than the one that is compared.
+    let app = jsp::resolve(app_root, &[]);
+    let raw = read_json(&roots_file_path(&app))?;
     let claimed = raw.get("appRoot")?.as_str()?;
-    if jsp::resolve(claimed, &[]) != jsp::resolve(app_root, &[]) {
+    if jsp::resolve(claimed, &[]) != app {
         return None;
     }
-    manifest_from_value(&raw)
+    let mut manifest = manifest_from_value(&raw)?;
+    // An app can be a repository of its own in the one that `live` ran in, a submodule say.
+    let named = jsp::resolve(&app, &[&manifest.repo_root]);
+    let around = inside_or_equal(&app, &named) && find_git_root(&named, env).as_ref() == Some(&named);
+    let repo = if around { named } else { find_git_root(&app, env).unwrap_or_else(|| app.clone()) };
+    for path in [&mut manifest.context_root, &mut manifest.product_path, &mut manifest.design_path] {
+        let full = path.take().filter(|p| !p.is_empty()).map(|p| jsp::resolve(&app, &[&p]));
+        *path = full.filter(|p| inside_or_equal(p, &repo) && in_repo(p, &repo));
+    }
+    manifest.session_root = jsp::join(&[&app, ".impeccable", "live"]);
+    manifest.repo_root = repo;
+    manifest.app_root = app;
+    Some(manifest)
 }
 
 /// A manifest from its JSON, tolerating missing optional fields the way the

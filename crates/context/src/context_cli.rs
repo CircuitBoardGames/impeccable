@@ -346,7 +346,8 @@ fn append_staleness_directive(parts: &mut Parts, ctx: &Ctx, options: &TargetOpti
         project_root_patterns: patterns,
         target_candidates: cands,
     };
-    let findings = collect_boot_findings(ctx, cwd, &extras);
+    let cwds = [project_root.as_str(), ctx.repo_root.as_str(), abs_cwd.as_str()];
+    let findings = collect_boot_findings(ctx, cwd, &extras, &|p| crate::links::state_link(p, &cwds, env));
     let fresh = filter_fresh_findings(env, findings, &project_root, now_ms());
     if let Some(d) = build_staleness_directive(&fresh) {
         parts.push(d);
@@ -736,11 +737,14 @@ pub fn run_with_hook_repair(
     let load_options = match resolved_target_path.as_deref() {
         Some(p) => TargetOptions {
             target_path: Some(p.to_string()),
-            ..Default::default()
         },
         None => options.clone(),
     };
     let ctx = load_context(&cwd, &load_options, &env);
+    if !ctx.links.is_empty() {
+        io.out(&format!("CONTEXT_IS_A_LINK: {}\n", crate::links::links_message(&ctx.links)));
+        return 0;
+    }
     if !is_native(ctx.platform.as_deref()) && hook_enabled_at(&ctx.project_root, &env) {
         let mut notices = Vec::new();
         for root in hook_manifest_search_roots(&ctx, &cwd, &env) {
@@ -1260,6 +1264,7 @@ mod user_scope_hook_tests {
             project_root: project.clone(),
             repo_root: project.clone(),
             is_monorepo: false,
+            links: vec![],
         };
         let provider = Provider {
             id: "claude-code".to_string(),

@@ -46,6 +46,16 @@ describe('live-browser source contracts', () => {
     assert.match(body, /anchor, anchorMatches,/);
   });
 
+  it('cuts the text of the picked element after its indentation is gone, and keeps its lines', () => {
+    const text = SOURCE.match(/function extractContext\(el\) \{[\s\S]*?textContent: (.*),\n/)?.[1];
+    assert.ok(text);
+    const of = (textContent) => runInNewContext(text, { clone: { textContent } });
+    const pad = '\r\n' + ' '.repeat(600);
+    assert.equal(of(`${pad}Starter  plan${pad}\t${pad}$9 a month${pad}`), 'Starter plan\n$9 a month');
+    assert.equal(of('x'.repeat(600)).length, 500);
+    assert.equal(of(null), '');
+  });
+
   for (const annotated of [false, true]) {
     for (const outcome of ['created', 'failed', 'superseded']) {
       it(`${annotated ? 'annotated' : 'plain'} generation checkpoints only its acknowledged current session (${outcome})`, async () => {
@@ -263,6 +273,15 @@ describe('live-browser source contracts', () => {
       /function onPendingRollbackClick\(\)[\s\S]*?\/manual-edit-repair-decision[\s\S]*?action: 'rollback'/,
       'Rollback should be an explicit user decision through the repair-decision endpoint',
     );
+    const decisions = SOURCE.slice(SOURCE.indexOf('async function onPendingKeepFixingClick'), SOURCE.indexOf('function manualEditEventForCurrentPage'));
+    assert.equal(
+      decisions.match(/if \(!res\.ok\) \{[\s\S]{0,140}?if \(endManualApplyDecision\(/g)?.length,
+      2,
+      'Keep fixing and Rollback should both say what the server could not do, and offer Apply again',
+    );
+    for (const error of ['manual_edit_rollback_incomplete', 'manual_edit_transaction_missing', 'manual_edit_transaction_not_read', 'manual_edit_repair_transaction_missing']) {
+      assert.ok(decisions.includes(error + ':'), error);
+    }
     const applyStart = SOURCE.indexOf('async function onPendingPillClick');
     const applyEnd = SOURCE.indexOf('async function onPendingTrashClick', applyStart);
     const applyFn = SOURCE.slice(applyStart, applyEnd);
@@ -508,6 +527,31 @@ describe('live-browser source contracts', () => {
       /function ensureAcceptedDomClean\(pending, recoveryRevision\) \{[\s\S]{0,250}?deferredRecoverySuperseded\(pending\?\.id, recoveryRevision\)[\s\S]*?setTimeout\(function\(\) \{[\s\S]{0,180}?deferredRecoverySuperseded\(pending\?\.id, recoveryRevision\)[\s\S]{0,180}?location\.reload\(\);/,
       'accepted-session cleanup and its reload fallback must yield to a newer Live session',
     );
+  });
+
+  it('keeps the bar when an error names neither the current nor the stored session', () => {
+    const branch = SOURCE.match(/case 'error':\s*if \(pendingAcceptedSession[\s\S]*?setLiveState\('PICKING'\);\s*break;/)?.[0];
+    assert.ok(branch);
+    const run = (id, current, stored) => {
+      const calls = [];
+      const log = (name) => (...args) => { calls.push([name, ...args].join(' ')); };
+      const context = {
+        currentSessionId: current, pendingAcceptedSession: null, awaitingAcceptResult: null,
+        console: { error() {} },
+        maybeCompleteSteer: () => false,
+        loadSession: () => (stored ? { id: stored } : null),
+        showToast: log('toast'), markSessionHandled: log('handled'), cleanup: log('cleanup'),
+        clearSession: log('clear'), hideBar: log('hideBar'), renderEditBadge: log('badge'), setLiveState: log('state'),
+      };
+      runInNewContext(`((msg) => { switch (msg.type) { ${branch} } })`, context)({ type: 'error', id, message: 'refused' });
+      return calls;
+    };
+    const reset = ['hideBar', 'badge hidden', 'state PICKING'];
+    assert.deepEqual(run('ab12cd34', 'cafe0123', 'cafe0123'), ['toast Error: refused 5000']);
+    assert.deepEqual(run('ab12cd34', null, null), ['toast Error: refused 5000']);
+    assert.deepEqual(run('cafe0123', 'cafe0123', 'cafe0123'), ['toast Error: refused 5000', 'handled', 'cleanup']);
+    assert.deepEqual(run('cafe0123', null, 'cafe0123'), ['toast Error: refused 5000', 'clear', ...reset]);
+    assert.deepEqual(run(undefined, 'cafe0123', 'cafe0123'), ['toast Error: refused 5000', ...reset]);
   });
 
   it('never runs accept or discard structural fallbacks inside framework-owned HMR DOM', () => {
@@ -1738,7 +1782,7 @@ function pendingDockHarness(storage) {
   const names = [
     'manualApplyStateKey', 'readStoredManualApplyState', 'writeManualApplyState', 'storeManualApplyState', 'clearStoredManualApplyState',
     'shouldResumeManualApplyLoading', 'manualApplyLoadingText',
-    'renderPendingDockControls', 'setPendingApplyLoading', 'showManualApplyDecision', 'updatePendingCounter', 'numberOrNull',
+    'renderPendingDockControls', 'setPendingApplyLoading', 'showManualApplyDecision', 'updatePendingCounter', 'closeManualApplyDecision', 'numberOrNull',
     'manualEditEventForCurrentPage', 'handleManualEditActivity',
   ];
   const functions = overlayFunctions(names);
@@ -1803,5 +1847,50 @@ describe('Pending dock after Rollback', () => {
     const click = runInNewContext(`${SOURCE.match(/async function onPendingRollbackClick\(\) \{[\s\S]*?\n  \}/)[0]}\nonPendingRollbackClick`, context);
     await click();
     assertNormalDock(context);
+  });
+
+  it('ends a repair decision with Apply and Discard enabled and the old buttons gone, whatever the server answered', async () => {
+    const cut = (from, to) => SOURCE.slice(SOURCE.indexOf(from), SOURCE.indexOf(to));
+    const code = cut('  function renderPendingDockControls(', '  function maybeShowFirstSaveToast(')
+      + cut('  // Offers Apply and Discard again', '  function manualEditEventForCurrentPage(')
+      + cut('  function numberOrNull(', '  function remainingManualEditCount(');
+    const run = async (status, body) => {
+      const el = () => ({ style: {}, dataset: { count: '2' }, setAttribute() {}, disabled: true });
+      const names = ['pendingDockEl', 'pendingPillEl', 'pendingPillLabelEl', 'pendingPillCountEl', 'pendingTrashBtn', 'pendingPillSpinnerEl', 'pendingKeepFixingBtn', 'pendingRollbackBtn'];
+      const toasts = [];
+      const nothing = () => {};
+      const stubs = {
+        ...Object.fromEntries(names.map((name) => [name, el()])),
+        PORT: 1, TOKEN: 't', location: { pathname: '/' }, confirm: () => true, console: { warn: nothing, error: nothing },
+        fetch: async () => ({ ok: status === 200, status, json: async () => body }),
+        showToast: (text) => toasts.push(text),
+        shouldResumeManualApplyLoading: () => false,
+        readStoredManualApplyState: () => null,
+        pendingApplyLabel: () => 'Apply edits',
+        manualApplyLoadingText: () => '',
+      };
+      for (const name of ['retryDeclinedAgentTargets', 'storeManualApplyState', 'clearStoredManualApplyState', 'schedulePendingDockPosition', 'refreshLiveControlsForManualApply', 'playPendingIntroAnimation', 'hidePendingApplyDock']) stubs[name] = nothing;
+      await new Function(...Object.keys(stubs), 'let pendingApplyInFlight = false;' + code + 'return onPendingRollbackClick();')(...Object.values(stubs));
+      return {
+        toast: toasts.join('|'),
+        closed: !stubs.pendingPillEl.disabled && !stubs.pendingTrashBtn.disabled && [stubs.pendingKeepFixingBtn, stubs.pendingRollbackBtn].every((b) => b.style.display === 'none'),
+      };
+    };
+    const kept = '.impeccable/live/cache/x.json';
+    const failed = { rollbackFailures: [{ file: 'web/index.html' }], keptIn: kept };
+    for (const [status, body, says] of [
+      [200, { remainingCount: 2 }, /^Rolled back source/],
+      [409, { error: 'manual_edit_rollback_incomplete', rollback: failed, remainingCount: 2 }, /^Not rolled back: web\/index\.html\..*cache\/x\.json/],
+      [409, { error: 'manual_edit_transaction_missing', rollback: null, keptApplies: [kept], remainingCount: 2 }, /^Nothing was rolled back.*cache\/x\.json/],
+      [409, { error: 'manual_edit_transaction_not_read', file: 'the-file' }, /^Nothing was rolled back: the-file/],
+    ]) {
+      const { toast, closed } = await run(status, body);
+      assert.match(toast, says);
+      assert.ok(closed, toast);
+    }
+    // Any other error leaves the decision open.
+    const other = await run(500, {});
+    assert.match(other.toast, /^Rollback failed/);
+    assert.equal(other.closed, false);
   });
 });

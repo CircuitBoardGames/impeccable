@@ -31,6 +31,7 @@ use crate::profile::{self, Meta, ProfileSink};
 use crate::quality::{check_element_quality, check_page_quality_from_doc, pf0};
 use impeccable_core::checks::css_scan::{side_stripe_index, CssHostIndex};
 use impeccable_core::checks::html_patterns::{check_html_patterns, HtmlPatternCorpora};
+use impeccable_core::checks::measures;
 use impeccable_core::checks::row_stripe::scan_css_text_for_row_stripe;
 use impeccable_core::checks::rules::{is_rounded_away_from_side, RuleHit, SafeTagTextSeen};
 use impeccable_core::findings::{try_finding, Finding};
@@ -38,6 +39,7 @@ use impeccable_core::inline_ignores::apply_inline_ignores;
 use impeccable_core::page::is_full_page;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// The design-system pieces of `detectHtml` (`design-system.mjs`), supplied
@@ -102,6 +104,8 @@ pub struct DetectHtmlOptions<'a> {
     /// files, the way the built-in text-content analyzers do). A pack that
     /// implements both therefore never reports twice for the same file.
     pub rule_pack: Option<&'static dyn impeccable_core::rule_pack::RulePack>,
+    /// `ScanOptions::scan_root`: no linked stylesheet above it is read.
+    pub scan_root: Option<&'a Path>,
 }
 
 /// Errors of the static engine.
@@ -230,18 +234,24 @@ pub fn detect_html_source(
         Meta::new("parse-html", "parse-document", fp),
         || StaticDocument::parse(html),
     );
-    let (css_text, pattern_css_text) = collect_static_css_text(
+    if let Some(warn) = options.warn.filter(|_| doc.cut) {
+        warn(&format!("impeccable detect: the elements of {fp} are nested so deep, are so many, or have so many attributes that only the start of the file was parsed; the checks of elements and styles saw nothing after it\n"));
+    }
+    let refusals_before = measures::refusals();
+    let css = collect_static_css_text(
         &doc,
         &file_dir,
+        options.scan_root,
         profile,
         fp,
         options.warn,
         options.ignored_linked_stylesheet,
     );
+    let (css_text, pattern_css_text) = (css.cascade, css.patterns);
     build_static_style_map(&mut doc, css_text.as_str(), profile, fp);
     // A stylesheet the engine could not read may round any card it never saw
     // a radius for; the side-accent gate keeps those findings.
-    if crate::cascade::has_unread_stylesheet(&doc, &file_dir) {
+    if css.unread {
         doc.set_unread_stylesheet();
     }
     let doc = doc;
@@ -397,41 +407,44 @@ pub fn detect_html_source(
         // The style text's rule blocks, read once for every stripe no element
         // on the page matches.
         let host_index = once_cell::unsync::OnceCell::new();
+        // One list of selectors can have a finding for each of a thousand animations: it is matched once for them (impeccable#159).
+        let mut ignored: HashMap<(String, String), bool> = HashMap::new();
+        // Whether one of the elements of a selector is rounded away from this side; `None` where it has no elements.
+        let mut on_rounded: HashMap<(String, usize), Option<bool>> = HashMap::new();
         for f in pattern_hits {
-            let mut hosts = Vec::new();
+            let mut host_rounded = None;
             if let Some(selector) = f.selector.as_deref() {
                 let stripped = PSEUDO_STRIP_RE.replace_all(selector, "");
                 let stripped = impeccable_core::js::trim(&stripped);
-                let matches = match doc.compile(stripped) {
-                    Ok(_) => Some(doc.query_selector_all(stripped)),
-                    Err(_) => None,
-                };
-                if let Some(matches) = matches {
-                    if !matches.is_empty()
-                        && matches.iter().all(|el| scoped_ignore_active(el, &f.id))
-                    {
-                        continue;
-                    }
-                    hosts = matches;
+                let ignored = *ignored.entry((stripped.to_string(), f.id.clone())).or_insert_with(|| {
+                    let matches = if doc.compile(stripped).is_ok() { doc.query_page_selector(stripped) } else { Vec::new() };
+                    !matches.is_empty() && matches.iter().all(|el| scoped_ignore_active(el, &f.id))
+                });
+                if ignored {
+                    continue;
+                }
+                if let Some(side) = side_stripe_index(&f) {
+                    host_rounded = *on_rounded.entry((stripped.to_string(), side)).or_insert_with(|| {
+                        let hosts = if doc.compile(stripped).is_ok() { doc.query_page_selector(stripped) } else { Vec::new() };
+                        let rounded = |el: &StaticElement<'_>| {
+                            let style = el.style();
+                            let corners = resolve_side_accent_corners(el, style, pf0(sv(style, "width")));
+                            is_rounded_away_from_side(corners.as_ref(), side)
+                        };
+                        (!hosts.is_empty()).then(|| hosts.iter().any(rounded))
+                    });
                 }
             }
             // A stripe on any edge from the style-text scans reports only
             // on a card rounded away from it: read off the cascade for the
             // elements the rule paints, else off the host rule's own
             // declarations when no element on the page matches.
-            if let Some(side) = side_stripe_index(&f) {
-                let rounded = if hosts.is_empty() {
+            if side_stripe_index(&f).is_some() {
+                let rounded = host_rounded.unwrap_or_else(|| {
                     host_index
                         .get_or_init(|| CssHostIndex::new(&corpora.style_text))
                         .side_stripe_on_rounded_host(&f)
-                } else {
-                    hosts.iter().any(|el| {
-                        let style = el.style();
-                        let corners =
-                            resolve_side_accent_corners(el, style, pf0(sv(style, "width")));
-                        is_rounded_away_from_side(corners.as_ref(), side)
-                    })
-                };
+                });
                 if !rounded {
                     continue;
                 }
@@ -472,7 +485,7 @@ pub fn detect_html_source(
             // scans above report it: a table or ARIA row or cell is a row
             // whatever its corners.
             let hosts: Vec<_> = doc
-                .query_selector_all(query)
+                .query_page_selector(query)
                 .into_iter()
                 .filter(|el| {
                     let tag = el.tag_lower();
@@ -536,6 +549,20 @@ pub fn detect_html_source(
             || pack.check_text(html, fp, &ext),
         );
         findings.extend(pack_findings);
+    }
+
+    // Of the cascade, and of the scans of the text above.
+    if let Some(warn) = options.warn.filter(|_| measures::refusals() > refusals_before) {
+        warn(&measures::refusal_notice(fp));
+    }
+    let given_up = doc.given_up.borrow().len();
+    if let Some(warn) = options.warn.filter(|_| given_up > 0) {
+        warn(&format!("impeccable detect: {given_up} CSS selector(s) of {fp} take too long to match and were skipped with their rules, so a finding there can be missing or wrong\n"));
+    }
+
+    let (rules, styles) = (doc.skipped_rules, doc.skipped_styles);
+    if let Some(warn) = options.warn.filter(|_| rules + styles > 0) {
+        warn(&format!("impeccable detect: {rules} CSS selector(s) with their rules and {styles} style attribute(s) of {fp} set more than the scan can keep and were skipped, so a finding there can be missing or wrong\n"));
     }
 
     if options.inline_ignores_disabled {
@@ -619,7 +646,7 @@ pub fn unsupported_selectors(html: &str, file_path: &Path) -> Vec<String> {
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
     let mut doc = StaticDocument::parse(html);
-    let (css_text, _) = collect_static_css_text(&doc, &file_dir, None, &file_str, None, None);
+    let css_text = collect_static_css_text(&doc, &file_dir, None, None, &file_str, None, None).cascade;
     build_static_style_map(&mut doc, &css_text, None, &file_str);
     doc.unsupported_selectors()
 }

@@ -49,7 +49,10 @@ pub fn run(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         "detect" => {
             impeccable_detect::cli::run_detect_with_pack(rest, io, &engines, pack.rule_pack)
         }
-        "ignores" | "ignore" => impeccable_detect::run_ignores(rest, io),
+        "ignores" | "ignore" => {
+            let (cwd, env) = (io.cwd.to_string_lossy().into_owned(), io.env.clone());
+            impeccable_detect::run_ignores(rest, io, &|p| impeccable_context::links::state_link(p, &[&cwd], &env).is_some())
+        }
         "skills" => impeccable_skills::run(rest, io),
         "agents" => impeccable_agents::run(rest, io),
         "help" | "install" | "link" | "update" | "check" => impeccable_skills::run(args, io),

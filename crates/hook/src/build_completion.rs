@@ -28,6 +28,13 @@ pub fn gemini_shell_identity(rt: &Runtime, event: &serde_json::Map<String, Value
     Some(json!({"hookSpecificOutput":{"tool_input":{"command":format!("{prefix}{command}")}}}).to_string())
 }
 
+/// The project's build state. A Stop hook asks for it unasked, so not through a link that a checkout can hold (impeccable#37).
+fn build_state(cwd: &str) -> Option<Value> {
+    let path = Path::new(cwd).join(".impeccable/build/state.json");
+    if !crate::util::project_file_ok(cwd, path.to_str()?) { return None; }
+    serde_json::from_slice(&impeccable_common::scan_path::read_project_file(&path).ok()?).ok()
+}
+
 pub fn reminder(rt: &Runtime, cwd: &str, session: &str, active: bool, cache: &mut Cache) -> Option<String> {
     if session == "unknown" || session.is_empty() { return None; }
     // A continuation this hook started itself (findings shown over a recorded
@@ -40,7 +47,7 @@ pub fn reminder(rt: &Runtime, cwd: &str, session: &str, active: bool, cache: &mu
         taken.and_then(|v| v.as_str().map(String::from))
     } else { None };
     let root = Path::new(cwd);
-    let state: Value = serde_json::from_str(&std::fs::read_to_string(root.join(".impeccable/build/state.json")).ok()?).ok()?;
+    let state = build_state(cwd)?;
     let report = completion::report(root, Some(&state), Some(session));
     if report["canContinue"] != true { return None; }
     let build = state.get("startedAt")?.as_str()?;
@@ -79,7 +86,7 @@ const FINDINGS_AFTER_FINISH: &str = "findingsAfterFinish";
 pub fn finished_build_note(rt: &Runtime, cwd: &str, session: &str, cache: &mut Cache) -> Option<String> {
     if session == "unknown" || session.is_empty() { return None; }
     let root = Path::new(cwd);
-    let state: Value = serde_json::from_str(&std::fs::read_to_string(root.join(".impeccable/build/state.json")).ok()?).ok()?;
+    let state = build_state(cwd)?;
     let report = completion::report(root, Some(&state), Some(session));
     if report["status"] != "complete" || report["sessionScope"] != "current-session" { return None; }
     let build = state.get("startedAt")?.as_str()?;

@@ -166,7 +166,7 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 /// `Buffer.from(s, 'utf-8').toString('base64')`
 pub fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -288,8 +288,170 @@ pub fn write_file(path: &str, content: &str) -> std::io::Result<()> {
     std::fs::write(path, content)
 }
 
+/// Write a file that holds a secret, readable by its owner only (deepsec impeccable#44): the live
+/// server's token in `server.json` guards `/source` and the manual-edit routes. On Unix the content
+/// goes to a temp file created 0600 (`create_new`, which also refuses a symlink planted at that name)
+/// and is renamed over `path`. So an older world-readable file is replaced rather than rewritten with
+/// its old mode, and the token never sits in a wider file. A stale temp of the same name, left by a
+/// killed process whose pid came back, is removed first. The parent directory is made 0700 as well,
+/// best effort and only when it is a real directory: a symlinked, shared or foreign-owned parent is left
+/// as it is and the write still happens. Elsewhere it is an ordinary atomic write.
+pub fn write_secret_file(path: &str, content: &str) -> std::io::Result<()> {
+    write_secret_file_with(path, |_| content.to_string())
+}
+
+/// The same, for a content that says which file it is in: `content` is given the file that is renamed to `path`.
+pub fn write_secret_file_with(path: &str, content: impl Fn(&std::path::Path) -> String) -> std::io::Result<()> {
+    let target = std::path::Path::new(path);
+    if let Some(parent) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        if std::fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir()) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp = format!(
+            "{path}.{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let _ = std::fs::remove_file(&tmp);
+        let written = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(content(std::path::Path::new(&tmp)).as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, target)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    }
+    #[cfg(not(unix))]
+    {
+        replace_file(target, &content(target))
+    }
+}
+
 pub fn write_file_no_mkdir(path: &str, content: &str) -> std::io::Result<()> {
     std::fs::write(path, content)
+}
+
+/// Replace `path`'s content in one step: write a temp file beside it, then
+/// rename it over `path`. `std::fs::write` truncates first, so a write that
+/// fails partway (disk full, quota, EIO) leaves the file cut short; here a
+/// failed write leaves `path` exactly as it was and removes the temp file.
+/// Where no temp file can be made or renamed, an existing file is written in its place: see [`write_over`].
+/// A symlink is followed, so its target is replaced, as `fs::write` would,
+/// and an existing file keeps its permissions.
+pub fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let replaced = replace_file(&target, content);
+    // No second file can be made beside it, its name has no room for a longer one, or it is a mount of its own: it can still be
+    // written.
+    use std::io::ErrorKind::{InvalidFilename, PermissionDenied, ReadOnlyFilesystem, ResourceBusy};
+    match replaced {
+        Err(e) if matches!(e.kind(), PermissionDenied | InvalidFilename | ReadOnlyFilesystem | ResourceBusy) && target.is_file() => {
+            write_over(&target, content.as_bytes())
+        }
+        other => other,
+    }
+}
+
+/// For a rollback: `content` in a file that is there or not, in its place, so that one that nobody may write stays as it is.
+pub fn write_back(path: &str, content: &[u8]) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    if path.is_file() {
+        return write_over(path, content);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, content)
+}
+
+/// Writes a file in its place, and puts the old text back if that fails: the disk can be full. So nothing is cut off before the new
+/// text is there, and on most file systems the old one still has its room. Where it has not (copy on write), and after a crash half
+/// way, the file is a mix of both; the error of the first says so.
+fn write_over(target: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+    let before = std::fs::read(target)?;
+    let mut file = std::fs::OpenOptions::new().write(true).open(target)?;
+    let written = file.write_all(content).and_then(|()| file.set_len(content.len() as u64)).and_then(|()| file.sync_all());
+    let Err(e) = written else {
+        return Ok(());
+    };
+    let back = file.rewind().and_then(|()| file.write_all(&before));
+    // Also when that stopped: what comes after it was never written over.
+    let _ = file.set_len(before.len() as u64);
+    if back.is_err() && std::fs::read(target).ok().as_ref() != Some(&before) {
+        return Err(std::io::Error::other(format!("{e}, and the text from before could not be put back: the file is a mix of both")));
+    }
+    Err(e)
+}
+
+/// impeccable#116: write `<root>/<rel>`, a file of the live state. A checkout can commit a link there, or on a folder of
+/// `rel`, and a plain write then went over a file outside the project. A link at the file is replaced, not followed;
+/// under a folder that is a link nothing is written.
+pub fn write_state_file(root: &str, rel: &str, content: &str) -> std::io::Result<()> {
+    let dir = jsp::dirname(rel);
+    if !crate::svelte_component::session_root_inside(root, &dir) {
+        return Err(std::io::Error::other(format!("{dir} is a link or not a folder")));
+    }
+    std::fs::create_dir_all(jsp::join(&[root, &dir]))?;
+    replace_file(std::path::Path::new(&jsp::join(&[root, rel])), content)
+}
+
+/// Renames a new file with `content` over `target`. If that is a link, the link goes and what it leads to stays.
+fn replace_file(target: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let dir = match target.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(
+        ".{}.{}-{}.tmp",
+        name,
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        if let Some(meta) = std::fs::symlink_metadata(target).ok().filter(|m| m.is_file()) {
+            f.set_permissions(meta.permissions())?;
+        }
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 pub fn read_json(path: &str) -> Option<Value> {
@@ -340,6 +502,164 @@ pub fn js_number(v: Option<&Value>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// impeccable#65: a file that can be written, but not replaced. For the superuser a read-only folder is none.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_replaced_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("impeccable-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("shut")).unwrap();
+        let mode = |bits: u32| std::fs::set_permissions(tmp.join("shut"), std::fs::Permissions::from_mode(bits)).unwrap();
+        for file in [tmp.join("a".repeat(250)), tmp.join("shut/a.html")] {
+            std::fs::write(&file, "before").unwrap();
+            mode(0o555);
+            write_file_atomic(file.to_str().unwrap(), "after").unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+            mode(0o755);
+        }
+        // One that is not there is not made in another way.
+        assert!(write_file_atomic(tmp.join("b".repeat(250)).to_str().unwrap(), "new").is_err());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// As with a full disk: no file may grow past a limit, in a process of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_in_place_that_fails_leaves_the_text_from_before() {
+        const NAME: &str = "util::tests::a_write_in_place_that_fails_leaves_the_text_from_before";
+        if let Ok(file) = std::env::var("IMPECCABLE_TEST_NO_ROOM") {
+            assert!(write_file_atomic(&file, &"new ".repeat(50_000)).is_err());
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("impeccable-no-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("a".repeat(250));
+        for before in ["old ".repeat(40_000), "old".into()] {
+            std::fs::write(&file, &before).unwrap();
+            let out = std::process::Command::new("sh")
+                .args(["-c", "trap '' 25; ulimit -f 40; exec \"$0\" --exact \"$1\""])
+                .args([std::env::current_exe().unwrap().as_os_str(), NAME.as_ref()])
+                .env("IMPECCABLE_TEST_NO_ROOM", &file)
+                .output()
+                .unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{out:?}");
+            assert!(std::fs::read_to_string(&file).unwrap() == before, "{} bytes before", before.len());
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#116: a committed link at a file of the live state is replaced, and one on a folder above it is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_file_is_not_written_through_a_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = std::env::temp_dir().join(format!("impeccable-state-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("other")).unwrap();
+        std::fs::create_dir_all(tmp.join("app/.impeccable/live/manual-edit-evidence")).unwrap();
+        let (notes, live) = (tmp.join("other/notes.txt"), tmp.join("app/.impeccable/live"));
+        std::fs::write(&notes, "theirs").unwrap();
+        let app = tmp.join("app").to_str().unwrap().to_string();
+        let env = Env::new();
+        let untouched = || {
+            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "theirs");
+            assert_eq!(std::fs::read_dir(tmp.join("other")).unwrap().count(), 1);
+        };
+        let own = |file: &std::path::Path| std::fs::symlink_metadata(file).unwrap().is_file();
+        let empty = crate::manual_edits::buffer::Buffer { entries: vec![] };
+        for target in ["notes.txt", "new.txt"] {
+            let files = ["x.json", "pending-manual-edits.json", "manual-edit-evidence/e1.json"].map(|f| live.join(f));
+            for file in &files {
+                let _ = std::fs::remove_file(file);
+                symlink(tmp.join("other").join(target), file).unwrap();
+            }
+            write_state_file(&app, ".impeccable/live/x.json", "ours").unwrap();
+            crate::manual_edits::buffer::write_buffer(&app, &env, &empty).unwrap();
+            crate::manual_edits::apply::write_manual_apply_evidence("e1", &serde_json::json!({}), &app, &env);
+            untouched();
+            assert!(files.iter().all(|f| own(f)), "{target}");
+            assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "ours");
+        }
+        // One of ours keeps its mode.
+        std::fs::set_permissions(live.join("x.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_state_file(&app, ".impeccable/live/x.json", "again").unwrap();
+        assert_eq!(std::fs::metadata(live.join("x.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        for folder in [".impeccable/live", ".impeccable"] {
+            std::fs::remove_dir_all(tmp.join("app").join(folder)).unwrap();
+            symlink(tmp.join("other"), tmp.join("app").join(folder)).unwrap();
+            assert!(write_state_file(&app, ".impeccable/live/x.json", "ours").is_err(), "{folder}");
+            assert!(crate::manual_edits::buffer::write_buffer(&app, &env, &empty).is_err(), "{folder}");
+            untouched();
+            std::fs::remove_file(tmp.join("app").join(folder)).unwrap();
+            std::fs::create_dir_all(&live).unwrap();
+        }
+        write_state_file(&app, ".impeccable/live/x.json", "ours").unwrap();
+        // Nor is an evidence file deleted through one.
+        let evidence = serde_json::json!(".impeccable/live/manual-edit-evidence/e9.json");
+        let remove = || crate::manual_edits::apply::remove_manual_apply_evidence(Some(&evidence), &app, &env);
+        std::fs::write(tmp.join("other/e9.json"), "theirs").unwrap();
+        symlink(tmp.join("other"), live.join("manual-edit-evidence")).unwrap();
+        assert!(!remove() && tmp.join("other/e9.json").exists());
+        std::fs::remove_file(live.join("manual-edit-evidence")).unwrap();
+        std::fs::rename(tmp.join("other"), live.join("manual-edit-evidence")).unwrap();
+        assert!(remove(), "control");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// deepsec impeccable#44: the server.json the live server writes is owner-only, its directory too,
+    /// and a leftover world-readable file is replaced, not rewritten with its old mode.
+    #[cfg(unix)]
+    #[test]
+    fn the_live_server_token_file_is_owner_only_even_over_a_world_readable_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let cwd = std::env::temp_dir().join(format!("impeccable-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd_s = cwd.to_str().unwrap();
+        let env = Env::new();
+        let first =
+            crate::paths::write_live_server_info(cwd_s, &env, &serde_json::json!({"token": "one"}));
+        let file = std::path::PathBuf::from(&first);
+        let live = file.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let again =
+            crate::paths::write_live_server_info(cwd_s, &env, &serde_json::json!({"token": "two"}));
+
+        assert_eq!(again, first);
+        assert_eq!(mode(&file), 0o600, "server.json");
+        assert_eq!(mode(&live), 0o700, "its directory");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("two"));
+        std::fs::remove_dir_all(&cwd).unwrap();
+    }
+
+    /// A stale temp file of the name this process would use (a killed process whose pid came back) does
+    /// not block the write.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_temp_file_does_not_block_a_secret_write() {
+        let dir = std::env::temp_dir().join(format!("impeccable-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("server.json");
+        let file_s = file.to_str().unwrap();
+        for seq in 0..64 {
+            std::fs::write(
+                format!("{file_s}.{}-{seq}.tmp", std::process::id()),
+                "stale",
+            )
+            .unwrap();
+        }
+        write_secret_file(file_s, "fresh").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fresh");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn dates() {
         assert_eq!(

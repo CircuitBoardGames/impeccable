@@ -159,7 +159,7 @@ pub fn capture(
         return;
     }
     // A formatter, stale event, or concurrent write invalidates attribution.
-    if std::fs::read_to_string(file).ok().as_deref() != Some(expected.as_str()) {
+    if impeccable_common::scan_path::read_project_file(file.as_ref()).ok().as_deref() != Some(expected.as_bytes()) {
         return;
     }
     let findings = detector_detect_text(original, file, &HookScanOptions { rule_pack: rt.rule_pack, ..HookScanOptions::default() });

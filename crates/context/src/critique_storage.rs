@@ -2,6 +2,7 @@
 
 use crate::context::resolve_project_root;
 use crate::jsp;
+use crate::links::{critique_links_message, is_link, refused_link, ContextLink};
 use crate::target_args::TargetOptions;
 use crate::target_slug::{legacy_slug_from_target, slug_from_target};
 use crate::util::{exists, iso_now, js_trim, json_pretty, node_read_error, read_dir_names, safe_read, Env};
@@ -164,10 +165,8 @@ fn is_snapshot_name(f: &str) -> bool {
         if b.len() < idx + 5 {
             return false;
         }
-        for j in idx + 1..idx + 5 {
-            if !b[j].is_ascii_digit() {
-                return false;
-            }
+        if !b[idx + 1..idx + 5].iter().all(u8::is_ascii_digit) {
+            return false;
         }
         idx += 5;
     }
@@ -188,6 +187,32 @@ pub fn list_snapshots(suffix: &str, cwd: &str, env: &Env) -> Vec<String> {
     let mut names: Vec<String> = names.into_iter().filter(|f| is_snapshot_name(f) && f.ends_with(suffix)).collect();
     names.sort();
     names.into_iter().map(|f| jsp::join(&[&dir, &f])).collect()
+}
+
+/// The links in the place of the folder of the snapshots, or of a snapshot whose name ends in one of `suffixes`, that are neither
+/// read nor written through (impeccable#146). No linked snapshot is skipped: an older one would then pass for the latest.
+pub fn critique_links(suffixes: &[String], cwd: &str, env: &Env) -> Vec<ContextLink> {
+    let dir = get_critique_dir(cwd, env);
+    let (root, abs_cwd) = (jsp::dirname(&jsp::dirname(&dir)), jsp::resolve(cwd, &[]));
+    let cwds = [root.as_str(), abs_cwd.as_str()];
+    if let Some(link) = refused_link(&dir, &cwds, env) {
+        return vec![link];
+    }
+    let snapshots = suffixes.iter().flat_map(|suffix| list_snapshots(suffix, cwd, env));
+    snapshots.filter(|f| is_link(f.as_ref())).filter_map(|f| refused_link(&f, &cwds, env)).collect()
+}
+
+/// Whether the command has to stop for one, which it then has said.
+fn stops_at_a_link(slugs: &[String], cwd: &str, env: &Env, io: &mut Io) -> bool {
+    let suffixes: Vec<String> = slugs.iter().map(|slug| format!("__{slug}.md")).collect();
+    stops_at(critique_links(&suffixes, cwd, env), io)
+}
+
+fn stops_at(links: Vec<ContextLink>, io: &mut Io) -> bool {
+    if !links.is_empty() {
+        io.err(&format!("CRITIQUE_IS_A_LINK: {}\n", critique_links_message(&links)));
+    }
+    !links.is_empty()
 }
 
 pub struct Snapshot {
@@ -278,6 +303,8 @@ fn read_newest_snapshot(slug: &str, cwd: &str, env: &Env) -> Option<Snapshot> {
 }
 
 /// JS #660: readNewestSnapshotForIdentity(slug, targetIdentity).
+// Reads every snapshot front to back, as the JS does; `next_back` would skip reads.
+#[allow(clippy::double_ended_iterator_last)]
 fn read_newest_snapshot_for_identity(slug: &str, target_identity: Option<&str>, cwd: &str, env: &Env) -> Option<Snapshot> {
     let want = target_identity.map(|s| s.to_string());
     list_snapshots(&format!("__{}.md", slug), cwd, env)
@@ -465,6 +492,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 io.err("usage: write <slug-or-target> <body-file>\n");
                 return 1;
             };
+            // A new snapshot is a new file, so only the folder counts.
+            if stops_at_a_link(&[], &cwd, &env, io) {
+                return 1;
+            }
             let raw = match std::fs::read(body_file) {
                 Ok(b) => String::from_utf8_lossy(&b).into_owned(),
                 Err(e) => {
@@ -547,6 +578,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 io.err("usage: latest <slug-or-target> [--json]\n");
                 return 1;
             }
+            if stops_at_a_link(&slugs, &cwd, &env, io) {
+                return 1;
+            }
             let format_is_json = format == Some("--json");
             let target_fingerprint = fingerprint_target(target, &cwd);
             let target_path = resolve_local_target_path(target, &cwd);
@@ -617,6 +651,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 io.err("usage: close <resolved-target> <snapshot-file>\n");
                 return 1;
             }
+            // A snapshot that is a link itself is not closed, as before.
+            if stops_at_a_link(&[], &cwd, &env, io) {
+                return 1;
+            }
             let snapshot_file = snapshot_file.unwrap();
             if jsp::basename(snapshot_file) != snapshot_file
                 || !is_snapshot_name(snapshot_file)
@@ -659,10 +697,24 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 }
             }
         }
+        // The findings that the user does not want again, which the critique reads first. By a command, so that no link is followed.
+        "ignore" => {
+            let dir = get_critique_dir(&cwd, &env);
+            let (file, root) = (jsp::join(&[&dir, "ignore.md"]), jsp::dirname(&jsp::dirname(&dir)));
+            if stops_at(refused_link(&file, &[&root, &cwd], &env).into_iter().collect(), io) {
+                return 1;
+            }
+            let Some(text) = safe_read(&file) else { return 2 };
+            io.out(&text);
+            0
+        }
         "trend" => {
             let mut slugs = slug_candidates(rest.first().map(String::as_str), &cwd);
             if slugs.is_empty() {
                 slugs.push("null".to_string());
+            }
+            if stops_at_a_link(&slugs, &cwd, &env, io) {
+                return 1;
             }
             let limit: f64 = match rest.get(1).filter(|s| !s.is_empty()) {
                 Some(l) => js_number(l),

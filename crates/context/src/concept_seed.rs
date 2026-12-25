@@ -141,6 +141,8 @@ fn form_encode(s: &str) -> String {
     out
 }
 
+// Positional parameters kept; an options struct would only rename the same inputs.
+#[allow(clippy::too_many_arguments)]
 fn fetch_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, scope: &str, key: &str, mode: Option<&str>, grain: Option<&str>, platform: Option<&str>, reroll: usize) -> Option<Value> {
     let mut params = vec![("scope", scope.to_string()), ("key", key.to_string()), ("reroll", reroll.to_string())];
     if let Some(m) = mode {
@@ -740,6 +742,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 0;
     }
     let ctx = load_context(&cwd, &TargetOptions::default(), &env);
+    if !ctx.links.is_empty() {
+        io.out(&format!("CONTEXT_IS_A_LINK: {}\n", crate::links::links_message(&ctx.links)));
+        return 1;
+    }
     if !ctx.has_product {
         io.out("NO_PRODUCT_MD: the dice stay in the cup until product truth exists. Complete the init ask round and write PRODUCT.md first (reference/init.md), then re-run this exact command. Challengers fuse their form with facts from PRODUCT.md; without it every direction is ungrounded.\n");
         return 1;

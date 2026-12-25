@@ -111,12 +111,8 @@ pub fn insert_tag(
     };
     let after = idx + anchor.len();
     let existing_nl = read_line_ending_at(content, after);
-    let nl = if existing_nl.is_empty() {
-        le
-    } else {
-        existing_nl
-    };
-    let prefix = format!("{}{}", &content[..after], nl);
+    // Not in the JS: in the middle of a line no line end is added, since the removal cannot know of it (impeccable#121).
+    let prefix = format!("{}{}", &content[..after], existing_nl);
     let rest = &content[after + existing_nl.len()..];
     format!("{}{}{}", prefix, block, rest)
 }
@@ -128,6 +124,21 @@ static REMOVE_JSX_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"([ \t]*)\{/\*\s*impeccable-live-start\s*\*/\}[\s\S]*?\{/\*\s*impeccable-live-end\s*\*/\}([ \t]*(?:\r\n|\n|\r|$)?)").unwrap()
 });
 
+/// One block as `build_tag_block` writes it, also after a formatter.
+static OWN_BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"^\s*(?:<!--|\{/\*)\s*impeccable-live-start\s*(?:-->|\*/\})\s*(?:<script\b[^>]*\bsrc=["']http://localhost:\d+/live\.js[^"'>]*["'][^>]*>(?:\s*</script>)?\s*)?(?:<!--|\{/\*)\s*impeccable-live-end\s*(?:-->|\*/\})\s*$"#).unwrap()
+});
+
+/// impeccable#119: whether `remove_tag` would take out live mode's own script and nothing else.
+pub fn holds_only_own_tags(content: &str) -> bool {
+    [&*REMOVE_HTML_RE, &*REMOVE_JSX_RE].iter().all(|re| re.find_iter(content).all(|block| OWN_BLOCK_RE.is_match(block.as_str())))
+}
+
+/// Whether live mode's own script is in the page.
+pub fn has_own_tag(content: &str) -> bool {
+    [&*REMOVE_HTML_RE, &*REMOVE_JSX_RE].iter().any(|re| re.find_iter(content).any(|block| OWN_BLOCK_RE.is_match(block.as_str())))
+}
+
 /// JS: removeTag(content). Matches either comment style; indent-preserving.
 pub fn remove_tag(content: &str) -> String {
     let mut content = content.to_string();
@@ -138,9 +149,7 @@ pub fn remove_tag(content: &str) -> String {
                 .replacen(&content, 1, |caps: &regex::Captures| {
                     let indent = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                     let trailing = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                    if trailing.contains('\r') || trailing.contains('\n') {
-                        indent.to_string()
-                    } else if !indent.is_empty() {
+                    if trailing.contains('\r') || trailing.contains('\n') || !indent.is_empty() {
                         indent.to_string()
                     } else {
                         trailing.to_string()
@@ -213,20 +222,27 @@ struct Attr {
     full: String,
 }
 
+/// For `get_attr`, by the name of the attribute, one for each quote. Compiled once: it is asked several times for each page.
+static ATTR_RES: Lazy<std::collections::HashMap<&str, [Regex; 2]>> = Lazy::new(|| {
+    let re = |name: &str, q: &str| {
+        RegexBuilder::new(&format!("\\b{}\\s*=\\s*{q}([\\s\\S]*?){q}", crate::util::escape_regex(name))).case_insensitive(true).build().unwrap()
+    };
+    ["content", CSP_MARKER_ATTR].into_iter().map(|name| (name, ["'", "\""].map(|q| re(name, q)))).collect()
+});
+
+impl Attr {
+    /// The attribute as the page has it (`CONTENT =`), with another value.
+    fn with_value(&self, value: &str) -> String {
+        let before = &self.full[..self.full.len() - self.value.len() - self.quote.len()];
+        format!("{before}{value}{}", self.quote)
+    }
+}
+
 fn get_attr(attrs: &str, name: &str) -> Option<Attr> {
     // JS: new RegExp(`\\b${name}\\s*=\\s*(['"])([\\s\\S]*?)\\1`, 'i')
     // Emulate the backreference by trying each quote.
     let mut best: Option<(usize, Attr)> = None;
-    for q in ["'", "\""] {
-        let re = RegexBuilder::new(&format!(
-            "\\b{}\\s*=\\s*{}([\\s\\S]*?){}",
-            crate::util::escape_regex(name),
-            q,
-            q
-        ))
-        .case_insensitive(true)
-        .build()
-        .ok()?;
+    for (q, re) in ["'", "\""].into_iter().zip(&ATTR_RES[name]) {
         if let Some(c) = re.captures(attrs) {
             let whole = c.get(0).unwrap();
             let attr = Attr {
@@ -483,6 +499,47 @@ fn append_origin_to_directive(raw: &str, directive: &str, source: &str, quote: &
     )
 }
 
+/// The policy as `patch_csp_meta` writes it.
+fn patched_policy(original: &str, origin: &str, q: &str, wasm: bool) -> String {
+    let mut patched = append_origin_to_directive(original, "script-src", origin, q);
+    // The detector the overlay loads from that origin is a WebAssembly
+    // module (WASM-BUNDLE.md in the detector repo); a script-src that names the origin
+    // but not 'wasm-unsafe-eval' still refuses to compile it. Not in the
+    // JS patchCspMeta: goldens live-inject-vite-csp-meta,
+    // live-inject-csp-meta-no-connect-src and live-inject-next-jsx carry
+    // the pre-wasm form (see tests/oracle/DELTAS.md in the public repo).
+    if wasm {
+        patched = append_origin_to_directive(&patched, "script-src", "'wasm-unsafe-eval'", q);
+    }
+    patched = append_origin_to_directive(&patched, "connect-src", origin, q);
+    append_origin_to_directive(&patched, "img-src", "blob:", q)
+}
+
+/// impeccable#121: whether the policy is still what `patch_csp_meta` made of `original`, for any port, in this version or one
+/// from before the WebAssembly detector, or `original` itself, put back by hand. The undo writes `original` back: it took out
+/// what the user had changed since.
+fn is_patched_policy(now: &Attr, original: &str) -> bool {
+    // An older version wrote one space for several.
+    let parts = |csp: &str| -> Vec<String> {
+        csp.split(';').map(|part| part.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|part| !part.is_empty()).collect()
+    };
+    let is = parts(&now.value);
+    is == parts(original) || LIVE_ORIGIN_RE.find_iter(&now.value).any(|origin| {
+        [true, false].into_iter().any(|wasm| parts(&patched_policy(original, origin.as_str(), &now.quote, wasm)) == is)
+    })
+}
+
+static LIVE_ORIGIN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"http://localhost:\d+").unwrap());
+
+/// The first policy that the undo leaves as it is, because it was changed since, and what it was before live mode.
+pub fn kept_policy(content: &str) -> Option<(String, String)> {
+    find_csp_meta_tags(content).iter().find_map(|tag| {
+        let now = get_attr(&tag.attrs, "content")?;
+        let before = String::from_utf8_lossy(&base64_decode(&get_attr(&tag.attrs, CSP_MARKER_ATTR)?.value)).into_owned();
+        (!is_patched_policy(&now, &before)).then_some((now.value, before))
+    })
+}
+
 /// JS: patchCspMeta(content, port)
 pub fn patch_csp_meta(content: &str, port: i64) -> String {
     let tags = find_csp_meta_tags(content);
@@ -504,21 +561,11 @@ pub fn patch_csp_meta(content: &str, port: i64) -> String {
         // the marker keeps the raw original so revert restores its bytes.
         let original = content_attr.value.clone();
         let q = content_attr.quote.as_str();
-        let mut patched = original.clone();
-        patched = append_origin_to_directive(&patched, "script-src", &origin, q);
-        // The detector the overlay loads from that origin is a WebAssembly
-        // module (WASM-BUNDLE.md in the detector repo); a script-src that names the origin
-        // but not 'wasm-unsafe-eval' still refuses to compile it. Not in the
-        // JS patchCspMeta: goldens live-inject-vite-csp-meta,
-        // live-inject-csp-meta-no-connect-src and live-inject-next-jsx carry
-        // the pre-wasm form (see tests/oracle/DELTAS.md in the public repo).
-        patched = append_origin_to_directive(&patched, "script-src", "'wasm-unsafe-eval'", q);
-        patched = append_origin_to_directive(&patched, "connect-src", &origin, q);
-        patched = append_origin_to_directive(&patched, "img-src", "blob:", q);
+        let patched = patched_policy(&original, &origin, q, true);
         if patched == original {
             continue;
         }
-        let new_content_attr = format!("content={q}{patched}{q}");
+        let new_content_attr = content_attr.with_value(&patched);
         let marker = format!(
             "{}=\"{}\"",
             CSP_MARKER_ATTR,
@@ -554,10 +601,10 @@ pub fn revert_csp_meta(content: &str) -> String {
             continue;
         };
         let original_value = String::from_utf8_lossy(&base64_decode(&orig_attr.value)).into_owned();
-        let new_content_attr = format!(
-            "content={}{}{}",
-            content_attr.quote, original_value, content_attr.quote
-        );
+        if !is_patched_policy(&content_attr, &original_value) {
+            continue;
+        }
+        let new_content_attr = content_attr.with_value(&original_value);
         let mut new_attrs = tag.attrs.replacen(&content_attr.full, &new_content_attr, 1);
         // Remove the marker literally. The JS built a regex from the raw
         // base64, where `+` acts as a quantifier, so a marker whose value held

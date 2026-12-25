@@ -14,8 +14,17 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
 
+/// The answer to a `--file` that is not in the project (`file_leaves_project`).
+pub fn file_outside_project(file: &str) -> String {
+    crate::util::json_compact(&serde_json::json!({
+        "error": "file_outside_project",
+        "file": file,
+        "hint": "--file leaves this project, its links followed. Leave --file out, and the element is searched for, or name a source file inside this project.",
+    }))
+}
+
 /// JS: argVal(args, flag) as live-wrap.mjs spells it: `--flag=value` first,
-/// then `--flag value`.
+/// then `--flag value`. A value from the page is passed the first way: on its own it can look like a flag.
 pub fn arg_val_eq(args: &[String], flag: &str) -> Option<String> {
     let prefix = format!("{}=", flag);
     for a in args {
@@ -26,7 +35,7 @@ pub fn arg_val_eq(args: &[String], flag: &str) -> Option<String> {
     arg_val(args, flag)
 }
 
-/// JS: argVal(args, flag) as live-insert.mjs / live-accept.mjs spell it.
+/// JS: argVal(args, flag) as live-accept.mjs spells it.
 pub fn arg_val(args: &[String], flag: &str) -> Option<String> {
     let idx = args.iter().position(|a| a == flag)?;
     args.get(idx + 1).cloned()
@@ -35,6 +44,28 @@ pub fn arg_val(args: &[String], flag: &str) -> Option<String> {
 /// JS: `str.match(/^(\s*)/)[1]`
 pub fn leading_ws(line: &str) -> String {
     line.chars().take_while(|c| is_js_whitespace(*c)).collect()
+}
+
+/// impeccable#91: with this flag, for an event read from a journal, a source outside the project ends `live-wrap` and
+/// `live-insert` with this exit code, whatever they would have made of it. The preflight passes it, and so does the
+/// command printed for the agent.
+pub const INSIDE_PROJECT_FLAG: &str = "--inside-project";
+pub const SOURCE_OUTSIDE_EXIT: i32 = 3;
+
+/// Whether the flag refuses `file`; if so, stderr tells the agent to stop. It does not name the file.
+pub fn source_is_refused(args: &[String], file: &str, cwd: &str, io: &mut impeccable_common::Io) -> bool {
+    let refused = args.iter().any(|a| a == INSIDE_PROJECT_FLAG)
+        && crate::svelte_component::file_leaves_project(file, cwd);
+    if refused {
+        crate::util::eprintln(
+            io,
+            &crate::util::json_compact(&json!({
+                "error": "source_outside_project",
+                "hint": "This event was read back from a journal, and its source is outside this project. Stop: edit nothing, do not run this again without --inside-project, and do not look for the element by hand. Reply to the event with error, tell the user, and ask them to pick the element again.",
+            })),
+        );
+    }
+    refused
 }
 
 /// JS: minLeadingSpaces(lines) / deindentContent's minIndent
@@ -86,7 +117,7 @@ pub fn build_search_queries(
             let joined = list.join(" ");
             let mut sorted = list.clone();
             // Array.prototype.sort is stable; longest first.
-            sorted.sort_by(|a, b| b.encode_utf16().count().cmp(&a.encode_utf16().count()));
+            sorted.sort_by_key(|c| std::cmp::Reverse(c.encode_utf16().count()));
             queries.push(format!("class=\"{}\"", joined));
             queries.push(format!("className=\"{}\"", joined));
             for c in sorted {
@@ -484,6 +515,8 @@ impl SourceFile {
 /// JS: resolveElementMatch, grown across files. How the locator queries, and
 /// the picked text when it has at least 8 normalized chars, resolved.
 pub enum Resolution {
+    /// The file has markers of this session already: the element is in its wrapper, or in one of the variants (impeccable#96).
+    Wrapped(SourceFile),
     /// One element: the first the locator finds, or the one the text picks.
     Match(SourceFile, ElementMatch),
     /// Several elements in the file carry the text.
@@ -499,23 +532,40 @@ pub enum Resolution {
     NotFound,
 }
 
+impl Resolution {
+    /// The files it names, for `source_is_refused`.
+    pub fn files(&self) -> Vec<&str> {
+        match self {
+            Resolution::Wrapped(f) | Resolution::Match(f, _) | Resolution::Ambiguous(f, _) | Resolution::TextNotInFile(f, _) => vec![&f.path],
+            Resolution::TextInNoFile(hits) => hits.iter().map(|(path, _)| path.as_str()).collect(),
+            Resolution::NotLocated(path) => vec![path],
+            Resolution::NotFound => Vec::new(),
+        }
+    }
+}
+
 /// Resolve the locator inside one file.
 pub fn resolve_in_file(
+    id: &str,
     file: SourceFile,
     queries: &[String],
     tag: Option<&str>,
     text: Option<&str>,
 ) -> Resolution {
-    resolve_lines(file, queries, tag, text.filter(|t| text_disambiguates(t)))
+    resolve_lines(id, file, queries, tag, text.filter(|t| text_disambiguates(t)))
 }
 
 /// The in-file pass; `text` is already known to disambiguate.
 fn resolve_lines(
+    id: &str,
     file: SourceFile,
     queries: &[String],
     tag: Option<&str>,
     text: Option<&str>,
 ) -> Resolution {
+    if crate::live_accept::has_session_markers(id, &file.lines) {
+        return Resolution::Wrapped(file);
+    }
     let Some(text) = text else {
         for q in queries {
             if let Some(m) = find_element(&file.lines, q, tag) {
@@ -543,6 +593,7 @@ fn resolve_lines(
 /// candidate (the class in a `<style>` block, or on another tag) says nothing
 /// about the text and only counts when no file has a candidate.
 pub fn resolve_in_project(
+    id: &str,
     queries: &[String],
     cwd: &str,
     tag: Option<&str>,
@@ -566,7 +617,7 @@ pub fn resolve_in_project(
             &filter,
             &mut |path, content| {
                 let resolved =
-                    resolve_lines(SourceFile::from_content(path, content), queries, tag, text);
+                    resolve_lines(id, SourceFile::from_content(path, content), queries, tag, text);
                 if text.is_none() {
                     chosen = Some(resolved);
                     return true;

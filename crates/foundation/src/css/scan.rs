@@ -2,6 +2,7 @@
 //! utilities that read raw CSS (no DOM), plus the finding shapes the scanners
 //! return. The scanners themselves live in `impeccable-core`.
 
+use crate::css::measures::{resolve_var_refs_within, Budget, VarValue};
 use crate::js::{self, ci, math_max, math_min, parse_float, WS, WS_CHARS};
 use crate::js_ext_a::{
     is_word_byte, last_index_of_byte, split_commas_outside_parens, split_ws, JsMap,
@@ -10,6 +11,7 @@ use crate::rules::types::{ANY, B};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
@@ -17,8 +19,58 @@ macro_rules! re {
     };
 }
 
-/// A CSS custom-property map (`--name` -> raw value), first declaration wins.
-pub type CustomProps = JsMap<String>;
+/// The custom properties of one stylesheet text (`--name` -> raw value), first declaration wins, with the budget for all `var()`
+/// references that are resolved with them.
+#[derive(Debug, Clone)]
+pub struct CustomProps {
+    values: HashMap<String, String>,
+    /// In the order of the text.
+    names: Vec<String>,
+    budget: Budget,
+}
+
+impl Default for CustomProps {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CustomProps {
+    pub fn new() -> Self {
+        CustomProps { values: HashMap::new(), names: Vec::new(), budget: Budget::new(4 << 20) }
+    }
+    pub fn get(&self, name: &str) -> Option<&String> {
+        self.values.get(name)
+    }
+    pub fn has(&self, name: &str) -> bool {
+        self.values.contains_key(name)
+    }
+    /// A name that is there already keeps its place.
+    pub fn set(&mut self, name: &str, value: String) {
+        if self.values.insert(name.to_string(), value).is_none() {
+            self.names.push(name.to_string());
+        }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.names.iter().map(|name| (name, &self.values[name]))
+    }
+    /// `raw` with its `var()` references resolved. Empty where that is no valid value, see `resolve_var_refs_within`.
+    pub fn resolve(&self, raw: &str) -> String {
+        self.resolve_over(raw, None)
+    }
+    /// The same, where a name that is not here can be in `other`: the properties of the project, which many sheets share. The budget is
+    /// that of this sheet.
+    pub fn resolve_over(&self, raw: &str, other: Option<&CustomProps>) -> String {
+        let lookup = |name: &str| {
+            self.get(name).or_else(|| other?.get(name)).map_or(VarValue::Missing, |v| VarValue::declared(v.as_str()))
+        };
+        resolve_var_refs_within(raw, &lookup, &self.budget).map(|value| value.text).unwrap_or_default()
+    }
+    /// Pays for work with what `resolve` gave, where that work can be more than one pass over it.
+    pub fn spend(&self, bytes: usize) -> bool {
+        self.budget.spend(bytes)
+    }
+}
 
 /// A declaration block map (`prop` -> value), last declaration wins.
 pub type DeclMap = JsMap<String>;
@@ -85,14 +137,14 @@ re!(
 
 /// JS: checks.mjs#collectCssCustomProps
 pub fn collect_css_custom_props(content: &str) -> CustomProps {
-    let mut map = JsMap::new();
+    let mut props = CustomProps::new();
     for m in CUSTOM_PROP_RE.captures_iter(content) {
         let name = &m[1];
-        if !map.has(name) {
-            map.set(name, js::trim(&m[2]).to_string());
+        if !props.has(name) {
+            props.set(name, js::trim(&m[2]).to_string());
         }
     }
-    map
+    props
 }
 
 // ─── enclosingCssSelector ───────────────────────────────────────────────────
@@ -278,7 +330,7 @@ pub fn css_length_to_px(value: &str) -> Option<f64> {
     }
 }
 
-re!(ZERO_OFFSET_RE, r"^-?0(?:px|%|rem|em)?$".to_string());
+re!(ZERO_OFFSET_RE, r"^-?0(?:px|%|rem|em)?$");
 
 /// JS: checks.mjs#isZeroOffset
 pub fn is_zero_offset(value: Option<&str>) -> bool {
@@ -763,7 +815,7 @@ pub const ANIMATION_VALUE_KEYWORDS: &[&str] = &[
 
 re!(INFINITE_RE, format!(r"{B}{}{B}", ci("infinite")));
 
-re!(IDENT_RE, r"^[a-zA-Z_-][A-Za-z0-9_-]*$".to_string());
+re!(IDENT_RE, r"^[a-zA-Z_-][A-Za-z0-9_-]*$");
 
 /// JS: checks.mjs#infiniteAnimationNames
 pub fn infinite_animation_names(decls: &DeclMap) -> Vec<String> {
@@ -852,9 +904,9 @@ pub fn index_in_source_ranges(index: usize, ranges: &[(usize, usize)]) -> bool {
 
 re!(SELECTOR_COMBINATOR_RE, format!(r"[{WS_CHARS}>+~]+"));
 
-re!(ID_TOKEN_RE, r"#([A-Za-z_][A-Za-z0-9_-]*)".to_string());
+re!(ID_TOKEN_RE, r"#([A-Za-z_][A-Za-z0-9_-]*)");
 
-re!(CLASS_TOKEN_RE, r"\.([A-Za-z_][A-Za-z0-9_-]*)".to_string());
+re!(CLASS_TOKEN_RE, r"\.([A-Za-z_][A-Za-z0-9_-]*)");
 
 /// Iterate JS `/<[a-zA-Z][^>]*\b<attr>\s*=\s*["']…["']/gi` matches. With
 /// `exact` the value must equal `needle` (ASCII case-insensitive); otherwise
@@ -867,6 +919,15 @@ fn attr_tag_match_starts(content: &str, attr: &str, needle: &str, exact: bool) -
     let mut starts = Vec::new();
     let mut pos = 0usize;
     let is_quote = |b: u8| b == b'"' || b == b'\'';
+    // Linear, not quadratic (impeccable#36). Every tag start between two `>` shares one `tag_end`, and whether a
+    // position q is a matching attribute does not depend on the start. So a span's backward scan, run for its
+    // FIRST start, already finds the greatest matching q in the span. If there is one, that start matches and pos
+    // jumps past q, so no later start in the span can match; if there is none, a later start (a narrower range)
+    // cannot match either. Every later start in an already-scanned span therefore fails without a scan, which is
+    // what the per-start scan used to recompute from scratch. `<a<a<a…` with no `>` was O(n^2) here (deepsec), and
+    // the JS regex this mirrors is no better.
+    let mut tag_end_cache: Option<usize> = None;
+    let mut scanned_span: Option<usize> = None; // the tag_end of the span whose backward scan has run
     while pos < n {
         // Next `<` followed by an ASCII letter.
         let start = match (pos..n)
@@ -875,7 +936,21 @@ fn attr_tag_match_starts(content: &str, attr: &str, needle: &str, exact: bool) -
             Some(s) => s,
             None => break,
         };
-        let tag_end = (start + 1..n).find(|&i| bytes[i] == b'>').unwrap_or(n);
+        // Starts only move forward, so the first `>` after an earlier start is still the first after this one
+        // until this start reaches it.
+        let tag_end = match tag_end_cache {
+            Some(t) if start < t => t,
+            _ => {
+                let t = (start + 1..n).find(|&i| bytes[i] == b'>').unwrap_or(n);
+                tag_end_cache = Some(t);
+                t
+            }
+        };
+        if scanned_span == Some(tag_end) {
+            pos = start + 1;
+            continue;
+        }
+        scanned_span = Some(tag_end);
         // Candidate attribute positions q in (start+1, tag_end], last first
         // (greedy `[^>]*` backtracks from the longest prefix).
         let mut found: Option<usize> = None;
@@ -896,7 +971,7 @@ fn attr_tag_match_starts(content: &str, attr: &str, needle: &str, exact: bool) -
             }
             k += 1;
             k += content.len() - k - js::trim_start(&content[k..]).len();
-            if !u8_at(content, k).map_or(false, is_quote) {
+            if !u8_at(content, k).is_some_and(is_quote) {
                 continue;
             }
             k += 1;
@@ -973,4 +1048,142 @@ pub fn selector_hits_landmark(content: &str, selector: &str, ranges: &[(usize, u
     starts
         .into_iter()
         .any(|s| index_in_source_ranges(s, ranges))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The function as it was before impeccable#36, kept as the oracle: the linear rewrite must return exactly
+    // what the quadratic original did, on every input.
+    fn reference_attr_tag_match_starts(
+        content: &str,
+        attr: &str,
+        needle: &str,
+        exact: bool,
+    ) -> Vec<usize> {
+        let bytes = content.as_bytes();
+        let n = bytes.len();
+        let mut starts = Vec::new();
+        let mut pos = 0usize;
+        let is_quote = |b: u8| b == b'"' || b == b'\'';
+        while pos < n {
+            // Next `<` followed by an ASCII letter.
+            let start = match (pos..n)
+                .find(|&i| bytes[i] == b'<' && i + 1 < n && bytes[i + 1].is_ascii_alphabetic())
+            {
+                Some(s) => s,
+                None => break,
+            };
+            let tag_end = (start + 1..n).find(|&i| bytes[i] == b'>').unwrap_or(n);
+            // Candidate attribute positions q in (start+1, tag_end], last first
+            // (greedy `[^>]*` backtracks from the longest prefix).
+            let mut found: Option<usize> = None;
+            let mut q = tag_end;
+            while q > start + 2 {
+                q -= 1;
+                if q + attr.len() > n || is_word_byte(bytes[q - 1]) {
+                    continue;
+                }
+                if !bytes[q..q + attr.len()].eq_ignore_ascii_case(attr.as_bytes()) {
+                    continue;
+                }
+                // `\s*=\s*["']`
+                let mut k = q + attr.len();
+                k += content.len() - k - js::trim_start(&content[k..]).len();
+                if u8_at(content, k) != Some(b'=') {
+                    continue;
+                }
+                k += 1;
+                k += content.len() - k - js::trim_start(&content[k..]).len();
+                if !u8_at(content, k).is_some_and(is_quote) {
+                    continue;
+                }
+                k += 1;
+                let value_start = k;
+                let mut value_end = value_start;
+                while value_end < n && !is_quote(bytes[value_end]) {
+                    value_end += 1;
+                }
+                if value_end >= n {
+                    continue; // no closing quote
+                }
+                let value = &content[value_start..value_end];
+                let ok = if exact {
+                    value.eq_ignore_ascii_case(needle)
+                } else {
+                    value_contains_token(value, needle)
+                };
+                if ok {
+                    found = Some(value_end + 1);
+                    break;
+                }
+            }
+            match found {
+                Some(end) => {
+                    starts.push(start);
+                    pos = end.max(start + 1);
+                }
+                None => pos = start + 1,
+            }
+        }
+        starts
+    }
+
+    #[test]
+    fn attr_tag_match_starts_matches_the_quadratic_original() {
+        // A small alphabet that makes tags, attributes, quotes and `>` collide often.
+        // Also `>` inside a value, uppercase, NBSP and multi-byte text (review of 7775305).
+        const PARTS: [&str; 17] = [
+            " id=\"x>\"",
+            " ID='X'",
+            "\u{a0}",
+            "é",
+            "<B",
+            "<a",
+            "<",
+            ">",
+            " id=\"x\"",
+            " id='x'",
+            " class=\"y x z\"",
+            "\"",
+            "'",
+            " ",
+            "x",
+            "id",
+            "=",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 24) as usize;
+            let content: String = (0..len)
+                .map(|_| PARTS[(next() % PARTS.len() as u64) as usize])
+                .collect();
+            for (attr, needle, exact) in [("id", "x", true), ("class", "x", false)] {
+                assert_eq!(
+                    attr_tag_match_starts(&content, attr, needle, exact),
+                    reference_attr_tag_match_starts(&content, attr, needle, exact),
+                    "content {content:?}, attr {attr}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn many_tag_starts_without_a_close_are_linear() {
+        // 100k tag starts in 260 KB and no `>`. The linear scan takes milliseconds. The quadratic original takes
+        // seconds in a release build and over 2.5 minutes in a debug test build (measured), so a regression shows
+        // as this test running for minutes and then failing the bound.
+        let content = "<a id=\"q\" ".repeat(20_000) + &"<a".repeat(80_000);
+        let t = std::time::Instant::now();
+        let hits = attr_tag_match_starts(&content, "id", "x", true);
+        assert!(hits.is_empty());
+        assert!(t.elapsed().as_secs() < 5, "took {:?}", t.elapsed());
+    }
 }

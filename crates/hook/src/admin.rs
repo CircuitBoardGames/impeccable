@@ -15,7 +15,9 @@ use impeccable_context::hook_wiring::{HOOK_MANIFEST_TARGETS, claude_manifest_for
 use serde_json::{Map, Value};
 
 use crate::hook_lib::*;
-use crate::util::{exists, iso_now, js_str_cmp, js_string, json_pretty, jsp, obj_field, safe_read};
+use crate::util::{
+    exists, iso_now, js_str_cmp, js_string, json_pretty, jsp, obj_field, project_file_ok, safe_read,
+};
 
 const ACTIONS: &[&str] = &[
     "status",
@@ -47,14 +49,25 @@ fn user_claude_hook_command(skill_root: &str, win32: bool) -> String {
     format!("[ ! -f {q} ] || {q} hook")
 }
 
+fn refused(path: &str) -> String {
+    format!("refusing {path}: it is a symlink or not a regular file, or its directory resolves outside the project")
+}
+
 struct RawFile {
     exists: bool,
     malformed: bool,
     raw: Option<Value>,
 }
 
-/// JS: readRawConfigFile(filePath)
-fn read_raw_config_file(path: &str) -> RawFile {
+/// JS: readRawConfigFile(filePath). A refused path (impeccable#37) reads as malformed: it is never opened.
+fn read_raw_config_file(cwd: &str, path: &str) -> RawFile {
+    if !project_file_ok(cwd, path) && std::fs::symlink_metadata(path).is_ok() {
+        return RawFile {
+            exists: true,
+            malformed: true,
+            raw: None,
+        };
+    }
     if !exists(path) {
         return RawFile {
             exists: false,
@@ -86,13 +99,13 @@ fn config_file(cwd: &str, local: bool) -> String {
 
 /// JS: readRawHookConfig(cwd, opts)
 fn read_raw_hook_config(cwd: &str, local: bool) -> Option<Map<String, Value>> {
-    let unified = read_raw_config_file(&config_file(cwd, local)).raw;
+    let unified = read_raw_config_file(cwd, &config_file(cwd, local)).raw;
     hook_section(unified.as_ref()).cloned()
 }
 
 /// JS: readRawDetectorConfig(cwd, opts)
 fn read_raw_detector_config(cwd: &str, local: bool) -> Map<String, Value> {
-    let unified = read_raw_config_file(&config_file(cwd, local)).raw;
+    let unified = read_raw_config_file(cwd, &config_file(cwd, local)).raw;
     let merged = merge_detector_config(hook_section(unified.as_ref()), None);
     merge_detector_config(detector_section(unified.as_ref()), Some(&merged))
 }
@@ -130,7 +143,10 @@ fn existing_object(raw: Option<Value>) -> Map<String, Value> {
     }
 }
 
-fn write_json(path: &str, value: &Value) -> Result<(), String> {
+fn write_json(cwd: &str, path: &str, value: &Value) -> Result<(), String> {
+    if !project_file_ok(cwd, path) {
+        return Err(refused(path));
+    }
     std::fs::create_dir_all(jsp::dirname(path)).map_err(|e| e.to_string())?;
     std::fs::write(path, format!("{}\n", json_pretty(value))).map_err(|e| e.to_string())
 }
@@ -146,7 +162,7 @@ fn write_hook_config(
     if local {
         ensure_hook_git_excludes(rt, cwd);
     }
-    let existing = existing_object(read_raw_config_file(&file_path).raw);
+    let existing = existing_object(read_raw_config_file(cwd, &file_path).raw);
     let existing_hook_section = obj_field(&existing, "hook");
     let existing_hook = strip_detector_keys(existing_hook_section);
     let legacy_detector = pick_detector_keys(existing_hook_section);
@@ -168,7 +184,7 @@ fn write_hook_config(
         }
         next.insert("detector".into(), Value::Object(det));
     }
-    write_json(&file_path, &Value::Object(next))?;
+    write_json(cwd, &file_path, &Value::Object(next))?;
     Ok(file_path)
 }
 
@@ -183,7 +199,7 @@ fn write_detector_config(
     if local {
         ensure_hook_git_excludes(rt, cwd);
     }
-    let existing = existing_object(read_raw_config_file(&file_path).raw);
+    let existing = existing_object(read_raw_config_file(cwd, &file_path).raw);
     let next_hook = strip_detector_keys(obj_field(&existing, "hook"));
     let existing_detector_section = obj_field(&existing, "detector")
         .cloned()
@@ -201,7 +217,7 @@ fn write_detector_config(
     } else {
         next.shift_remove("hook");
     }
-    write_json(&file_path, &Value::Object(next))?;
+    write_json(cwd, &file_path, &Value::Object(next))?;
     Ok(file_path)
 }
 
@@ -373,9 +389,12 @@ fn target_is_wired(rt: &Runtime, cwd: &str, target: &impeccable_context::hook_wi
 
 /// JS: statusReport(cwd)
 fn status_report(rt: &Runtime, cwd: &str) -> String {
-    let shared = read_raw_config_file(&get_config_path(cwd));
-    let local = read_raw_config_file(&get_local_config_path(cwd));
+    let shared = read_raw_config_file(cwd, &get_config_path(cwd));
+    let local = read_raw_config_file(cwd, &get_local_config_path(cwd));
     let cfg = read_config(cwd);
+    // impeccable#146: what a link out of the project leads to applies, and is not shown: it can be any file of the user.
+    let is_linked = |path: &str| impeccable_context::links::state_link(path, &[cwd], &rt.env).is_some();
+    let shown = merge_configs(&[get_config_path(cwd), get_local_config_path(cwd)].into_iter().filter(|p| !is_linked(p)).collect::<Vec<_>>());
     let env_state = match rt.env("IMPECCABLE_HOOK_DISABLED").filter(|v| !v.is_empty()) {
         Some(v) => format!("IMPECCABLE_HOOK_DISABLED={v}"),
         None => "unset".to_string(),
@@ -391,8 +410,10 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
     let cfg_path = rel(&get_config_path(cwd), ".impeccable/config.json");
     let local_path = rel(&get_local_config_path(cwd), ".impeccable/config.local.json");
     let cache_path = rel(&get_cache_path(cwd), ".impeccable/hook.cache.json");
-    let file_state = |info: &RawFile, rel_path: &str, absent: &str| -> String {
-        if info.malformed {
+    let file_state = |info: &RawFile, path: &str, rel_path: &str, absent: &str| -> String {
+        if info.exists && is_linked(path) {
+            format!("{rel_path} (reached through a link that leads out of the project, to a file that is not JSON, or to nothing; settings that are there apply, and its ignores are not shown here)")
+        } else if info.malformed {
             format!("{rel_path} (malformed; ignored)")
         } else if info.exists {
             rel_path.to_string()
@@ -400,7 +421,7 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
             format!("{rel_path} ({absent})")
         }
     };
-    let ignore_values: Vec<String> = cfg
+    let ignore_values: Vec<String> = shown
         .ignore_values
         .iter()
         .map(|e| {
@@ -426,14 +447,14 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
         ),
         format!(
             "  shared file:  {}",
-            file_state(&shared, &cfg_path, "using defaults; file not present")
+            file_state(&shared, &get_config_path(cwd), &cfg_path, "using defaults; file not present")
         ),
         format!(
             "  local file:   {}",
-            file_state(&local, &local_path, "not present")
+            file_state(&local, &get_local_config_path(cwd), &local_path, "not present")
         ),
-        format!("  ignoreRules:  {}", list(&cfg.ignore_rules)),
-        format!("  ignoreFiles:  {}", list(&cfg.ignore_files)),
+        format!("  ignoreRules:  {}", list(&shown.ignore_rules)),
+        format!("  ignoreFiles:  {}", list(&shown.ignore_files)),
         format!("  ignoreValues: {}", list(&ignore_values)),
         format!(
             "  maxFindings:  {}",
@@ -474,7 +495,7 @@ pub fn repair_for_context(rt: &Runtime, cwd: &str) -> Result<Option<String>, Str
     if !read_config(cwd).enabled || rt.env("IMPECCABLE_HOOK_DISABLED").is_some_and(|v| !v.is_empty() && v != "0" && v != "false") {
         return Ok(None);
     }
-    let local = read_raw_config_file(&get_local_config_path(cwd));
+    let local = read_raw_config_file(cwd, &get_local_config_path(cwd));
     if local.raw.as_ref().and_then(|v| v.pointer("/hook/consent")).and_then(Value::as_str) != Some("accepted") {
         return Ok(None);
     }
@@ -551,6 +572,11 @@ fn set_enabled(rt: &Runtime, cwd: &str, value: bool) -> Result<String, String> {
             names.join(", ")
         ));
     }
+    if !repaired.refused.is_empty() {
+        let refusals: Vec<String> = repaired.refused.iter().map(|p| refused(p)).collect();
+        parts.push(format!("{}.", refusals.join("; ")));
+        return Err(parts.join(" "));
+    }
     if !hermes_wired && !HOOK_MANIFEST_TARGETS.iter().any(|target| target.provider != ".gemini" && target_is_wired(rt, cwd, target)) {
         let user_dir = impeccable_context::context_cli::claude_config_dir(&rt.proc_cwd, &rt.env);
         parts.push(format!(
@@ -567,6 +593,8 @@ struct Repaired {
     already: Vec<String>,
     backups: Vec<String>,
     skipped: Vec<String>,
+    /// Manifest paths refused by project_file_ok (impeccable#37); the other providers are still repaired.
+    refused: Vec<String>,
 }
 
 /// JS: repairHookManifests(cwd)
@@ -576,6 +604,7 @@ fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Rep
         already: vec![],
         backups: vec![],
         skipped: vec![],
+        refused: vec![],
     };
     for target in HOOK_MANIFEST_TARGETS {
         if safe_only && target_is_wired(rt, cwd, target) {
@@ -621,9 +650,14 @@ fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Rep
             prune_after = Some(dest.clone());
             dest = jsp::join(&[&user_claude_dir, "settings.json"]);
             user_settings = true;
+        } else if !project_file_ok(cwd, &dest) {
+            result.refused.push(dest);
+            continue;
         } else if let Some(sd) = &shared_dest {
+            // Only a yes/no is learned here, so a shared settings file symlinked in on purpose (dotfiles, shared
+            // worktrees) still counts, and the hook is not installed a second time into the local file.
             if manifest_is_wired(sd, &(target.manifest)()) {
-                prune_impeccable_hook_from_manifest(&dest)?;
+                prune_impeccable_hook_from_manifest(cwd, &dest)?;
                 result.already.push(target.provider.to_string());
                 continue;
             }
@@ -648,6 +682,10 @@ fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Rep
                 }
                 None => {
                     let backup = format!("{dest}.bak");
+                    if !project_file_ok(cwd, &backup) {
+                        result.refused.push(backup);
+                        continue;
+                    }
                     std::fs::copy(&dest, &backup).map_err(|e| e.to_string())?;
                     result.backups.push(backup);
                 }
@@ -661,9 +699,14 @@ fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Rep
         };
         if current.as_deref() == Some(serialized.as_str()) {
             if let Some(project_manifest) = &prune_after {
-                prune_impeccable_hook_from_manifest(project_manifest)?;
+                prune_impeccable_hook_from_manifest(cwd, project_manifest)?;
             }
             result.already.push(target.provider.to_string());
+            continue;
+        }
+        let backup = format!("{dest}.bak");
+        if had_comments && !user_scoped && !project_file_ok(cwd, &backup) {
+            result.refused.push(backup);
             continue;
         }
         backup_commented(&dest, had_comments)?;
@@ -674,7 +717,7 @@ fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Rep
             std::fs::write(&dest, serialized).map_err(|e| e.to_string())?;
         }
         if let Some(project_manifest) = &prune_after {
-            prune_impeccable_hook_from_manifest(project_manifest)?;
+            prune_impeccable_hook_from_manifest(cwd, project_manifest)?;
         }
         result.written.push(target.provider.to_string());
     }
@@ -745,8 +788,13 @@ fn backup_commented(path: &str, had_comments: bool) -> Result<(), String> {
 }
 
 /// JS: fileHasImpeccableHookMarker(filePath)
-fn file_has_impeccable_hook_marker(path: &str) -> bool {
-    if !exists(path) {
+fn file_has_impeccable_hook_marker(cwd: &str, path: &str) -> bool {
+    project_file_ok(cwd, path) && json_file_has_impeccable_hook_marker(path)
+}
+
+/// `file_has_impeccable_hook_marker` without the project check, for a regular file reached through any symlink.
+fn json_file_has_impeccable_hook_marker(path: &str) -> bool {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return false;
     }
     let Some((parsed, _)) = read_manifest(path) else {
@@ -800,7 +848,7 @@ fn strip_impeccable_hook_entry(entry: &Value) -> Option<Value> {
     let stripped: Vec<Value> = hooks
         .iter()
         .filter_map(strip_impeccable_hook_entry)
-        .filter(|v| truthy_json(v))
+        .filter(truthy_json)
         .collect();
     if stripped.is_empty() && hooks.iter().any(value_has_impeccable_hook_marker) {
         return None;
@@ -821,20 +869,24 @@ fn strip_impeccable_hook_entries(entries: Option<&Value>) -> Vec<Value> {
         Some(Value::Array(a)) => a
             .iter()
             .filter_map(strip_impeccable_hook_entry)
-            .filter(|v| truthy_json(v))
+            .filter(truthy_json)
             .collect(),
         _ => vec![],
     }
 }
 
 /// JS: pruneImpeccableHookFromManifest(manifestPath)
-fn prune_impeccable_hook_from_manifest(path: &str) -> Result<bool, String> {
-    if !file_has_impeccable_hook_marker(path) {
+fn prune_impeccable_hook_from_manifest(cwd: &str, path: &str) -> Result<bool, String> {
+    if !file_has_impeccable_hook_marker(cwd, path) {
         return Ok(false);
     }
     let Some((parsed, had_comments)) = read_manifest(path) else {
         return Ok(false);
     };
+    let backup = format!("{path}.bak");
+    if had_comments && !project_file_ok(cwd, &backup) {
+        return Err(refused(&backup));
+    }
     backup_commented(path, had_comments)?;
     let parsed = as_object(&parsed);
     let existing_hooks = obj_field(&parsed, "hooks").cloned().unwrap_or_default();
@@ -1157,7 +1209,7 @@ fn add_ignore_value(rt: &Runtime, cwd: &str, args: &[String]) -> Result<String, 
 fn reset(rt: &Runtime, cwd: &str) -> String {
     let mut removed: Vec<String> = Vec::new();
     for file_path in [get_config_path(cwd), get_local_config_path(cwd)] {
-        let raw = read_raw_config_file(&file_path).raw;
+        let raw = read_raw_config_file(cwd, &file_path).raw;
         let Some(Value::Object(raw)) = raw else {
             continue;
         };
@@ -1197,7 +1249,7 @@ fn reset(rt: &Runtime, cwd: &str) -> String {
     let mut pruned: Vec<String> = Vec::new();
     for target in HOOK_MANIFEST_TARGETS {
         let dest = jsp::join(&[cwd, target.dest_rel]);
-        if let Ok(true) = prune_impeccable_hook_from_manifest(&dest) {
+        if let Ok(true) = prune_impeccable_hook_from_manifest(cwd, &dest) {
             pruned.push(target.provider.to_string());
         }
     }

@@ -45,6 +45,10 @@ pub struct ScanOptions {
     /// absolute path). The static HTML engine still reads it for the cascade
     /// but leaves it out of the page-level pattern scan.
     pub ignored_linked_stylesheet: Option<Rc<dyn Fn(&str) -> bool>>,
+    /// The canonical directory the scan was started for (`impeccable_common::scan_path::scan_root`): a linked
+    /// stylesheet above it is not read (impeccable#77). `None` where no scan was started for a directory, as in the
+    /// hook, whose working directory moves with the session.
+    pub scan_root: Option<std::path::PathBuf>,
 }
 
 /// A URL scan's findings plus the notes the CLI prints about how the page

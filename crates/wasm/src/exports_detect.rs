@@ -157,6 +157,7 @@ pub fn detect_html_source_json(html: &str, file_path: &str, options_json: &str) 
             ignored_linked_stylesheet: None,
             static_rule_pack: installed_static_rule_pack(),
             rule_pack: crate::installed_rule_pack(),
+            scan_root: None, // the page is in memory, and there is no file system
         },
     );
     findings_json(&findings)

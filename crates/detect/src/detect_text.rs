@@ -429,6 +429,8 @@ enum State {
 
 /// JS: detect-text.mjs#stripJsComments. Blanks comments without moving any
 /// following source so line numbers survive.
+// The `is_some()` check sits in a compound condition; an if-let would split the chain.
+#[allow(clippy::unnecessary_unwrap)]
 pub fn strip_js_comments(content: &str, jsx: bool) -> String {
     let chars: Vec<char> = content.chars().collect();
     let mut state = State::Code;
@@ -575,9 +577,7 @@ pub fn strip_js_comments(content: &str, jsx: bool) -> String {
             template_expression_depths[depth_index] =
                 template_expression_depths[depth_index].saturating_sub(1);
             last_closed_brace_kind = brace_kinds.pop().unwrap_or("");
-            if jsx_expression_depth > 0 {
-                jsx_expression_depth -= 1;
-            }
+            jsx_expression_depth = jsx_expression_depth.saturating_sub(1);
             sig.record(ch);
             if template_expression_depths[depth_index] == 0 {
                 template_expression_depths.pop();
@@ -2382,6 +2382,19 @@ mod tests {
         let out = strip_js_comments("a // x\nb /* y */ c\nconst r = /\\/\\//; d", true);
         assert_eq!(out, "a     \nb         c\nconst r = /\\/\\//; d");
         assert_eq!(strip_css_comments("a /* é */ b"), "a         b");
+    }
+
+    /// impeccable#56 took the line of a block for 1 or more, and the two that are taken from it for an underflow. It is 2 or more.
+    #[test]
+    fn a_style_block_at_the_start_has_the_right_lines() {
+        let block = "<style>\n.card { box-shadow: inset 4px 0 0 red; }\n</style>\n<div class=\"card\">x</div>\n";
+        for before in ["", "\n\n"] {
+            let src = format!("{before}{block}");
+            assert_eq!(extract_style_blocks(&src, ".svelte")[0].start_line, before.len() + 2);
+            let found = detect_text(&src, "/x/a.svelte", &TextOptions { inline_ignores: true, ..Default::default() });
+            let lines: Vec<f64> = found.iter().filter(|f| f.antipattern == "side-tab").map(|f| f.line).collect();
+            assert_eq!(lines, [before.len() as f64 + 2.0], "{found:?}");
+        }
     }
 
     #[test]

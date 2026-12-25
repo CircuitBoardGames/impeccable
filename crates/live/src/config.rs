@@ -145,7 +145,7 @@ pub fn glob_to_regex(pattern: &str) -> Regex {
     Regex::new(&re).unwrap_or_else(|_| Regex::new("^$").unwrap())
 }
 
-fn is_glob(s: &str) -> bool {
+pub fn is_glob(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('[')
 }
 
@@ -181,6 +181,31 @@ pub fn resolve_files(root_dir: &str, config: &LiveConfig) -> Vec<String> {
         }
     }
     out
+}
+
+/// The files of `resolve_files` that the tool may write, and the entries it refuses: those that end outside the project and
+/// its repository, their links followed. A checkout commits the list, and live mode wrote its tag to `../other/index.html`
+/// at the start, with no click (impeccable#104). A monorepo may name a page of its own repository, as in the search (#97).
+/// A glob that finds a file outside is refused as it is written, and its files inside are served: the names of what is behind
+/// a link are not for the answer. One that begins outside, or goes up after a wildcard, is not walked at all.
+pub fn page_files(root_dir: &str, config: &LiveConfig) -> (Vec<String>, Vec<String>) {
+    let ours = |file: &String| crate::source_search::may_name(file, root_dir);
+    let (mut files, mut refused, mut seen) = (Vec::new(), Vec::new(), std::collections::HashSet::new());
+    for entry in config.files() {
+        let (fixed, walked) = entry.split_at(entry.find(['*', '?', '[']).unwrap_or(0));
+        let walk = !is_glob(&entry)
+            || !walked.split('/').any(|part| part == "..") && fixed.rfind('/').is_none_or(|end| ours(&entry[..end.max(1)].to_string()));
+        let mut raw = config.raw.clone();
+        if let Some(raw) = raw.as_object_mut() {
+            raw.insert("files".into(), if walk { vec![entry.clone()] } else { vec![] }.into());
+        }
+        let (inside, outside): (Vec<String>, Vec<String>) = resolve_files(root_dir, &LiveConfig { raw }).into_iter().partition(ours);
+        files.extend(inside.into_iter().filter(|file| seen.insert(file.clone())));
+        if (!walk || !outside.is_empty()) && !refused.contains(&entry) {
+            refused.push(entry);
+        }
+    }
+    (files, refused)
 }
 
 #[derive(Debug, Clone)]

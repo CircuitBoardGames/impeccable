@@ -231,7 +231,7 @@ fn stylesheet_margin_shorthand_keeps_negative_and_var_sides() {
     let rules = collect_static_css_rules(".a{margin:0 var(--pull) 0 -8px}.b{margin:0 -8px 0 0}");
     let mut specified: SpecifiedStore<&str> = SpecifiedStore::new();
     for (i, (node, rule)) in ["a", "b"].iter().zip(&rules).enumerate() {
-        for d in &rule.declarations {
+        for d in rule.declarations.iter() {
             apply_static_declaration(&mut specified, *node, &d.prop, &d.value, &meta(false, [0, 1, 0], i as i64, false));
         }
     }

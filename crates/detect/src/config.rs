@@ -232,9 +232,14 @@ fn unique_strings(values: Vec<String>) -> Vec<String> {
 
 /// JS: impeccable-config.mjs#readDetectionConfig
 pub fn read_detection_config(root: &str) -> DetectionConfig {
+    merge_detection_configs(&[get_config_path(root), get_local_config_path(root)])
+}
+
+/// The defaults, and what `files` set, the later over the earlier.
+pub fn merge_detection_configs(files: &[String]) -> DetectionConfig {
     let mut config = DetectionConfig::with_defaults();
-    for file_path in [get_config_path(root), get_local_config_path(root)] {
-        let raw = safe_read_json(&file_path);
+    for file_path in files {
+        let raw = safe_read_json(file_path);
         apply_detection_config_source(&mut config, hook_section(raw.as_ref()));
         apply_detection_config_source(&mut config, detector_section(raw.as_ref()));
     }
@@ -1034,7 +1039,7 @@ pub fn decode_uri_component(s: &str) -> String {
 
 re!(
     ANIMATE_BOUNCE_RE,
-    format!("(?-u:\\b)(?i:animate-bounce)(?-u:\\b)")
+    "(?-u:\\b)(?i:animate-bounce)(?-u:\\b)"
 );
 re!(BEZIER_RE, r"(?i:cubic-bezier)\([^)]+\)");
 re!(
@@ -1097,7 +1102,12 @@ pub fn ensure_config_git_exclude(root: &str) -> bool {
         return false;
     };
     let target = impeccable_common::git::info_exclude(&git_dir);
-    let existing = crate::util::read_text(&target).unwrap_or_default();
+    let existing = match crate::util::read_text(&target) {
+        Some(text) => text,
+        // Not a file that this can read, so not one to write over.
+        None if crate::util::exists(&target) => return false,
+        None => String::new(),
+    };
     let mut block_lines = vec![EXCLUDE_OPEN];
     block_lines.extend(EXCLUDE_PATTERNS);
     block_lines.push(EXCLUDE_CLOSE);
@@ -1200,6 +1210,10 @@ mod tests {
         assert_eq!(normalize_ignore_value(" 'Open+Sans' "), "open sans");
         assert_eq!(decode_uri_component("Open%20Sans"), "Open Sans");
         assert_eq!(decode_uri_component("bad%zz"), "bad%zz");
+        // impeccable#29: a multi-byte character after `%` is returned raw, not a panic (and so not an abort).
+        assert_eq!(decode_uri_component("%€"), "%€");
+        assert_eq!(decode_uri_component("a%1€"), "a%1€");
+        assert_eq!(decode_uri_component("%E2%82%AC"), "€");
         assert_eq!(decode_uri_component("/tmp/%中.html"), "/tmp/%中.html");
         assert_eq!(decode_uri_component("%E"), "%E");
         assert_eq!(decode_uri_component("%+1"), "%+1");

@@ -2,7 +2,7 @@
 //! variant mode poll/reply protocol.
 
 use crate::instructions::instructions_for_event;
-use crate::paths::read_live_server_info;
+use crate::paths::{read_live_server_info, unused_record};
 use crate::roots::enter_live_root;
 use crate::util::{println, Env};
 use impeccable_common::Io;
@@ -361,7 +361,7 @@ fn fetch_next_event(
             Some(d) => d.saturating_duration_since(Instant::now()).as_millis() as i64,
             None => PER_REQUEST_TIMEOUT_MS,
         };
-        let slice = remaining.max(1000).min(PER_REQUEST_TIMEOUT_MS);
+        let slice = remaining.clamp(1000, PER_REQUEST_TIMEOUT_MS);
         let mut query = format!(
             "token={}&timeout={}&leaseMs={}",
             form_encode(token),
@@ -422,8 +422,8 @@ fn build_accept_script_args(event: &Map<String, Value>) -> Vec<String> {
         .get("pageUrl")
         .filter(|v| crate::event_validation::truthy(Some(v)))
     {
-        args.push("--page-url".into());
-        args.push(js_display(p));
+        // impeccable#45: one argument, so a url that looks like a flag (`--target=`, `--discard`) is not one.
+        args.push(format!("--page-url={}", js_display(p)));
     }
     if event.get("type").and_then(|t| t.as_str()) == Some("accept") {
         if let Some(Value::Object(pv)) = event.get("paramValues") {
@@ -681,7 +681,7 @@ fn handle_poll_error(err: PollError, io: &mut Io) -> i32 {
 fn arg_value_int(args: &[String], prefix: &str, default: i64) -> i64 {
     match args.iter().find(|a| a.starts_with(prefix)) {
         Some(a) => {
-            let raw = a.splitn(2, '=').nth(1).unwrap_or("");
+            let raw = a.split_once('=').map(|x| x.1).unwrap_or("");
             let n = impeccable_core::js::parse_int(raw, 10);
             if n.is_nan() {
                 i64::MIN
@@ -711,6 +711,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             "No running live server found. Start one with: {}\n",
             script_cmd(&env, &cwd, "live")
         ));
+        if let Some(unused) = unused_record(&cwd, &env) {
+            io.err(&format!("{}\n", unused.note));
+        }
         return 1;
     };
     let port = info
@@ -866,6 +869,21 @@ mod tests {
         drop(io);
         let out = String::from_utf8_lossy(&captured.stdout.borrow()).into_owned();
         serde_json::from_str(out.trim()).unwrap()
+    }
+
+    /// impeccable#45: `live-accept` takes `--target=` and `--discard` from anywhere in its arguments.
+    #[test]
+    fn a_page_url_is_not_a_flag_of_the_accept() {
+        for url in ["/", "--target=../other", "--discard"] {
+            let event = json!({ "type": "accept", "id": "ab12cd34", "variantId": "1", "pageUrl": url });
+            let mut args = build_accept_script_args(event.as_object().unwrap());
+            assert_eq!(crate::roots::consume_target_arg(&mut args), Ok(None), "{url}");
+            assert!(!args.iter().any(|a| a == "--discard"), "{url}");
+            assert_eq!(
+                crate::wrap_common::arg_val_eq(&args, "--page-url").as_deref(),
+                Some(url)
+            );
+        }
     }
 
     // JS: tests/live-poll.test.mjs (upstream bda7411a, #488).

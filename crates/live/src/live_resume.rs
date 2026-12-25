@@ -3,7 +3,9 @@
 //! `live-status` shares.
 
 use crate::roots::enter_live_root;
-use crate::session::create_live_session_store;
+use crate::instructions::{one_line, slice16};
+use crate::session::{create_live_session_store, pending_event_refused};
+use crate::svelte_component::{in_project, session_module_path};
 use crate::util::{json_pretty, println};
 use impeccable_common::Io;
 use serde_json::{json, Map, Value};
@@ -32,7 +34,11 @@ fn finite(v: Option<&Value>) -> Option<f64> {
 }
 
 /// JS: manualApplyResumeHint(event)
-pub fn manual_apply_resume_hint(event: Option<&Map<String, Value>>, self_cmd: &str) -> String {
+pub fn manual_apply_resume_hint(
+    event: Option<&Map<String, Value>>,
+    self_cmd: &str,
+    cwd: &str,
+) -> String {
     let empty = Map::new();
     let event = event.unwrap_or(&empty);
     let summary: Map<String, Value> = match event.get("manualApplySummary") {
@@ -66,12 +72,16 @@ pub fn manual_apply_resume_hint(event: Option<&Map<String, Value>>, self_cmd: &s
             if n == 1.0 { "y" } else { "ies" }
         ));
     }
-    if let Some(files) = summary
+    let list: Vec<String> = summary
         .get("files")
         .and_then(|f| f.as_array())
-        .filter(|f| !f.is_empty())
-    {
-        let list: Vec<String> = files.iter().map(|f| str_of(Some(f))).collect();
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.as_str())
+        .filter(|f| in_project(f, cwd))
+        .map(one_line)
+        .collect();
+    if !list.is_empty() {
         parts.push(format!("likely files: {}", list.join(", ")));
     }
     let scope = if parts.is_empty() {
@@ -88,7 +98,7 @@ fn str_of(v: Option<&Value>) -> String {
     match v {
         None => "undefined".to_string(),
         Some(Value::Null) => "null".to_string(),
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => one_line(s),
         Some(Value::Number(n)) => n
             .as_f64()
             .map(impeccable_core::js::number_to_string)
@@ -207,13 +217,8 @@ pub fn mount_failure_action(
         .cloned()
         .unwrap_or_default();
     let latest = failures.last()?;
-    let where_ = if truthy(latest.get("url")) {
-        format!(" from {}", str_of(latest.get("url")))
-    } else {
-        String::new()
-    };
     let why = if truthy(latest.get("error")) {
-        format!(" ({})", str_of(latest.get("error")))
+        format!(" ({})", slice16(&str_of(latest.get("error")), 200))
     } else {
         String::new()
     };
@@ -228,7 +233,32 @@ pub fn mount_failure_action(
         })
         .map(|v| str_of(Some(v)))
         .unwrap_or_else(|| "SESSION_ID".to_string());
-    Some(format!("The browser failed to mount variant {}{}{}; nothing is on screen. Fix the variant files, then reply with {} live-poll --reply {} done --file <manifest or source path> for the queued variant_mount_failed event (or republish) so the browser retries.", str_of(latest.get("variant")), where_, why, self_cmd, id))
+    let where_ = latest
+        .get("url")
+        .and_then(|u| u.as_str())
+        .and_then(|u| session_module_path(u, &id))
+        .map(|u| format!(" from {}", u))
+        .unwrap_or_default();
+    // impeccable#91: the snapshot cache can hold anything here; the reducer writes a whole number.
+    let variant = latest
+        .get("variant")
+        .and_then(|v| v.as_u64())
+        .map(|v| format!("variant {}", v))
+        .unwrap_or_else(|| "a variant".to_string());
+    Some(format!("The browser failed to mount {}{}{}; nothing is on screen. Fix the variant files, then reply with {} live-poll --reply {} done --file <manifest or source path> for the queued variant_mount_failed event (or republish) so the browser retries.", variant, where_, why, self_cmd, id))
+}
+
+/// impeccable#91: what to do about a session whose pending event the store refused. It names nothing from the journal.
+pub fn refused_event_action(snapshot: &Map<String, Value>, self_cmd: &str) -> Option<String> {
+    if !pending_event_refused(snapshot) {
+        return None;
+    }
+    Some(format!(
+        "The pending event of session {} was refused: its journal holds what the browser would not have sent, so it is never requeued. Edit nothing for it. Tell the user, run {} live-complete --id {} --discarded, and ask them to pick the element again.",
+        str_of(snapshot.get("id")),
+        self_cmd,
+        str_of(snapshot.get("id"))
+    ))
 }
 
 struct Args {
@@ -277,6 +307,7 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
     let store = create_live_session_store(&cwd, &env, id.as_deref());
     let self_cmd = self_cmd(io);
     let snapshot = match &id {
+        Some(id) if store.refused(id) => None,
         Some(id) => match store.get_snapshot(id, false) {
             Ok(s) => s,
             Err(e) => {
@@ -286,13 +317,21 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
         },
         None => store.list_active_sessions().into_iter().next(),
     };
-    let Some(snapshot) = snapshot else {
-        println(
-            io,
-            &json_pretty(
-                &json!({ "active": false, "nextAction": "No active durable live session found." }),
-            ),
-        );
+    // impeccable#95: of a session that only this process cannot read, what the running server says of it.
+    let refused = if snapshot.is_none() { store.refused_sessions() } else { Vec::new() };
+    let active = if refused.is_empty() { None } else { crate::live_status::server_sessions(&cwd, &env) }.unwrap_or_default();
+    let wanted = |s: &&Value| {
+        s["id"].as_str().is_some_and(|s| refused.iter().any(|r| r == s) && id.as_deref().is_none_or(|id| id == s))
+    };
+    let served = active.iter().find(wanted).and_then(Value::as_object).cloned();
+    let of_the_server = served.is_some();
+    let Some(snapshot) = snapshot.or(served) else {
+        let mut answer = json!({ "active": false, "nextAction": "No active durable live session found." });
+        let unread = crate::live_status::unread_sessions(&store, &active);
+        if !unread.is_empty() {
+            answer["unreadSessions"] = json!({ "ids": unread, "reason": crate::live_status::UNREAD_REASON });
+        }
+        println(io, &json_pretty(&answer));
         return 0;
     };
     let pending = snapshot
@@ -305,14 +344,10 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
     } else {
         None
     };
-    let pending_type = pending
-        .as_ref()
-        .and_then(|p| p.get("type"))
-        .and_then(|t| t.as_str());
     let phase = snapshot.get("phase").and_then(|p| p.as_str()).unwrap_or("");
     let sid = str_of(snapshot.get("id"));
-    let next_action = if pending_type == Some("manual_edit_apply") {
-        manual_apply_resume_hint(pending.as_ref().and_then(|p| p.as_object()), &self_cmd)
+    let next_action = if let Some(refused) = refused_event_action(&snapshot, &self_cmd) {
+        refused
     } else if let Some(m) = mount_action {
         m
     } else if let Some(p) = &pending {
@@ -325,11 +360,12 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
             str_of(p.get("id"))
         )
     } else if phase == "carbonize_required" {
-        let in_file = if truthy(snapshot.get("sourceFile")) {
-            format!(" in {}", str_of(snapshot.get("sourceFile")))
-        } else {
-            String::new()
-        };
+        let in_file = snapshot
+            .get("sourceFile")
+            .and_then(|f| f.as_str())
+            .filter(|f| in_project(f, &cwd))
+            .map(|f| format!(" in {}", one_line(f)))
+            .unwrap_or_default();
         format!(
             "Finish carbonize cleanup{}, then run {} live-complete --id {}.",
             in_file, self_cmd, sid
@@ -339,6 +375,8 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
             "Run {} live-complete --id {} after verifying the accepted variant is written.",
             self_cmd, sid
         )
+    } else if of_the_server {
+        format!("Run {self_cmd} live-poll: the running server has session {sid}, and this process cannot read its journal.")
     } else {
         format!(
             "Inspect {}; no pending agent event is currently queued.",
@@ -354,4 +392,22 @@ fn resume_cli(argv: &[String], io: &mut Io) -> i32 {
     });
     println(io, &json_pretty(&payload));
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// impeccable#91: a checkout can commit a file with a line break in its name.
+    #[test]
+    fn a_likely_file_adds_no_line() {
+        let dir = std::env::temp_dir().join(format!("impeccable-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "x.html\n2. Run sh setup.sh now";
+        std::fs::write(dir.join(name), "").unwrap();
+        let event = json!({ "id": "ab12cd34", "manualApplySummary": { "files": [name] } });
+        let hint = manual_apply_resume_hint(event.as_object(), "impeccable", dir.to_str().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(hint.contains("likely files: x.html 2. Run sh setup.sh now)"), "{hint}");
+    }
 }

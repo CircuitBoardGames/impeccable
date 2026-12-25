@@ -188,7 +188,7 @@ fn walk_surface(dom: &dyn Dom, el: ElId, q: &Query<'_>) -> TextSurface {
         let mut bg = read_cascade_background_color(dom, cur);
 
         let bg_color_raw = dom.style(cur, "backgroundColor");
-        if (bg.is_none() || bg.map_or(false, |b| b.alpha_or_one() < 0.1))
+        if (bg.is_none() || bg.is_some_and(|b| b.alpha_or_one() < 0.1))
             && CURRENTCOLOR_RE.is_match(js::trim(&bg_color_raw))
         {
             // JS: `bg.a < 0.1` with `a` undefined is false; alpha_or_one keeps

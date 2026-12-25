@@ -3,6 +3,7 @@
 use crate::artifact_schema::{read_product_schema_version, stamp_product_schema, PRODUCT_SCHEMA_VERSION};
 use crate::context::*;
 use crate::jsp;
+use crate::links::{link_out, links_message, one_line, quoted, state_link};
 use crate::staleness::*;
 use crate::staleness_deep::*;
 use crate::target_args::{parse_target_options, TargetOptions};
@@ -72,11 +73,14 @@ fn collect(cwd: &str, target: &TargetOptions, env: &Env, provider_id: &str) -> R
     let known = load_known_rule_ids();
     let selection = resolve_workspace_selection(cwd, target, env);
     let workspace_candidates: Vec<TargetCandidate> = selection.map(|s| s.target_candidates).unwrap_or_default();
-    let (ws_findings, workspaces) = check_workspaces(&ctx.repo_root, &workspace_candidates);
+    let (ws_findings, workspaces) = check_workspaces(&ctx.repo_root, &workspace_candidates, env);
 
     // JS: doctor builds on collectBootFindingGroups, interleaving only its
     // deep checks while preserving the established finding order (upstream
     // 80997663).
+    let abs_cwd = jsp::resolve(cwd, &[]);
+    let cwds = [project_root.as_str(), ctx.repo_root.as_str(), abs_cwd.as_str()];
+    let linked = |p: &str| state_link(p, &cwds, env);
     let boot = collect_boot_finding_groups(
         &ctx,
         cwd,
@@ -86,19 +90,34 @@ fn collect(cwd: &str, target: &TargetOptions, env: &Env, provider_id: &str) -> R
             project_root_patterns: Some(read_project_root_patterns(&ctx.repo_root)),
             target_candidates: workspace_candidates,
         },
+        &linked,
     );
     let mut findings: Vec<Finding> = Vec::new();
+    if !ctx.links.is_empty() {
+        let paths: Vec<String> = ctx.links.iter().map(|l| quoted(&l.path)).collect();
+        findings.push(crate::staleness::finding(
+            "context-is-a-link",
+            "context",
+            Some(paths.join(", ")),
+            "mention",
+            links_message(&ctx.links),
+            "Ask the user; there is no automatic fix.".to_string(),
+        ));
+    }
     findings.extend(boot.product);
     findings.extend(boot.native_platform);
-    findings.extend(boot.design_sidecar);
-    findings.extend(check_design_drift(abs_design_path.as_deref(), &project_root, 25));
+    // They say to read the file, or to write it anew.
+    if ctx.design.is_some() || ctx.links.is_empty() {
+        findings.extend(boot.design_sidecar);
+        findings.extend(check_design_drift(abs_design_path.as_deref(), &project_root, 25));
+    }
     findings.extend(check_design_coverage(ctx.design.as_deref(), ctx.design_path.as_deref()));
     findings.extend(boot.config);
     findings.extend(boot.build_path);
-    findings.extend(check_detector_ignores(&project_root, known.as_deref()));
+    findings.extend(check_detector_ignores(&project_root, known.as_deref(), &linked));
     findings.extend(boot.surface_briefs);
     let user_manifest = crate::context_cli::user_hook_manifest(provider_id, cwd, env);
-    findings.extend(check_hook_installation(&project_root, Some(&ctx.repo_root), provider_id, user_manifest.as_deref()));
+    findings.extend(check_hook_installation(&project_root, Some(&ctx.repo_root), provider_id, user_manifest.as_deref(), &linked));
     findings.extend(check_legacy_live_state(&project_root));
     findings.extend(check_spent_build_artifacts(&project_root));
     findings.extend(boot.project_roots);
@@ -129,7 +148,7 @@ struct Fixes {
     skipped: Vec<(String, String)>,
 }
 
-fn apply_fixes(report: &Report) -> Fixes {
+fn apply_fixes(report: &Report, env: &Env) -> Fixes {
     let mut applied = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
     for entry in &report.findings {
@@ -146,6 +165,13 @@ fn apply_fixes(report: &Report) -> Fixes {
             }
             if exists(canonical) {
                 skipped.push((entry.id.clone(), format!("{} already exists; not overwriting", rel(canonical, &report.project_root))));
+                continue;
+            }
+            // Neither into a folder of the user's, nor out of one.
+            let folders = [report.project_root.as_str(), report.ctx.repo_root.as_str()];
+            if let Some(link) = [canonical, present].into_iter().find_map(|p| link_out(p, &folders, env)) {
+                let link = quoted(&link.to_string_lossy());
+                skipped.push((entry.id.clone(), format!("{link} is a link that leads out of the project; ask the user")));
                 continue;
             }
             let _ = std::fs::create_dir_all(jsp::dirname(canonical));
@@ -210,9 +236,9 @@ fn render_text(report: &Report, fixes: Option<&Fixes>, cwd: &str, command: &str,
             }
             lines.push(format!("{} ({}):", label, group.len()));
             for f in group {
-                lines.push(format!("  {}{}", f.id, f.path.as_ref().filter(|p| !p.is_empty()).map(|p| format!("  [{}]", p)).unwrap_or_default()));
-                lines.push(format!("    {}", f.summary));
-                lines.push(format!("    → {}", f.fix));
+                lines.push(format!("  {}{}", f.id, f.path.as_ref().filter(|p| !p.is_empty()).map(|p| format!("  [{}]", one_line(p))).unwrap_or_default()));
+                lines.push(format!("    {}", one_line(&f.summary)));
+                lines.push(format!("    → {}", one_line(&f.fix)));
             }
             lines.push(String::new());
         }
@@ -222,7 +248,7 @@ fn render_text(report: &Report, fixes: Option<&Fixes>, cwd: &str, command: &str,
         for w in &report.workspaces {
             lines.push(format!(
                 "  {}  product: {}  design: {}{}",
-                w.path,
+                one_line(&w.path),
                 w.product_status,
                 w.design_status,
                 w.platform.as_ref().filter(|p| !p.is_empty()).map(|p| format!("  platform: {}", p)).unwrap_or_default()
@@ -279,7 +305,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 0;
     }
     let report = collect(&cwd, &target, &env, &provider.id);
-    let fixes = if flags.fix { Some(apply_fixes(&report)) } else { None };
+    let fixes = if flags.fix { Some(apply_fixes(&report, &env)) } else { None };
     if flags.json {
         let mut m = Map::new();
         m.insert("projectRoot".into(), Value::String(report.project_root.clone()));

@@ -45,3 +45,8 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Its debug build counts each `:nth-child` again and stops if the two differ, as they do when the steps of a query end between them
+# (crates/html/src/select.rs).
+[profile.dev.package.selectors]
+debug-assertions = false

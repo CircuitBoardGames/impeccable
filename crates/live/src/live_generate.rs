@@ -347,6 +347,9 @@ fn run_boot(args: &[String], original_cwd: &std::path::Path, io: &Io, dev_url_hi
             "config_missing" | "config_invalid" => "The live config is missing or invalid: follow reference/live-setup.md to create .impeccable/live/config.json, then rerun this command.",
             "target_selection_required" => "Several apps live here: ask the user which one, then rerun this command with --target <a file inside that app>.",
             "context_missing" => "The boot refused for missing context even though this verb asks it to proceed; rerun with the boot's own flags to see why.",
+            "state_folder_not_real" | "config_is_a_link" | "server_record_not_ours" => "Live mode does not use what is at `path`. Tell the user what `hint` or `message` says and ask before you remove anything; rerun this command after that.",
+            "context_is_a_link" => "Live mode does not read the context files in `links`. Do what `message` says and ask the user; rerun this command after that.",
+            "inject_failed" => "Live mode could not write its code into the project; `detail` says which file and why. Correct a wrong page or anchor in the live config yourself. Before you remove or replace a file or a link, tell the user and ask. Then rerun this command.",
             _ => "The boot refused; its fields say why. Fix that, then rerun this command.",
         };
         payload.insert("ok".into(), json!(false));
@@ -362,7 +365,7 @@ fn run_boot(args: &[String], original_cwd: &std::path::Path, io: &Io, dev_url_hi
 fn boot_summary(boot: &Map<String, Value>) -> Value {
     let mut m = Map::new();
     for key in [
-        "devUrl", "pageFiles", "projectRoot", "targetPath", "liveBarHidden", "contextMissing", "contextNote",
+        "devUrl", "pageFiles", "refusedFiles", "refusedNotes", "cspNotes", "gitIgnoreNote", "liveConfigNote", "projectRoot", "targetPath", "liveBarHidden", "contextMissing", "contextNote",
         "hasProduct", "product", "productPath", "hasDesign", "design", "designPath", "hasSurfaceBrief",
         "surfaceBrief", "surfaceBriefPath",
     ] {
@@ -630,16 +633,24 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         let started = Instant::now();
         let mut ticks: u32 = 0;
         let mut dev_misses: u32 = 0;
+        let mut missed = false;
         loop {
             let Some(status) = crate::server::fetch_status(port, &token) else {
-                return fail(io, server_died(&me, None, true));
+                // One miss is a busy machine: the server has five seconds to answer.
+                if missed || Instant::now() >= deadline {
+                    return fail(io, server_died(&me, None, true));
+                }
+                missed = true;
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
             };
+            missed = false;
             if status.get("connectedClients").and_then(Value::as_i64).unwrap_or(0) > 0 {
                 break;
             }
             if let Some(url) = &watched_dev_url {
                 ticks += 1;
-                if ticks % 3 == 0 {
+                if ticks.is_multiple_of(3) {
                     if crate::dev_url::answers(url) {
                         dev_misses = 0;
                     } else {

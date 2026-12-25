@@ -2,6 +2,7 @@
 
 use crate::context::resolve_project_root;
 use crate::jsp;
+use crate::links::links_message;
 use crate::surface_briefs::*;
 use crate::target_args::TargetOptions;
 use crate::util::{json_pretty, node_read_error};
@@ -44,15 +45,24 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             0
         }
         Some("list") => {
-            let rows: Vec<Value> = list_surface_briefs(&project_root).iter().map(|b| summary(b, &project_root)).collect();
+            let (briefs, links) = list_surface_briefs(&project_root, &[&project_root, &cwd], &env);
+            if !links.is_empty() {
+                io.err(&format!("{}\n", links_message(&links)));
+            }
+            let rows: Vec<Value> = briefs.iter().map(|b| summary(b, &project_root)).collect();
             io.out(&format!("{}\n", json_pretty(&Value::Array(rows))));
             0
         }
         Some("read") => {
-            let result = resolve_surface_brief_from(&project_root, &cwd, target);
+            let result = resolve_surface_brief_from(&project_root, &cwd, target, &[&project_root, &cwd], &env);
             if let Some(b) = result.brief {
                 io.out(&b.text);
                 return 0;
+            }
+            // Not 2, which says that there is no brief.
+            if !result.links.is_empty() {
+                io.err(&format!("{}\n", links_message(&result.links)));
+                return 1;
             }
             if !result.candidates.is_empty() {
                 let rows: Vec<Value> = result.candidates.iter().map(|b| summary(b, &project_root)).collect();
@@ -72,7 +82,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                     return 1;
                 }
             };
-            match write_surface_brief(&project_root, &cwd, t, &related, &body) {
+            match write_surface_brief(&project_root, &cwd, t, &related, &body, &[&project_root, &cwd], &env) {
                 Ok(fp) => {
                     // Every new surface records its brief before code, so its captures start ignored.
                     impeccable_common::git::ignore_runtime_output(&cwd);

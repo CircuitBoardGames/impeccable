@@ -251,7 +251,8 @@ pub const HOOK_MANIFEST_TARGETS: &[ManifestTarget] = &[
 /// Require every current event/entry, while allowing unrelated settings and hooks.
 /// Launcher roots and existence guards vary between project/user installations.
 pub fn manifest_is_wired(path: &str, expected: &Value) -> bool {
-    std::fs::read_to_string(path).ok()
+    // A checkout can hold a link to a device: reading that never ends (impeccable#37).
+    std::fs::metadata(path).is_ok_and(|m| m.is_file()).then(|| std::fs::read_to_string(path).ok()).flatten()
         .and_then(|s| crate::hook_markers::parse_manifest_jsonc(&s))
         .is_some_and(|(actual, _)| contains_entries(&actual, expected))
 }

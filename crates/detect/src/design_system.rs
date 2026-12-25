@@ -38,10 +38,10 @@ pub const STATIC_DESIGN_SKIP_TAGS: &[&str] = &[
     "head", "title", "meta", "link", "style", "script", "noscript", "template", "source",
 ];
 
-re!(DESIGN_BACKTICKED, "`([^`\n]{1,80})`".to_string());
+re!(DESIGN_BACKTICKED, "`([^`\n]{1,80})`");
 re!(
     DESIGN_CLASS_SELECTOR,
-    "^\\.[A-Za-z_][A-Za-z0-9_-]*$".to_string()
+    "^\\.[A-Za-z_][A-Za-z0-9_-]*$"
 );
 // A design document's prose, cut where one statement stops and the next
 // starts: punctuation, a line break, and the phrases that turn a sentence
@@ -51,29 +51,29 @@ re!(
 // the `.eyebrow` class" declare `.eyebrow`.
 re!(
     DESIGN_CLAUSE_SPLIT,
-    r"(?i)[.!?;:,()\[\]\n]|\u{2014}|\u{2013}|\binstead of\b|\brather than\b|\bas opposed to\b|\boutside\b|\bexcept\b|\bother than\b|\bunless\b|\bbesides\b|\bapart from\b|\bbeyond\b".to_string()
+    r"(?i)[.!?;:,()\[\]\n]|\u{2014}|\u{2013}|\binstead of\b|\brather than\b|\bas opposed to\b|\boutside\b|\bexcept\b|\bother than\b|\bunless\b|\bbesides\b|\bapart from\b|\bbeyond\b"
 );
 re!(
     DESIGN_NEGATING_BOUNDARY,
-    r"(?i)^(?:instead of|rather than|as opposed to)$".to_string()
+    r"(?i)^(?:instead of|rather than|as opposed to)$"
 );
 // A directive: it condemns what comes after it, and nothing before it.
 // "Use `.kicker` and never `.tagline`" sanctions the first and forbids the
 // second, and a rule that read the whole clause would lose both.
 re!(
     DESIGN_DIRECTIVE_NEGATIVE,
-    r"(?i)\b(?:no|not|never|nor|none|avoid\w*|don'?t|do not|doesn'?t|does not|drop|remove\w*|stop|skip)\b".to_string()
+    r"(?i)\b(?:no|not|never|nor|none|avoid\w*|don'?t|do not|doesn'?t|does not|drop|remove\w*|stop|skip)\b"
 );
 // A state: it describes whatever its clause is about, wherever in the clause
 // the name sits. "`.card-old` is deprecated" names the class first.
 re!(
     DESIGN_STATE_NEGATIVE,
-    r"(?i)\b(?:deprecat\w*|obsolete|legacy|forbidden|banned|disallow\w*|discourag\w*|retired|unsupported|wrong|bad|anti-?pattern\w*|no longer|not allowed|not permitted|not supported|not used)\b".to_string()
+    r"(?i)\b(?:deprecat\w*|obsolete|legacy|forbidden|banned|disallow\w*|discourag\w*|retired|unsupported|wrong|bad|anti-?pattern\w*|no longer|not allowed|not permitted|not supported|not used)\b"
 );
 // Headings that introduce a section of counter-examples.
 re!(
     DESIGN_NEGATIVE_HEADING,
-    r"(?i)\b(?:don'?ts?|do not|avoid|never|not to|anti-?patterns?|deprecat\w*|forbidden|banned|legacy|obsolete|retired|unsupported|removed|discourag\w*|disallow\w*|mistakes?|wrong|bad)\b".to_string()
+    r"(?i)\b(?:don'?ts?|do not|avoid|never|not to|anti-?patterns?|deprecat\w*|forbidden|banned|legacy|obsolete|retired|unsupported|removed|discourag\w*|disallow\w*|mistakes?|wrong|bad)\b"
 );
 // A heading that names both sides — "Do and Don't", "Dos and Don'ts",
 // "Do / Do not" — introduces a section of both, so the subsections under it
@@ -141,7 +141,7 @@ re!(
 );
 re!(
     TAILWIND_FONT_SIZE_RE,
-    format!("(?-u:\\b)text-\\[(-?[0-9.]+(?:px|rem))\\]")
+    "(?-u:\\b)text-\\[(-?[0-9.]+(?:px|rem))\\]"
 );
 re!(GOOGLE_FAMILY_PARAM_RE, "[?&]family=([^&]+)");
 re!(
@@ -1307,36 +1307,87 @@ fn segment_matches(pattern_segment: &str, rel_segment: &str) -> bool {
     if !pattern_segment.contains('*') {
         return pattern_segment == rel_segment;
     }
-    let escaped = regex::escape(pattern_segment).replace("\\*", "[^/]*");
-    Regex::new(&format!("^{}$", escaped)).map(|re| re.is_match(rel_segment)).unwrap_or(false)
+    // JS builds `^<escaped, * -> [^/]*>$` and compiles it per call; this is the same match without a regex
+    // compile per (segment, path) pair (review of impeccable#30). A pattern segment comes from splitting on `/`,
+    // so it holds no `/`, and a `/` in the path segment can then never be matched.
+    !rel_segment.contains('/')
+        && wildcard_matches(pattern_segment.as_bytes(), rel_segment.as_bytes())
+}
+
+/// `*` matches any run of bytes, everything else matches itself. Greedy with backtracking to the last `*`:
+/// O(|pattern| * |text|) at worst, no allocation. Byte-wise equals char-wise here because UTF-8 is
+/// self-synchronising and only literal runs are compared.
+fn wildcard_matches(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut last_star: Option<(usize, usize)> = None; // (pattern index of the `*`, text index it is matched up to)
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            last_star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((sp, st)) = last_star {
+            last_star = Some((sp, st + 1));
+            p = sp + 1;
+            t = st + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&b| b == b'*')
 }
 
 /// JS: design-system.mjs#monorepoOwnsPath > matchGlobSegments
+///
+/// Memoised on (pattern index, path index) (impeccable#30). Each `**` tries every remaining path position, so
+/// without it D `**` segments against a path of depth M cost up to C(M+D, D) calls, and both come from the scanned
+/// repo (a workspace pattern and its directory depth). A state that failed once fails every time, so it is recorded
+/// and never re-entered: at most (P+1)(M+1) states for P pattern segments, each `**` state looping over up to M+1
+/// positions. Consecutive `**` are collapsed first (`**/**` matches what `**` matches), so recursion depth is
+/// bounded by about 2(M+1) whatever the pattern's length, since every other segment consumes a path segment.
+/// JS-PARITY: the JS recursion is unmemoised and uncollapsed; results are equal.
 fn match_glob_segments(pattern_segments: &[&str], rel_segments: &[&str]) -> bool {
-    fn rec(pattern_segments: &[&str], rel_segments: &[&str], pi: usize, ri: usize) -> bool {
-        if pi == pattern_segments.len() {
-            return ri == rel_segments.len();
-        }
-        if pattern_segments[pi] == "**" {
-            if pi == pattern_segments.len() - 1 {
-                return true;
-            }
-            for k in ri..=rel_segments.len() {
-                if rec(pattern_segments, rel_segments, pi + 1, k) {
-                    return true;
-                }
-            }
+    fn rec(
+        pattern_segments: &[&str],
+        rel_segments: &[&str],
+        pi: usize,
+        ri: usize,
+        failed: &mut [bool],
+    ) -> bool {
+        let state = pi * (rel_segments.len() + 1) + ri;
+        if failed[state] {
             return false;
         }
-        if ri >= rel_segments.len() {
-            return false;
+        let matched = if pi == pattern_segments.len() {
+            ri == rel_segments.len()
+        } else if pattern_segments[pi] == "**" {
+            pi == pattern_segments.len() - 1
+                || (ri..=rel_segments.len())
+                    .any(|k| rec(pattern_segments, rel_segments, pi + 1, k, failed))
+        } else {
+            ri < rel_segments.len()
+                && segment_matches(pattern_segments[pi], rel_segments[ri])
+                && rec(pattern_segments, rel_segments, pi + 1, ri + 1, failed)
+        };
+        if !matched {
+            failed[state] = true;
         }
-        if !segment_matches(pattern_segments[pi], rel_segments[ri]) {
-            return false;
-        }
-        rec(pattern_segments, rel_segments, pi + 1, ri + 1)
+        matched
     }
-    rec(pattern_segments, rel_segments, 0, 0)
+    let mut collapsed: Vec<&str> = Vec::with_capacity(pattern_segments.len());
+    for &seg in pattern_segments {
+        if !(seg == "**" && collapsed.last() == Some(&"**")) {
+            collapsed.push(seg);
+        }
+    }
+    // Every segment other than `**` consumes exactly one path segment, so a pattern with more of them than the path
+    // has segments can never match. Refusing it here also caps the table at O(M^2) whatever the pattern's length.
+    if collapsed.iter().filter(|&&seg| seg != "**").count() > rel_segments.len() {
+        return false;
+    }
+    let mut failed = vec![false; (collapsed.len() + 1) * (rel_segments.len() + 1)];
+    rec(&collapsed, rel_segments, 0, 0, &mut failed)
 }
 
 /// JS: design-system.mjs#monorepoOwnsPath
@@ -2721,5 +2772,78 @@ mod tests {
         assert_eq!(parse_scalar("\"a\\\"b\""), Value::String("a\"b".into()));
         assert_eq!(parse_scalar("'it''s'"), Value::String("it's".into()));
         assert_eq!(js_string(&parse_scalar("007")), "7");
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::{match_glob_segments, segment_matches};
+    use regex::Regex;
+
+    fn m(pattern: &str, path: &str) -> bool {
+        let p: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+        let r: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        match_glob_segments(&p, &r)
+    }
+
+    #[test]
+    fn glob_semantics_are_unchanged() {
+        assert!(m("packages/*", "packages/a"));
+        assert!(!m("packages/*", "packages/a/b"));
+        assert!(m("packages/**", "packages/a/b"));
+        assert!(m("**/z", "a/b/z"));
+        assert!(m("**/z", "z"));
+        assert!(!m("**/z", "a/b/y"));
+        assert!(m("a/**/b/**/c", "a/x/b/y/z/c"));
+        assert!(!m("a/**/b/**/c", "a/x/y/z/c"));
+        assert!(m("app-*/**", "app-web/src"));
+        assert!(!m("", "a"));
+        assert!(m("", ""));
+        // More non-`**` segments than the path has: refused before the memo table is built.
+        assert!(!m("a/**/b/**/c", "a/b"));
+        assert!(!m(&"**/x/".repeat(1_000_000), "x/x"));
+    }
+
+    #[test]
+    fn many_double_stars_against_a_deep_path_are_polynomial() {
+        // impeccable#30: `**/*` 10 times then a segment that never matches, against a path 40 deep. `*` keeps the
+        // `**` from collapsing and prunes nothing, so unmemoised this is on the order of C(40, 10) ~ 8.5e8 calls and
+        // a regression fails the bound after a while instead of never finishing; memoised it is microseconds.
+        let pattern = format!("{}nomatch", "**/*/".repeat(10));
+        let path = "d/".repeat(40);
+        let t = std::time::Instant::now();
+        assert!(!m(&pattern, &path));
+        assert!(t.elapsed().as_secs() < 5, "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_huge_run_of_double_stars_does_not_overflow_the_stack() {
+        // 200k `**` used to recurse once per segment and abort on stack overflow (review of impeccable#30).
+        let pattern = format!("{}z", "**/".repeat(200_000));
+        assert!(m(&pattern, "a/b/z"));
+        assert!(!m(&pattern, "a/b/y"));
+    }
+
+    #[test]
+    fn wildcard_segments_match_exactly_what_the_js_regex_matched() {
+        let js = |p: &str, s: &str| {
+            let escaped = regex::escape(p).replace("\\*", "[^/]*");
+            Regex::new(&format!("^{}$", escaped)).unwrap().is_match(s)
+        };
+        // A bare `*` returns true before this code (unchanged), so it is not compared here.
+        const P: [&str; 9] = ["a*", "*a", "a*b", "**a", "a*b*c", "*.*", "é*", "*é", "a.b*"];
+        const S: [&str; 14] = [
+            "", "a", "b", "ab", "aab", "abb", "abc", "axbxc", "a.b", "a.bc", "éa", "aé", "a/b",
+            "a\nb",
+        ];
+        for p in P {
+            for s in S {
+                assert_eq!(
+                    segment_matches(p, s),
+                    js(p, s),
+                    "pattern {p:?}, segment {s:?}"
+                );
+            }
+        }
     }
 }

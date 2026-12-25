@@ -33,7 +33,7 @@
 //! appRoot's path inside the repo is prefixed), so waivers spelled from
 //! either root match through the resolver's suffix expansion.
 
-use crate::config::{resolve_files, LiveConfig};
+use crate::config::{page_files, LiveConfig};
 use crate::paths::resolve_live_config_path;
 use crate::util::{jsp, safe_read, Env};
 use serde_json::{Map, Value};
@@ -169,9 +169,25 @@ fn read_live_served_pages(
         }
     }
 
+    let mut with_files = live.clone();
+    if let Some(o) = with_files.as_object_mut() {
+        o.insert(
+            "files".into(),
+            Value::Array(files.iter().map(|f| Value::String(f.clone())).collect()),
+        );
+    }
+    let (served, refused) = page_files(app_root, &LiveConfig { raw: with_files.clone() });
+
+    // An entry that is refused (impeccable#104) and finds no page lends no root: its folder would take the common ancestor
+    // from the rest.
+    let finds = |glob: &String| {
+        let mut raw = with_files.clone();
+        raw["files"] = vec![glob.clone()].into();
+        !page_files(app_root, &LiveConfig { raw }).0.is_empty()
+    };
     let mut roots: Vec<String> = Vec::new();
-    for glob in &files {
-        let wildcard_at = glob.find(|c| matches!(c, '*' | '?' | '{'));
+    for glob in files.iter().filter(|glob| !refused.contains(glob) || finds(glob)) {
+        let wildcard_at = glob.find(['*', '?', '{']);
         let head = match wildcard_at {
             Some(i) => &glob[..i],
             None => glob.as_str(),
@@ -185,14 +201,7 @@ fn read_live_served_pages(
         }
     }
 
-    let mut with_files = live.clone();
-    if let Some(o) = with_files.as_object_mut() {
-        o.insert(
-            "files".into(),
-            Value::Array(files.iter().map(|f| Value::String(f.clone())).collect()),
-        );
-    }
-    let mut page_files: Vec<String> = resolve_files(app_root, &LiveConfig { raw: with_files })
+    let mut page_files: Vec<String> = served
         .into_iter()
         .filter(|rel| {
             // resolveFiles passes literal entries through even when they do
@@ -366,6 +375,25 @@ mod tests {
         let out = collect(&app.path(), None);
         assert_eq!(strs(&out, "pageFiles"), vec!["prototype/index.html", "prototype/library/buttons.html"]);
         assert_eq!(strs(&out, "roots"), vec!["prototype/"]);
+    }
+
+    #[test]
+    fn an_entry_outside_the_project_lends_no_root() {
+        let tmp = Tmp::new();
+        tmp.write("app/prototype/index.html", "<html></html>");
+        tmp.write("other/index.html", "<html></html>");
+        tmp.write("app/.impeccable/live/config.json", &live_config(json!(["../other/index.html", "../other/*.html", "prototype/*.html"])));
+        let app = format!("{}/app", tmp.path());
+        let out = collect(&app, None);
+        assert_eq!(strs(&out, "roots"), vec!["prototype/"]);
+        assert_eq!(strs(&out, "pageFiles"), vec!["prototype/index.html"]);
+        // A glob that finds a page inside and one outside still says where the pages are.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../../other/index.html", format!("{app}/prototype/linked.html")).unwrap();
+            let out = collect(&app, None);
+            assert_eq!((strs(&out, "roots"), strs(&out, "pageFiles")), (vec!["prototype/".into()], vec!["prototype/index.html".into()]));
+        }
     }
 
     #[test]

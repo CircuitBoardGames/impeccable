@@ -6,10 +6,11 @@
 
 use crate::cascade::StyleValues;
 use crate::dom::StaticElement;
+use crate::quality::has_unresolved_var;
 use ego_tree::NodeId;
 use impeccable_core::checks::gradient_geometry as geo;
 use impeccable_core::checks::measures::{
-    parse_color_resolved, parse_radius_corner_px_em, parse_radius_corners_em, parse_radius_to_px,
+    css_color_is_transparent, parse_color_resolved, parse_radius_corner_px_em, parse_radius_corners_em, parse_radius_to_px,
     parse_radius_token_px, CustomProps, ROOT_FONT_SIZE_PX,
 };
 use impeccable_core::checks::rules::Corners;
@@ -20,6 +21,9 @@ use impeccable_core::color::{
 use impeccable_core::js;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 /// `style.x || ''` on a computed style map.
 pub fn sv<'a>(style: &'a StyleValues, key: &str) -> &'a str {
@@ -199,6 +203,235 @@ fn flatten(overlays: &[(NodeId, Rgba)], base: Rgba) -> Rgba {
     acc
 }
 
+/// What the walks to the ancestors found for the elements of a document. Each element asks, so without it a page of nested elements
+/// takes the square of its depth, and a long gradient is parsed for each element below it (impeccable#58, impeccable#143).
+#[derive(Default)]
+pub struct FromAbove {
+    /// What each element paints by itself.
+    paints: HashMap<NodeId, Rc<Paint>>,
+    /// Whether the tile of an element's gradient misses a text of this font size (its bits).
+    tiles: HashMap<(NodeId, u64), bool>,
+    /// The first element, from this one up, that paints something.
+    painted: HashMap<NodeId, Option<NodeId>>,
+    font_sizes: HashMap<NodeId, f64>,
+    /// The first element, from this one up, whose background color can be seen.
+    colored: HashMap<NodeId, Option<NodeId>>,
+    /// The first element, from this one up, whose opacity is not 1.
+    faded: HashMap<NodeId, Option<NodeId>>,
+}
+
+/// The first element, from `el` up, that is `one`.
+fn first_up<'a>(
+    el: &StaticElement<'a>,
+    kept: &RefCell<FromAbove>,
+    map: fn(&mut FromAbove) -> &mut HashMap<NodeId, Option<NodeId>>,
+    one: impl Fn(&StaticElement<'_>) -> bool,
+) -> Option<StaticElement<'a>> {
+    let mut below = Vec::new();
+    let mut current = Some(*el);
+    let found = loop {
+        let Some(cur) = current else { break None };
+        let known = map(&mut kept.borrow_mut()).get(&cur.id()).copied();
+        if let Some(known) = known {
+            break known;
+        }
+        below.push(cur.id());
+        if one(&cur) {
+            break Some(cur.id());
+        }
+        current = cur.parent_element();
+    };
+    map(&mut kept.borrow_mut()).extend(below.into_iter().map(|id| (id, found)));
+    el.doc.element(found?)
+}
+
+/// The first ancestor of `el` whose background color can be seen.
+pub fn colored_ancestor<'a>(el: &StaticElement<'a>) -> Option<StaticElement<'a>> {
+    first_up(&el.parent_element()?, &el.doc.from_above, |kept| &mut kept.colored, |cur| {
+        !css_color_is_transparent(Some(sv(cur.style(), "backgroundColor")))
+    })
+}
+
+/// The opacity that `el` says, where none is 1.
+pub fn own_opacity(el: &StaticElement<'_>) -> f64 {
+    let own = sv(el.style(), "opacity");
+    js::parse_float(if own.is_empty() { "1" } else { own })
+}
+
+/// The first element, from `el` up, whose opacity is not 1.
+pub fn faded_from<'a>(el: &StaticElement<'a>) -> Option<StaticElement<'a>> {
+    first_up(el, &el.doc.from_above, |kept| &mut kept.faded, |cur| own_opacity(cur) != 1.0)
+}
+
+/// JS: checks.mjs#resolveFontSizePx(el, win). `None` when the font size is
+/// an unresolved var() (not defined in any stylesheet this engine read): the
+/// inherited size is not the element's, so nothing may be built on it.
+pub fn resolve_font_size_px(el: &StaticElement<'_>) -> Option<f64> {
+    if has_unresolved_var(sv(el.style(), "fontSize")) {
+        return None;
+    }
+    let kept = &el.doc.from_above;
+    let known = |id: NodeId| kept.borrow().font_sizes.get(&id).copied();
+    let mut below = Vec::new();
+    let mut current = Some(*el);
+    let mut px = 16.0;
+    while let Some(cur) = current {
+        if let Some(known) = known(cur.id()) {
+            px = known;
+            break;
+        }
+        below.push(cur);
+        current = cur.parent_element();
+    }
+    while let Some(cur) = below.pop() {
+        px = font_size_in(sv(cur.style(), "fontSize"), px);
+        kept.borrow_mut().font_sizes.insert(cur.id(), px);
+    }
+    Some(px)
+}
+
+/// What `size` is where the parent has `px`.
+fn font_size_in(size: &str, px: f64) -> f64 {
+    let num = js::parse_float(size);
+    if size.is_empty() || size == "inherit" || num.is_nan() {
+        px
+    } else if size.ends_with("px") {
+        num
+    } else if size.ends_with("rem") {
+        num * 16.0
+    } else if size.ends_with("em") {
+        px * num
+    } else if size.ends_with('%') {
+        px * (num / 100.0)
+    } else {
+        num
+    }
+}
+
+/// What an element paints by itself, whoever asks.
+#[derive(Default)]
+struct Paint {
+    /// The fill, with the color that `currentcolor` stands for.
+    fill: Option<Rgba>,
+    /// The fill is a value that this engine cannot read.
+    unknown_fill: bool,
+    /// The fill without `currentcolor`, as the walk for the stops reads it.
+    cascade_fill: Option<Rgba>,
+    image: Option<Image>,
+    /// A `url()` is among the images.
+    url: bool,
+    /// The stops of its gradient. They are there once, as a page can have thousands of them.
+    stops: Option<Rc<Vec<Rgba>>>,
+}
+
+#[derive(Clone, Copy)]
+enum Image {
+    /// A picture is seen, or can be.
+    Unresolved,
+    Gradient,
+}
+
+impl Paint {
+    fn is_something(&self) -> bool {
+        self.fill.is_some() || self.unknown_fill || self.cascade_fill.is_some() || self.image.is_some() || self.url || self.stops.is_some()
+    }
+}
+
+fn own_paint(cur: &StaticElement<'_>, custom_props: CustomPropMap<'_>) -> Paint {
+    let style = cur.style();
+    if paints_no_box(style) {
+        return Paint::default();
+    }
+    let bg_image = Some(sv(style, "backgroundImage")).filter(|image| !image.is_empty() && *image != "none");
+    let url = bg_image.is_some_and(|image| URL_CALL_RE.is_match(image));
+    let gradient = bg_image.is_some_and(|image| GRADIENT_RE.is_match(image));
+
+    let cascade_fill = read_cascade_background_color(cur, style, custom_props);
+    let mut fill = cascade_fill;
+    if (fill.is_none() || fill.as_ref().is_some_and(|c| a_lt(c, 0.1)))
+        && CURRENTCOLOR_RE.is_match(js::trim(sv(style, "backgroundColor")))
+    {
+        let color = sv_opt(style, "color");
+        fill = parse_rgb(color).or_else(|| parse_color_resolved(color, custom_props));
+    }
+    let seen = |fill: Option<Rgba>| fill.filter(|c| a_gt(c, 0.0));
+    let parsed = |image: &str| Some(parse_gradient_colors(Some(image))).filter(|stops| !stops.is_empty());
+    // With a `url()` nobody asks for the stops.
+    let stops = bg_image.filter(|_| gradient && !url).and_then(parsed).or_else(|| {
+        let raw = cur.get_attribute("style").filter(|_| !url)?;
+        let inline = INLINE_BG_IMAGE_RE.captures(raw)?;
+        Some(inline.get(1)?.as_str()).filter(|image| GRADIENT_RE.is_match(image)).and_then(parsed)
+    });
+    Paint {
+        fill: seen(fill),
+        unknown_fill: fill.is_none() && !is_no_paint_color_value(sv_opt(style, "backgroundColor")),
+        cascade_fill: seen(cascade_fill),
+        image: bg_image.filter(|_| gradient || url).map(own_image),
+        url,
+        stops: stops.map(Rc::new),
+    }
+}
+
+fn own_image(bg_image: &str) -> Image {
+    let layers = split_top_level_commas(bg_image);
+    let top_paint_layer = layers
+        .iter()
+        .find(|layer| GRADIENT_CALL_RE.is_match(layer) || URL_CALL_RE.is_match(layer));
+    let Some(top) = top_paint_layer.filter(|layer| GRADIENT_CALL_RE.is_match(layer) && !URL_START_RE.is_match(layer)) else {
+        return Image::Unresolved;
+    };
+    let url_beneath = layers.iter().any(|layer| layer != top && URL_CALL_RE.is_match(layer));
+    if url_beneath {
+        let top_stops = parse_gradient_colors(Some(top));
+        let provably_opaque = !top_stops.is_empty() && top_stops.iter().all(|s| s.alpha_or_one() >= 0.99);
+        if !provably_opaque {
+            return Image::Unresolved;
+        }
+    }
+    Image::Gradient
+}
+
+/// What a walk asks for, and what is known of the elements that it passes.
+struct Walk<'q> {
+    q: &'q Query<'q>,
+    custom_props: CustomPropMap<'q>,
+    kept: &'q RefCell<FromAbove>,
+}
+
+impl Walk<'_> {
+    fn paint(&self, el: &StaticElement<'_>) -> Rc<Paint> {
+        let known = self.kept.borrow().paints.get(&el.id()).cloned();
+        known.unwrap_or_else(|| {
+            let paint = Rc::new(own_paint(el, self.custom_props));
+            self.kept.borrow_mut().paints.insert(el.id(), paint.clone());
+            paint
+        })
+    }
+
+    /// The first element, from `el` up, that paints something. What paints nothing is nothing to any query.
+    fn painted_from<'a>(&self, el: Option<StaticElement<'a>>) -> Option<StaticElement<'a>> {
+        first_up(&el?, self.kept, |kept| &mut kept.painted, |cur| self.paint(cur).is_something())
+    }
+
+    fn tile_misses(&self, el: &StaticElement<'_>, font_size: f64) -> bool {
+        let key = (el.id(), font_size.to_bits());
+        let known = self.kept.borrow().tiles.get(&key).copied();
+        known.unwrap_or_else(|| {
+            let style = el.style();
+            let misses = gradient_tile_misses(style, sv(style, "backgroundImage"), font_size);
+            self.kept.borrow_mut().tiles.insert(key, misses);
+            misses
+        })
+    }
+}
+
+/// What is found is kept for the document without a map only, as another map is another answer.
+fn with_walk<T>(el: &StaticElement<'_>, custom_props: CustomPropMap<'_>, q: &Query<'_>, ask: impl FnOnce(&Walk<'_>) -> T) -> T {
+    let of_this_call = RefCell::default();
+    let kept = if custom_props.is_none() { &el.doc.from_above } else { &of_this_call };
+    ask(&Walk { q, custom_props, kept })
+}
+
 /// JS: checks.mjs#resolveBackgroundInfo(el, win, customPropMap)
 pub fn resolve_background_info(
     el: &StaticElement<'_>,
@@ -222,7 +455,7 @@ pub fn resolve_background_info_skipping_images(
         min_fill_alpha: LEGACY_MIN_FILL_ALPHA,
         font_size: None,
     };
-    walk_surface(el, custom_props, &query).info
+    with_walk(el, custom_props, &query, |walk| walk_surface(el, walk)).info
 }
 
 /// The surface under an element's text for the contrast check: the shared
@@ -242,7 +475,7 @@ pub fn resolve_text_surface(
         min_fill_alpha: 0.0,
         font_size: Some(font_size),
     };
-    walk_surface(el, custom_props, &query)
+    with_walk(el, custom_props, &query, |walk| walk_surface(el, walk))
 }
 
 /// Whether a box's gradient tile, from its size and repeat alone, cannot
@@ -263,49 +496,24 @@ fn gradient_tile_misses(style: &StyleValues, bg_image: &str, font_size: f64) -> 
     geo::gradient_tile_misses_text(&size, repeat, font_size)
 }
 
-fn walk_surface(
-    el: &StaticElement<'_>,
-    custom_props: CustomPropMap<'_>,
-    q: &Query<'_>,
-) -> TextSurface {
+fn walk_surface(el: &StaticElement<'_>, walk: &Walk<'_>) -> TextSurface {
+    let q = walk.q;
     let mut out = TextSurface::default();
-    let mut current = Some(*el);
+    let mut current = walk.painted_from(Some(*el));
     while let Some(cur) = current {
-        let style = cur.style();
-        if paints_no_box(style) {
-            current = cur.parent_element();
-            continue;
-        }
-        let bg_image = if (q.skip_image)(&cur) {
-            "none"
-        } else {
-            sv(style, "backgroundImage")
-        };
-        let has_gradient_or_url = !bg_image.is_empty()
-            && bg_image != "none"
-            && (GRADIENT_RE.is_match(bg_image) || URL_CALL_RE.is_match(bg_image));
-
-        let mut bg = read_cascade_background_color(&cur, style, custom_props);
-
-        if (bg.is_none() || bg.as_ref().is_some_and(|c| a_lt(c, 0.1)))
-            && CURRENTCOLOR_RE.is_match(js::trim(sv(style, "backgroundColor")))
-        {
-            let color = sv_opt(style, "color");
-            bg = parse_rgb(color).or_else(|| parse_color_resolved(color, custom_props));
-        }
-
-        if let Some(c) = bg.as_ref().filter(|c| a_gt(c, q.min_fill_alpha)) {
-            if a_ge(c, 0.99) {
+        let paint = walk.paint(&cur);
+        if let Some(c) = paint.fill.filter(|c| a_gt(c, q.min_fill_alpha)) {
+            if a_ge(&c, 0.99) {
                 out.info = BackgroundInfo {
-                    color: Some(flatten(&out.overlays, *c)),
+                    color: Some(flatten(&out.overlays, c)),
                     unresolved: false,
                 };
                 out.host = Some(cur.id());
-                out.base = Some(*c);
+                out.base = Some(c);
                 return out;
             }
-            out.overlays.push((cur.id(), *c));
-        } else if bg.is_none() && !is_no_paint_color_value(sv_opt(style, "backgroundColor")) {
+            out.overlays.push((cur.id(), c));
+        } else if paint.unknown_fill {
             out.info = BackgroundInfo {
                 color: None,
                 unresolved: true,
@@ -313,52 +521,25 @@ fn walk_surface(
             out.host = Some(cur.id());
             return out;
         }
-        if has_gradient_or_url {
-            if q.font_size.is_some_and(|f| gradient_tile_misses(style, bg_image, f)) {
+        if let Some(image) = paint.image.filter(|_| !(q.skip_image)(&cur)) {
+            if q.font_size.is_some_and(|f| walk.tile_misses(&cur, f)) {
                 out.skipped_images.push(cur.id());
-                current = cur.parent_element();
+                current = walk.painted_from(cur.parent_element());
                 continue;
             }
             out.host = Some(cur.id());
-            let layers = split_top_level_commas(bg_image);
-            let top_paint_layer = layers
-                .iter()
-                .find(|layer| GRADIENT_CALL_RE.is_match(layer) || URL_CALL_RE.is_match(layer));
-            let gradient_on_top = top_paint_layer.is_some_and(|layer| {
-                GRADIENT_CALL_RE.is_match(layer) && !URL_START_RE.is_match(layer)
-            });
-            if !gradient_on_top {
-                out.info = BackgroundInfo {
-                    color: None,
-                    unresolved: true,
-                };
-                return out;
+            let unresolved = matches!(image, Image::Unresolved);
+            if !unresolved {
+                out.gradient_host = Some(cur.id());
+                out.gradient_label = Some(surface_label(&cur));
             }
-            let top = top_paint_layer.unwrap();
-            let url_beneath = layers
-                .iter()
-                .any(|layer| layer != top && URL_CALL_RE.is_match(layer));
-            if url_beneath {
-                let top_stops = parse_gradient_colors(Some(top));
-                let provably_opaque =
-                    !top_stops.is_empty() && top_stops.iter().all(|s| s.alpha_or_one() >= 0.99);
-                if !provably_opaque {
-                    out.info = BackgroundInfo {
-                        color: None,
-                        unresolved: true,
-                    };
-                    return out;
-                }
-            }
-            out.gradient_host = Some(cur.id());
-            out.gradient_label = Some(surface_label(&cur));
             out.info = BackgroundInfo {
                 color: None,
-                unresolved: false,
+                unresolved,
             };
             return out;
         }
-        current = cur.parent_element();
+        current = walk.painted_from(cur.parent_element());
     }
     let canvas = Rgba::new(255.0, 255.0, 255.0, 1.0);
     out.info = BackgroundInfo {
@@ -384,7 +565,7 @@ pub fn resolve_gradient_stops(
         min_fill_alpha: LEGACY_MIN_FILL_ALPHA,
         font_size: None,
     };
-    gradient_stops_walk(el, custom_props, &query)
+    with_walk(el, custom_props, &query, |walk| gradient_stops_walk(el, walk))
 }
 
 /// Every stop of the gradient a contrast surface walk stopped on: the stops
@@ -401,68 +582,25 @@ pub fn resolve_text_gradient_stops(
         min_fill_alpha: 0.0,
         font_size: None,
     };
-    gradient_stops_walk(el, custom_props, &query)
+    with_walk(el, custom_props, &query, |walk| gradient_stops_walk(el, walk))
 }
 
-fn gradient_stops_walk(
-    el: &StaticElement<'_>,
-    custom_props: CustomPropMap<'_>,
-    q: &Query<'_>,
-) -> Option<Vec<Rgba>> {
-    let mut current = Some(*el);
+fn gradient_stops_walk(el: &StaticElement<'_>, walk: &Walk<'_>) -> Option<Vec<Rgba>> {
+    let mut current = walk.painted_from(Some(*el));
     let mut overlays: Vec<(NodeId, Rgba)> = Vec::new();
     while let Some(cur) = current {
-        let style = cur.style();
-        if paints_no_box(style) {
-            current = cur.parent_element();
-            continue;
+        let paint = walk.paint(&cur);
+        if (paint.url || paint.stops.is_some()) && !(walk.q.skip_image)(&cur) {
+            let stops = composite_stops(paint.stops.as_ref().filter(|_| !paint.url)?, &cur, walk)?;
+            return Some(stops.into_iter().map(|stop| flatten(&overlays, stop)).collect());
         }
-        let skipped = (q.skip_image)(&cur);
-        let bg_image = if skipped { "none" } else { sv(style, "backgroundImage") };
-        if !bg_image.is_empty() && bg_image != "none" && URL_CALL_RE.is_match(bg_image) {
-            return None;
-        }
-        let mut stops: Option<Vec<Rgba>> = None;
-        if !bg_image.is_empty() && bg_image != "none" && GRADIENT_RE.is_match(bg_image) {
-            let parsed = parse_gradient_colors(Some(bg_image));
-            if !parsed.is_empty() {
-                stops = Some(parsed);
-            }
-        }
-        if stops.is_none() && !skipped {
-            let raw = cur.get_attribute("style").unwrap_or("");
-            if let Some(m) = INLINE_BG_IMAGE_RE.captures(raw) {
-                if GRADIENT_RE.is_match(&m[1]) {
-                    let parsed = parse_gradient_colors(Some(&m[1]));
-                    if !parsed.is_empty() {
-                        stops = Some(parsed);
-                    }
-                }
-            }
-        }
-        if let Some(stops) = stops {
-            let composited = composite_stops(&stops, &cur, custom_props, q);
-            let Some(composited) = composited else {
-                return None;
-            };
-            if overlays.is_empty() {
-                return Some(composited);
-            }
-            return Some(
-                composited
-                    .into_iter()
-                    .map(|stop| flatten(&overlays, stop))
-                    .collect(),
-            );
-        }
-        let bg = read_cascade_background_color(&cur, style, custom_props);
-        if let Some(c) = bg.filter(|c| a_gt(c, q.min_fill_alpha)) {
+        if let Some(c) = paint.cascade_fill.filter(|c| a_gt(c, walk.q.min_fill_alpha)) {
             if a_ge(&c, 0.99) {
                 return None;
             }
             overlays.push((cur.id(), c));
         }
-        current = cur.parent_element();
+        current = walk.painted_from(cur.parent_element());
     }
     None
 }
@@ -478,21 +616,20 @@ pub fn composite_gradient_stops(
         min_fill_alpha: LEGACY_MIN_FILL_ALPHA,
         font_size: None,
     };
-    composite_stops(stops, gradient_el, custom_props, &query)
+    with_walk(gradient_el, custom_props, &query, |walk| composite_stops(stops, gradient_el, walk))
 }
 
 fn composite_stops(
     stops: &[Rgba],
     gradient_el: &StaticElement<'_>,
-    custom_props: CustomPropMap<'_>,
-    q: &Query<'_>,
+    walk: &Walk<'_>,
 ) -> Option<Vec<Rgba>> {
     let has_alpha = stops.iter().any(|s| s.alpha_or_one() < 0.99);
     if !has_alpha {
         return Some(stops.to_vec());
     }
     let base_el = gradient_el.parent_element().unwrap_or(*gradient_el);
-    let base = walk_surface(&base_el, custom_props, q).info.color;
+    let base = walk_surface(&base_el, walk).info.color;
     let mut out: Vec<Rgba> = Vec::new();
     for s in stops {
         let a = s.alpha_or_one();

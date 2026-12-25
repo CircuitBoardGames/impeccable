@@ -7350,3 +7350,25 @@ A relative file target given to `surface-brief` is now read from cwd and normali
 ## Recorded 2026-11-03: comp-diff regions record the offset they were read at (#1273)
 
 `comp-diff` fitted one whole-page shift and cropped every region from the shifted build, so a header that stayed put while the body moved was read from blank paper and scored `missing`. Each region is now read at the whole-page shift or at its own box, whichever scores higher, and its report entry records that choice as `offset` (`dx`, `dy`) (`docs/CLI-CONTRACT.md`, `comp-diff`). `comp-diff-json` and `comp-diff-no-spec` were re-recorded from the binary and reviewed by hand: no shift fits either fixture, so the only change is `"offset": {"dx": 0, "dy": 0}` after each region's `inkBox`. Scores, verdicts, ink boxes, stderr and exit codes are byte-identical. The goldens enforce these exact results; this is not an open-ended accepted delta.
+
+## Recorded 2026-12-23: a journal's pending event is checked where it is read
+
+impeccable#91: a checkout can commit a session journal. The store refuses a pending event the browser would not have
+sent, and `live-status` and `live-resume` say so. The running server never journals `manual_edit_apply`, so one in a
+journal is not handed to the agent. The staged id of `live-status-legacy-sessions-dir` is now one a session can have
+(`1e9ac401`, was `legacy01`); nothing else in that golden moved.
+
+- Moved: `live-resume-manual-apply`, `live-status-manual-apply`: phase `agent_error`, no pending event, a `pending_event_refused` diagnostic, and the refusal as the next step.
+- Moved: `live-resume-mount-failed`, `live-status-mount-failed`: a module is named from `node_modules/` on.
+- Moved: `live-daemon-server-status-poll-complete`: the polled event is one read from a journal, and says `"restored":true`.
+
+## Recorded 2026-12-24: a linked stylesheet above the scanned directory is not read
+
+impeccable#77: a page could read stylesheets up to the nearest `.git` or `package.json` above it, also where that marker
+belongs to something else. Now the scan stops at the working directory if the target is below it, else at the target.
+These cases scan `<REPO>/tests/fixtures/antipatterns` from a directory outside of the repo, and `linked-url-patterns.html`
+there links `/fixtures/antipatterns/linked-url-patterns.css`, which resolves at `tests/`. So the sweep loses the findings
+that need that sheet, and says on stderr that it could not be read. The scan of the one file reads it as before
+(`detect-fixture-json-linked-url-patterns-html`).
+
+- Moved: `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-scope-type`, `detect-scope-layout-text`, `detect-scope-both`, `detect-no-advisory-json`, `detect-no-advisory-text`.

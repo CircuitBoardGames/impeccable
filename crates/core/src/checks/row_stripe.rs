@@ -21,7 +21,6 @@ use crate::checks::css_scan::{
     collect_css_custom_props, css_length_to_px, selector_is_state_indicator, CustomProps, DeclMap,
     PatternFinding, CSS_RULE_BLOCK_SOURCE,
 };
-use crate::checks::measures::resolve_var_refs;
 use crate::checks::rules::{extract_shadow_lengths, find_shadow_color};
 use crate::color::{parse_any_color, rgb_to_oklch_lc, Rgba};
 use crate::js::{self, number_to_string};
@@ -238,8 +237,8 @@ fn paints(prop: &str, value: &str) -> bool {
 /// What a colour value paints: `Some(true)` an accent, `Some(false)` a
 /// neutral or nothing, `None` unknown (an unresolved token with no colour in
 /// its name).
-fn accent_colour(value: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
-    let resolved = resolve_var_refs(value, &|name: &str| lookup(name), 0);
+fn accent_colour(value: &str, resolve: &dyn Fn(&str) -> String) -> Option<bool> {
+    let resolved = resolve(value);
     let resolved = js::trim(&resolved);
     if resolved.is_empty() || NO_PAINT_RE.is_match(resolved) {
         return Some(false);
@@ -277,17 +276,17 @@ fn in_band(px: f64) -> bool {
 /// `(thickness, edge)`.
 fn inset_stripe(
     value: &str,
-    lookup: &dyn Fn(&str) -> Option<String>,
+    resolve: &dyn Fn(&str) -> String,
 ) -> Option<(f64, &'static str)> {
     for layer in split_commas_outside_parens(value) {
         let layer = js::trim(layer);
         if !INSET_WORD_RE.is_match(layer) {
             continue;
         }
-        let layer = resolve_var_refs(layer, &|name: &str| lookup(name), 0);
+        let layer = resolve(layer);
         let (colour, lengths) = match VAR_NAME_RE.find(&layer) {
             Some(var) => (
-                accent_colour(var.as_str(), lookup),
+                accent_colour(var.as_str(), resolve),
                 extract_shadow_lengths(&layer, Some((var.start(), var.end()))),
             ),
             None => match find_shadow_color(&layer) {
@@ -414,7 +413,7 @@ fn cascade_decl_block(block: &str) -> DeclMap {
 /// is a frame.
 fn border_stripe(
     block: &str,
-    lookup: &dyn Fn(&str) -> Option<String>,
+    resolve: &dyn Fn(&str) -> String,
 ) -> Option<(&'static str, f64, &'static str, bool)> {
     let mut sides = [BorderSide::initial(), BorderSide::initial(), BorderSide::initial(), BorderSide::initial()];
     for part in block.split(';') {
@@ -427,7 +426,7 @@ fn border_stripe(
         };
         let important = IMPORTANT_RE.is_match(js::trim(value));
         let value = IMPORTANT_RE.replace(js::trim(value), "").into_owned();
-        let value = resolve_var_refs(&value, &|name: &str| lookup(name), 0);
+        let value = resolve(&value);
         let tokens = split_ws_outside_parens(js::trim(&value));
         let single = family_sides.len() == 1;
         for &side in family_sides {
@@ -476,7 +475,7 @@ fn border_stripe(
     }
     for (side, edge, fallback) in [(3, "left", "border-left"), (1, "right", "border-right")] {
         let s = &sides[side];
-        if s.visible() && in_band(s.width) && accent_colour(&s.colour, lookup) == Some(true) {
+        if s.visible() && in_band(s.width) && accent_colour(&s.colour, resolve) == Some(true) {
             let alone = (0..4).all(|other| other == side || !sides[other].visible());
             return Some((s.named.unwrap_or(fallback), s.width, edge, alone));
         }
@@ -530,9 +529,8 @@ pub fn scan_css_text_for_row_stripe(content: &str, tokens: Option<&CustomProps>)
         m[0].bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }).collect::<String>()
     });
     let own = collect_css_custom_props(&text);
-    let lookup = |name: &str| -> Option<String> {
-        own.get(name).or_else(|| tokens.and_then(|t| t.get(name))).cloned()
-    };
+    // One budget for all that the sheet resolves (impeccable#28, #35).
+    let resolve = |raw: &str| own.resolve_over(raw, tokens);
     let mut findings = Vec::new();
     for m in RULE_RE.captures_iter(&text) {
         let raw = m.get(1).unwrap();
@@ -555,7 +553,7 @@ pub fn scan_css_text_for_row_stripe(content: &str, tokens: Option<&CustomProps>)
         let decls = cascade_decl_block(&m[2]);
         if decls
             .get("width")
-            .and_then(|w| css_length_to_px(&resolve_var_refs(w, &lookup, 0)))
+            .and_then(|w| css_length_to_px(&resolve(w)))
             .is_some_and(|w| w <= 40.0)
         {
             continue;
@@ -573,11 +571,11 @@ pub fn scan_css_text_for_row_stripe(content: &str, tokens: Option<&CustomProps>)
         // The stripe, and whether the rule paints nothing else.
         let (detail, stripe_only) = if let Some((px, edge)) = decls
             .get("box-shadow")
-            .and_then(|v| inset_stripe(v, &lookup))
+            .and_then(|v| inset_stripe(v, &resolve))
         {
             let only = decls.iter().all(|(p, v)| !paints(p, v) || p == "box-shadow" || p.starts_with("box-shadow-"));
             (format!("inset box-shadow {}px stripe on a row or cell ({edge} edge)", number_to_string(px)), only)
-        } else if let Some((prop, px, edge, alone)) = border_stripe(&m[2], &lookup) {
+        } else if let Some((prop, px, edge, alone)) = border_stripe(&m[2], &resolve) {
             // Every side was resolved: a border declaration is part of the
             // stripe when no other side is drawn.
             let only = alone && decls.iter().all(|(p, v)| !paints(p, v) || p.starts_with("border"));
@@ -731,6 +729,18 @@ mod tests {
         ] {
             assert_eq!(snippets(css), Vec::<String>::new(), "{css}");
         }
+    }
+
+    /// A long value that every rule names again took the square of the sheet's length (impeccable#35).
+    #[test]
+    fn all_rules_of_a_sheet_share_one_budget() {
+        let long = "x".repeat(100 << 10);
+        let rule = "td.is-x { box-shadow: inset 3px 0 0 var(--long); }";
+        let before = crate::checks::measures::refusals();
+        scan_css_text_for_row_stripe(&format!(":root {{ --long: {long}; }} {rule}"), None);
+        assert_eq!(crate::checks::measures::refusals(), before, "control: one rule may");
+        scan_css_text_for_row_stripe(&format!(":root {{ --long: {long}; }} {}", rule.repeat(100)), None);
+        assert!(crate::checks::measures::refusals() > before);
     }
 
     #[test]

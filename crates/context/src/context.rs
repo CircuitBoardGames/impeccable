@@ -1,10 +1,11 @@
 //! JS: context.mjs (resolution + loadContext). The CLI lives in context_cli.rs.
 
 use crate::jsp;
+use crate::links::{link_out, refused_link, ContextLink};
 use crate::surface_briefs::resolve_surface_brief;
 use crate::target_args::{has_target_option, TargetOptions};
 use crate::util::{
-    exists, homedir, is_dir, js_trim, read_dir_entries, read_json, safe_read, utf16_len, Env,
+    exists, homedir, is_dir, is_there, js_trim, read_dir_entries, read_json, safe_read, utf16_len, Env,
 };
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -32,10 +33,11 @@ pub fn all_context_names() -> Vec<&'static str> {
     v
 }
 
+/// A link that leads nowhere counts: who takes it for a missing file writes the new one through it (impeccable#135).
 pub fn first_existing(dir: &str, names: &[&str]) -> Option<String> {
     for n in names {
         let abs = jsp::join(&[dir, n]);
-        if exists(&abs) {
+        if is_there(&abs) {
             return Some(abs);
         }
     }
@@ -92,6 +94,8 @@ pub struct Ctx {
     pub project_root: String,
     pub repo_root: String,
     pub is_monorepo: bool,
+    /// Links in the place of a context file that were not read. `has_product` and `has_design` are true for them.
+    pub links: Vec<ContextLink>,
 }
 
 pub fn resolve_context_dir(cwd: &str, options: &TargetOptions, env: &Env) -> String {
@@ -102,16 +106,20 @@ pub fn resolve_context_dir(cwd: &str, options: &TargetOptions, env: &Env) -> Str
 pub fn load_context(cwd: &str, options: &TargetOptions, env: &Env) -> Ctx {
     let resolved = resolve_context(cwd, options, env);
     let abs_cwd = jsp::resolve(cwd, &[]);
-    let product = resolved.product_path.as_deref().and_then(safe_read);
-    let design = resolved.design_path.as_deref().and_then(safe_read);
+    let cwds = [resolved.project_root.as_str(), resolved.repo_root.as_str(), abs_cwd.as_str()];
+    let link_at = |p: &Option<String>| p.as_deref().and_then(|p| refused_link(p, &cwds, env));
+    let (product_link, design_link) = (link_at(&resolved.product_path), link_at(&resolved.design_path));
+    let read = |p: &Option<String>, link: &Option<ContextLink>| p.as_deref().filter(|_| link.is_none()).and_then(safe_read);
+    let product = read(&resolved.product_path, &product_link);
+    let design = read(&resolved.design_path, &design_link);
     let platform = extract_platform(product.as_deref());
     let target = if has_target_option(options) { options.target_path.as_deref() } else { None };
-    let sr = resolve_surface_brief(&resolved.project_root, target);
+    let sr = resolve_surface_brief(&resolved.project_root, target, &cwds, env);
     let brief = sr.brief.clone();
     Ctx {
-        has_product: product.as_deref().map(|p| !p.is_empty()).unwrap_or(false),
+        has_product: product_link.is_some() || product.as_deref().map(|p| !p.is_empty()).unwrap_or(false),
         product_path: resolved.product_path.as_deref().map(|p| jsp::relative(&abs_cwd, &abs_cwd, p)),
-        has_design: design.as_deref().map(|d| !d.is_empty()).unwrap_or(false),
+        has_design: design_link.is_some() || design.as_deref().map(|d| !d.is_empty()).unwrap_or(false),
         design_path: resolved.design_path.as_deref().map(|p| jsp::relative(&abs_cwd, &abs_cwd, p)),
         context_dir: resolved.context_dir.clone(),
         product_context_dir: resolved.product_path.as_deref().map(jsp::dirname),
@@ -129,6 +137,12 @@ pub fn load_context(cwd: &str, options: &TargetOptions, env: &Env) -> Ctx {
                 primary_target: b.primary_target.clone(),
                 related_targets: b.related_targets.clone(),
             })
+            .collect(),
+        links: [product_link, design_link]
+            .into_iter()
+            .flatten()
+            .chain(sr.links)
+            .map(|l| ContextLink { path: jsp::relative(&abs_cwd, &abs_cwd, &l.path), ..l })
             .collect(),
         has_visual_implementation: has_visual_implementation(&resolved.project_root),
         platform,
@@ -436,7 +450,7 @@ fn resolve_target_dir(cwd: &str, options: &TargetOptions) -> String {
     }
 }
 
-fn find_monorepo_root(start: &str, env: &Env) -> Option<String> {
+pub fn find_monorepo_root(start: &str, env: &Env) -> Option<String> {
     let mut dir = jsp::resolve(start, &[]);
     let home = jsp::resolve(&homedir(env), &[]);
     loop {
@@ -484,7 +498,7 @@ pub fn is_ignored_workspace_discovery_dir(name: &str) -> bool {
 
 /// JS: discoverTargetCandidates
 pub fn discover_target_candidates(repo_root: &str, env: &Env) -> Vec<TargetCandidate> {
-    discover_candidate_roots(repo_root)
+    discover_candidate_roots(repo_root, env)
         .into_iter()
         .map(|c| build_target_candidate(repo_root, c.rel, c.root, env))
         .collect()
@@ -497,7 +511,7 @@ pub fn discover_target_candidates(repo_root: &str, env: &Env) -> Vec<TargetCandi
 /// candidate at all, the unfiltered list comes back with a count of 0, so a
 /// monorepo the heuristic misreads still gets a choice.
 pub fn discover_ui_target_candidates(repo_root: &str, env: &Env) -> (Vec<TargetCandidate>, usize) {
-    let all = discover_candidate_roots(repo_root);
+    let all = discover_candidate_roots(repo_root, env);
     let kept: Vec<CandidateRoot> = all.iter().filter(|c| c.explicit || has_ui_signal(&c.root)).cloned().collect();
     let (kept, skipped) = if kept.is_empty() {
         (all, 0)
@@ -518,7 +532,7 @@ struct CandidateRoot {
     explicit: bool,
 }
 
-fn discover_candidate_roots(repo_root: &str) -> Vec<CandidateRoot> {
+fn discover_candidate_roots(repo_root: &str, env: &Env) -> Vec<CandidateRoot> {
     // Map preserving insertion order; JS Map.set on an existing key keeps position.
     let mut order: Vec<String> = Vec::new();
     let mut roots: BTreeMap<String, (String, bool)> = BTreeMap::new();
@@ -559,6 +573,8 @@ fn discover_candidate_roots(repo_root: &str) -> Vec<CandidateRoot> {
         .into_iter()
         .filter(|rel| !rel.is_empty() && !rel.starts_with(".."))
         .filter(|rel| is_selectable_candidate(repo_root, rel, &groups))
+        // Who goes there is in the user's other project, and no longer sees the link (impeccable#135).
+        .filter(|rel| link_out(&jsp::join(&[repo_root, rel]), &[repo_root], env).is_none())
         .map(|rel| {
             let (root, explicit) = roots.get(&rel).cloned().unwrap();
             CandidateRoot { rel, root, explicit }
@@ -740,16 +756,16 @@ fn discover_roots_for_pattern(repo_root: &str, raw: &str) -> Vec<String> {
         }
         return direct_child_dirs(&base);
     }
-    expand_simple_pattern(repo_root, &segments, 0, repo_root)
+    expand_simple_pattern(&segments, 0, repo_root)
 }
 
-fn expand_simple_pattern(repo_root: &str, segs: &[&str], index: usize, current: &str) -> Vec<String> {
+fn expand_simple_pattern(segs: &[&str], index: usize, current: &str) -> Vec<String> {
     if index >= segs.len() {
         return if exists(current) { vec![current.to_string()] } else { vec![] };
     }
     let seg = segs[index];
     if !seg.contains('*') {
-        return expand_simple_pattern(repo_root, segs, index + 1, &jsp::join(&[current, seg]));
+        return expand_simple_pattern(segs, index + 1, &jsp::join(&[current, seg]));
     }
     let Some(entries) = read_dir_entries(current) else { return vec![] };
     let mut roots = Vec::new();
@@ -760,7 +776,7 @@ fn expand_simple_pattern(repo_root: &str, segs: &[&str], index: usize, current: 
         if !segment_matches(seg, &e.name) {
             continue;
         }
-        roots.extend(expand_simple_pattern(repo_root, segs, index + 1, &jsp::join(&[current, &e.name])));
+        roots.extend(expand_simple_pattern(segs, index + 1, &jsp::join(&[current, &e.name])));
     }
     roots
 }
@@ -1215,8 +1231,8 @@ pub fn extract_section_value(product: Option<&str>, heading: &str) -> Option<Str
     let lines: Vec<&str> = product.split('\n').collect();
     for i in 0..lines.len() {
         if heading_re.is_match(js_trim(lines[i])) {
-            for j in i + 1..lines.len() {
-                let next = js_trim(lines[j]);
+            for line in &lines[i + 1..] {
+                let next = js_trim(line);
                 if is_heading_line(next) {
                     return None;
                 }

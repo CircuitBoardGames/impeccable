@@ -421,6 +421,8 @@ fn spec_regions(spec: &Value) -> Vec<Value> {
     spec.get("regions").and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
+// The lead-face check guards on `chosen.is_some()` inside an else-if chain; kept as the JS reads.
+#[allow(clippy::unnecessary_unwrap)]
 fn gate_spec(io: &Io, state: &Value) -> Gate {
     let s = self_cmd(io);
     let Some(spec) = load_spec(&abs(io, SPEC_PATH)) else {
@@ -675,7 +677,7 @@ fn gate_plates_for(io: &Io, spec: &Value, only_id: Option<&str>) -> Gate {
             let refimg = &reference.image;
             // composite transparent plates over the region's sampled ground
             let mut build = img.image.clone();
-            if img.image.data.chunks_exact(4).any(|pixel| pixel[3] < 255) {
+            if img.image.data.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255) {
                 let ground = rr
                     .pointer("/palette/0/hex")
                     .and_then(Value::as_str)
@@ -841,7 +843,7 @@ fn source_files(io: &Io, limit: usize) -> Vec<String> {
     use once_cell::sync::Lazy;
     static EXTS: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"(?i)\.(html?|css|scss|jsx?|tsx?|svelte|vue|astro|mdx?|php|erb|hbs)$").unwrap());
     let mut out: Vec<String> = Vec::new();
-    fn walk(io: &Io, dir: &Path, rel: &str, depth: usize, out: &mut Vec<String>, limit: usize, skip: &std::collections::HashSet<&str>, exts: &regex::Regex) {
+    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<String>, limit: usize, skip: &std::collections::HashSet<&str>, exts: &regex::Regex) {
         if out.len() >= limit || depth > 6 {
             return;
         }
@@ -860,14 +862,14 @@ fn source_files(io: &Io, limit: usize) -> Vec<String> {
             let is_dir = ty.map(|t| t.is_dir()).unwrap_or(false);
             if is_dir {
                 if !skip.contains(name.as_str()) && !name.starts_with('.') {
-                    walk(io, &e.path(), &child_rel, depth + 1, out, limit, skip, exts);
+                    walk(&e.path(), &child_rel, depth + 1, out, limit, skip, exts);
                 }
             } else if exts.is_match(&name) {
                 out.push(child_rel);
             }
         }
     }
-    walk(io, &io.cwd, "", 0, &mut out, limit, &skip, &EXTS);
+    walk(&io.cwd, "", 0, &mut out, limit, &skip, &EXTS);
     out
 }
 
@@ -2994,8 +2996,7 @@ fn next_instruction(io: &Io, state: &Value) -> String {
             format!("Comp round for the chosen direction{dir}: read reference/visualize.md, generate three compositional comps of the requested surface at its own viewport into {MOCKS_DIR}/ (each with a prompt sidecar), put them in front of the user, and set \"approved\": true in the chosen comp's sidecar. Then {s} build-phase advance. No page code before this closes.")
         }
         "spec" => format!(
-            "Measure the comp: {s} comp-spec --comp {comp} --grid, open {}, write regions.json (every illustration, photo, texture as its own plate region; every text block its own text region), run {s} comp-spec --comp {comp} --regions regions.json. Then measure the type: {s} font-match --measure <id> for each text region (cap height, width class, weight class) and {s} font-match --rank <lead text region> --text \"<its first words>\" to choose the headline face by metrics (the USE line is the CSS; with no browser it records the catalog's nearest face, which is the choice; do not install one, and do not write a chosen face into the spec by hand). Then {s} build-phase advance.",
-            format!("{BUILD_DIR}/comp-grid.png")
+            "Measure the comp: {s} comp-spec --comp {comp} --grid, open {BUILD_DIR}/comp-grid.png, write regions.json (every illustration, photo, texture as its own plate region; every text block its own text region), run {s} comp-spec --comp {comp} --regions regions.json. Then measure the type: {s} font-match --measure <id> for each text region (cap height, width class, weight class) and {s} font-match --rank <lead text region> --text \"<its first words>\" to choose the headline face by metrics (the USE line is the CSS; with no browser it records the catalog's nearest face, which is the choice; do not install one, and do not write a chosen face into the spec by hand). Then {s} build-phase advance."
         ),
         "plates" => format!("Produce every plate in the spec ({s} comp-spec --print lists them). For each illustration, photo, or figure, run {s} comp-spec --crop <id> --out <crop.png> and save {s} comp-spec --plate-prompt <id> to a prompt file. For an isolated figure or object on the page ground, add --background transparent to that plate-prompt command. Prefer the harness image tool with the crop as reference and that prompt; request native transparent PNG for cutouts. With the API fallback, run {s} generate-image --ref <crop.png> --prompt-file <prompt.txt> --out <plate.png> --size <WxH> --quality high; add --background transparent for cutouts. Create the output directory first and choose a supported size matching the region's aspect at least 1.5x its pixel size. generate-image embeds the prompt; after a harness generation run {s} embed-prompt <plate.png> --prompt-file <prompt.txt>. Preserve white paint, fine edges, and interior holes; verify alpha and inspect the cutout on light and dark grounds. Do not chroma-key native transparent output. Keep photos and textures opaque. Place cutouts with a plain <img> over the page's own ground; inspect glass and other translucent material carefully. Textures (paper, cloth, grain): crop a clean patch from {s} comp-spec --crop <id> --raw and mirror-tile it to the plate size; generate only when no clean patch exists. The gate scores a texture against its whole region box, so draw its region around clean ground. Keep candidate crops in separate files. Test each with {s} build-phase check-plate <id> --candidate <png> --json; this does not replace the selected asset or advance state. Inspect the candidate before explicitly selecting it at the spec plate path. Then {s} build-phase advance scores all selected plates against their comp regions. A pass does not replace visual inspection of placement, scale, and alpha. Score the plates before the review opens: once advance reports nothing but the pending review, run {s} component-review plan, then {s} component-review capture --manifest .impeccable/review/components.json and {s} component-review serve --session <session>, and wait for the user: advance also waits until they accept this plan and asset review for the current spec. A plate replaced after they accept needs a new round. Write no page code before this passes."),
         "hero" => format!(

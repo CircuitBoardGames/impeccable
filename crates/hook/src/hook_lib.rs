@@ -460,9 +460,14 @@ pub fn detector_section(raw: Option<&Value>) -> Option<&Map<String, Value>> {
 
 /// JS: readConfig(cwd)
 pub fn read_config(cwd: &str) -> HookConfig {
+    merge_configs(&[get_config_path(cwd), get_local_config_path(cwd)])
+}
+
+/// The defaults, and what `files` set, the later over the earlier.
+pub fn merge_configs(files: &[String]) -> HookConfig {
     let mut config = HookConfig::default();
-    for file_path in [get_config_path(cwd), get_local_config_path(cwd)] {
-        let raw = safe_read_json(&file_path);
+    for file_path in files {
+        let raw = safe_read_json(file_path);
         apply_config_source(&mut config, hook_section(raw.as_ref()));
         apply_detector_config_source(&mut config, detector_section(raw.as_ref()));
     }
@@ -667,6 +672,15 @@ pub fn persist_cache(rt: &Runtime, cwd: &str, cache: &Cache) -> bool {
         cache.insert("sessions".into(), Value::Object(next));
     }
     let target = get_cache_path(cwd);
+    // impeccable#37: a committed `.impeccable/hook.cache.json` symlink, or a symlinked `.impeccable/`, would have the
+    // cache written outside the project. Under IMPECCABLE_CACHE_ROOT the cache lives outside by design, so there only
+    // the file itself is checked.
+    let project_local = hook_state_dir(cwd) == jsp::join(&[cwd, ".impeccable"]);
+    if project_local && !crate::util::project_file_ok(cwd, &target)
+        || std::fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_file())
+    {
+        return false;
+    }
     ensure_hook_git_excludes(rt, cwd);
     if std::fs::create_dir_all(jsp::dirname(&target)).is_err() {
         return false;
@@ -770,17 +784,16 @@ pub fn ensure_hook_git_excludes(rt: &Runtime, cwd: &str) -> GitExcludeResult {
         };
         format!("{prefix}{gap}{block}\n")
     };
-    if updated != existing {
-        if std::fs::create_dir_all(jsp::dirname(&target.path)).is_err()
-            || std::fs::write(&target.path, &updated).is_err()
-        {
-            return GitExcludeResult {
-                mode: "error",
-                file: None,
-                changed: false,
-                patterns: default_patterns,
-            };
-        }
+    if updated != existing
+        && (std::fs::create_dir_all(jsp::dirname(&target.path)).is_err()
+            || std::fs::write(&target.path, &updated).is_err())
+    {
+        return GitExcludeResult {
+            mode: "error",
+            file: None,
+            changed: false,
+            patterns: default_patterns,
+        };
     }
     GitExcludeResult {
         mode: "git-info-exclude",
@@ -1668,6 +1681,7 @@ impl HookScanOptions {
             keep_overlays: false,
             unreported_rules: Vec::new(),
             ignored_linked_stylesheet: self.ignored_linked_stylesheet.clone(),
+            scan_root: None,
         }
     }
 }
@@ -2036,10 +2050,7 @@ fn looks_like_apply_patch(raw: Option<&Value>) -> bool {
     if !APPLY_PATCH_MARKER_RE.is_match(s) {
         return false;
     }
-    match serde_json::from_str::<Value>(s) {
-        Ok(Value::Object(_)) | Ok(Value::Array(_)) => false,
-        _ => true,
-    }
+    !matches!(serde_json::from_str::<Value>(s), Ok(Value::Object(_)) | Ok(Value::Array(_)))
 }
 
 /// JS: applyPatchText(rawArgs)
@@ -2497,12 +2508,50 @@ pub fn expand_scan_targets(rt: &Runtime, primaries: &[String], project_cwd: &str
 
 // ── audit log ─────────────────────────────────────────────────────────────
 
+/// impeccable#81: whether an `auditLog` path taken from a project config file may be appended to.
+/// - As text, before any filesystem call, it must lie under the project: merely looking up a UNC path (Windows) or
+///   an automount path (macOS `/net`) reaches the network.
+/// - `project_file_ok`: no `..`, not a symlink, and its nearest existing ancestor resolves inside the project.
+/// - As the kernel will resolve it, it must not be under `.git/`, which a checkout cannot commit: a line appended to
+///   an existing `.git/hooks/*` runs at the next git command, and one in `.git/config` breaks git. Resolved, because
+///   a committed `link -> .git` turns `link/config` into `.git/config`, and canonicalizing also turns Windows short
+///   and trailing-dot names into the real one.
+fn config_audit_log_ok(base_cwd: &str, path: &str) -> bool {
+    use std::path::{Component, Path, PathBuf};
+    if !Path::new(path).starts_with(base_cwd) || !crate::util::project_file_ok(base_cwd, path) {
+        return false;
+    }
+    let Ok(root) = std::fs::canonicalize(base_cwd) else {
+        return false;
+    };
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut at = Path::new(path);
+    let resolved: PathBuf = loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            break missing.iter().rev().fold(real, |p, n| p.join(n));
+        }
+        let (Some(name), Some(parent)) = (at.file_name(), at.parent()) else {
+            return false;
+        };
+        missing.push(name);
+        at = parent;
+    };
+    let is_git = |n: &std::ffi::OsStr| {
+        n.to_str()
+            .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
+    };
+    resolved.strip_prefix(&root).is_ok_and(|rel| {
+        !rel.components()
+            .any(|c| matches!(c, Component::Normal(n) if is_git(n)))
+    })
+}
+
 /// JS: writeAuditLog(env, entry, cwd)
 pub fn write_audit_log(rt: &Runtime, entry: &Map<String, Value>, cwd: &str) -> bool {
     let base_cwd = str_field(entry, "cwd").unwrap_or(cwd).to_string();
-    let target = match rt.env("IMPECCABLE_HOOK_LOG").filter(|v| !v.is_empty()) {
-        Some(t) => Some(t.to_string()),
-        None => read_config(&base_cwd).audit_log,
+    let (target, from_config) = match rt.env("IMPECCABLE_HOOK_LOG").filter(|v| !v.is_empty()) {
+        Some(t) => (Some(t.to_string()), false),
+        None => (read_config(&base_cwd).audit_log, true),
     };
     let Some(target) = target.filter(|t| !t.is_empty()) else {
         return false;
@@ -2519,6 +2568,12 @@ pub fn write_audit_log(rt: &Runtime, entry: &Map<String, Value>, cwd: &str) -> b
     } else {
         rt.resolve(&[&base_cwd, &target])
     };
+    // impeccable#81: both project config files can be committed by the checkout's author, who would otherwise append
+    // a line to `~/.bashrc` on every hook run. `IMPECCABLE_HOOK_LOG` is the user's own environment and may name any
+    // path.
+    if from_config && !config_audit_log_ok(&base_cwd, &expanded) {
+        return false;
+    }
     if std::fs::create_dir_all(jsp::dirname(&expanded)).is_err() {
         return false;
     }

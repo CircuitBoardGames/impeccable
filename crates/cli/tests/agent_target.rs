@@ -134,12 +134,14 @@ impl Server {
         let _serialized = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("impeccable-agent-target-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.with_extension("home"));
         std::fs::create_dir_all(dir.join(".impeccable/live")).unwrap();
         std::fs::write(dir.join("index.html"), "<html><body><h1>t</h1></body></html>").unwrap();
         let port = free_port();
         let child = std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
             .args(["live-server", &format!("--port={}", port)])
             .current_dir(&dir)
+            .env("HOME", dir.with_extension("home"))
             .env("IMPECCABLE_LIVE_COPY_AGENT", "off")
             // A short timeout keeps the browser_timeout case fast; the env
             // override exists exactly for this. The lease shrinks with it.
@@ -195,6 +197,7 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(self.dir.with_extension("home"));
     }
 }
 
@@ -757,6 +760,7 @@ fn spawn_cli(s: &Server, args: &[&str]) -> std::process::Child {
     std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
         .args(args)
         .current_dir(&s.dir)
+        .env("HOME", s.dir.with_extension("home"))
         .env("IMPECCABLE_LIVE_COPY_AGENT", "off")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -827,6 +831,7 @@ fn live_generate_boot_and_open_run_the_lane_from_a_cold_project() {
     // serves the target.
     let dir = std::env::temp_dir().join(format!("impeccable-agent-target-cold-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir.with_extension("home"));
     std::fs::create_dir_all(dir.join(".impeccable/live")).unwrap();
     std::fs::write(dir.join("index.html"), "<html><body><h1>t</h1></body></html>").unwrap();
     std::fs::write(dir.join(".impeccable/live/config.json"), "{\"files\":[\"index.html\"],\"insertBefore\":\"</body>\",\"commentSyntax\":\"html\"}").unwrap();
@@ -856,6 +861,7 @@ fn live_generate_boot_and_open_run_the_lane_from_a_cold_project() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
         .args(["live-generate", "--selector", "h1", "--action", "bolder", "--boot", "--open", "--wait-for-browser", "1500"])
         .current_dir(&dir)
+        .env("HOME", dir.with_extension("home"))
         .env("IMPECCABLE_LIVE_COPY_AGENT", "off")
         .env("IMPECCABLE_DEV_URL_CANDIDATES", format!("http://127.0.0.1:{}/", dev_port))
         .env("IMPECCABLE_AGENT_TARGET_TIMEOUT_MS", "400")
@@ -880,6 +886,7 @@ fn live_generate_boot_and_open_run_the_lane_from_a_cold_project() {
     let _ = http(info["port"].as_u64().unwrap() as u16, "GET", &format!("/stop?token={}", info["token"].as_str().unwrap()), None);
     std::thread::sleep(Duration::from_millis(500));
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir.with_extension("home"));
 }
 
 /// The wait ends when the dev server dies (`--boot`'s detached helper
@@ -890,6 +897,7 @@ fn live_generate_boot_and_open_run_the_lane_from_a_cold_project() {
 fn live_generate_stops_waiting_when_the_dev_server_dies() {
     let dir = std::env::temp_dir().join(format!("impeccable-agent-target-devgone-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir.with_extension("home"));
     std::fs::create_dir_all(dir.join(".impeccable/live")).unwrap();
     std::fs::write(dir.join("index.html"), "<html><body><h1>t</h1></body></html>").unwrap();
     std::fs::write(dir.join(".impeccable/live/config.json"), "{\"files\":[\"index.html\"],\"insertBefore\":\"</body>\",\"commentSyntax\":\"html\"}").unwrap();
@@ -922,6 +930,7 @@ fn live_generate_stops_waiting_when_the_dev_server_dies() {
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
         .args(["live-generate", "--selector", "h1", "--action", "bolder", "--boot", "--dev-url", &dev_url, "--wait-for-browser", "30000"])
         .current_dir(&dir)
+        .env("HOME", dir.with_extension("home"))
         .env("IMPECCABLE_LIVE_COPY_AGENT", "off")
         .env("IMPECCABLE_DEV_URL_CANDIDATES", &dev_url)
         .env("IMPECCABLE_AGENT_TARGET_TIMEOUT_MS", "400")
@@ -946,6 +955,7 @@ fn live_generate_stops_waiting_when_the_dev_server_dies() {
     let _ = http(info["port"].as_u64().unwrap() as u16, "GET", &format!("/stop?token={}", info["token"].as_str().unwrap()), None);
     std::thread::sleep(Duration::from_millis(500));
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir.with_extension("home"));
 }
 
 #[test]
@@ -974,6 +984,7 @@ fn live_generate_asks_the_harness_to_open_the_page_instead_of_a_second_browser()
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
             .args(&args)
             .current_dir(&s.dir)
+            .env("HOME", s.dir.with_extension("home"))
             .env("IMPECCABLE_LIVE_COPY_AGENT", "off")
             .env("IMPECCABLE_PROVIDER_ID", provider)
             .env("IMPECCABLE_DEV_URL_CANDIDATES", "http://127.0.0.1:1/")
@@ -1013,6 +1024,7 @@ fn live_generate_asks_the_harness_to_open_the_page_instead_of_a_second_browser()
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
         .args(["live-generate", "--selector", "h1", "--action", "bolder", "--dev-url", &hint, "--open"])
         .current_dir(&s.dir)
+        .env("HOME", s.dir.with_extension("home"))
         .env("IMPECCABLE_LIVE_COPY_AGENT", "off")
         .env("IMPECCABLE_PROVIDER_ID", "cursor")
         .env("IMPECCABLE_DEV_URL_CANDIDATES", "http://127.0.0.1:1/")
@@ -1029,6 +1041,7 @@ fn live_generate_asks_the_harness_to_open_the_page_instead_of_a_second_browser()
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
         .args(["live-generate", "--selector", "h1", "--action", "bolder", "--dev-url", &hint, "--open", "--wait-for-browser", "500"])
         .current_dir(&s.dir)
+        .env("HOME", s.dir.with_extension("home"))
         .env("IMPECCABLE_LIVE_COPY_AGENT", "off")
         .env("IMPECCABLE_PROVIDER_ID", "cursor")
         .env("IMPECCABLE_DEV_URL_CANDIDATES", "http://127.0.0.1:1/")

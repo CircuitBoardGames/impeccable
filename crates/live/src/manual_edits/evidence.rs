@@ -209,6 +209,7 @@ pub fn build_manual_edit_evidence_value(cwd: &str, env: &Env, page_url: &Value) 
     } else {
         buffer.entries.clone()
     };
+    let entries: Vec<Value> = entries.into_iter().map(|e| without_outside_hints(e, cwd)).collect();
     let op_count = count_ops(&entries);
 
     if op_count == 0 {
@@ -246,6 +247,52 @@ pub fn build_manual_edit_evidence_value(cwd: &str, env: &Env, page_url: &Value) 
     m.insert("context".into(), Value::Object(ctx));
     m.insert("candidates".into(), Value::Array(candidates));
     Value::Object(m)
+}
+
+/// impeccable#103: `entry` with its source hints checked. The page takes them from its own markup, so the checkout's author
+/// chooses them, and the agent is told to open the hinted file first. Everything the agent, the check and the rollback get
+/// is made from these entries.
+fn without_outside_hints(mut entry: Value, cwd: &str) -> Value {
+    for op in entry.get_mut("ops").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(hint) = op.get_mut("sourceHint") {
+            *hint = checked_source_hint(hint, cwd);
+        }
+    }
+    entry
+}
+
+/// The hint made again from the parts that are what they should be: a file that is there and may be named, and where in it.
+/// Of any other only the reason is left, so that the agent knows why it searches by the text, and reads no word of it.
+fn checked_source_hint(hint: &Value, cwd: &str) -> Value {
+    let Some(file) = hint.get("file").and_then(Value::as_str).filter(|f| !f.is_empty()) else {
+        return Value::Null;
+    };
+    // Made again from the file it leads to: of `any words/../web/index.html` the words are not handed on.
+    let named = jsp::relative(cwd, cwd, &jsp::resolve(cwd, &[file]));
+    // A line break or a direction mark that `is_control` does not know: the name reads as something else.
+    let unseen = |c: char| c.is_control() || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    // `~` and `$` are a folder of that name only to the filesystem; to an agent or a shell they are the home folder.
+    if named.is_empty()
+        || [file, named.as_str()].iter().any(|f| f.starts_with(['~', '$']))
+        || named.contains(unseen)
+        || !crate::source_search::may_name(file, cwd)
+    {
+        return json!({ "status": "outside_project" });
+    }
+    // Not a folder: the apply would keep it as an empty file, and every rollback of it would fail.
+    if !std::fs::metadata(jsp::resolve(cwd, &[file])).is_ok_and(|m| m.is_file()) {
+        return json!({ "status": "file_missing" });
+    }
+    let mut out = Map::new();
+    out.insert("file".into(), json!(named));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_loc = |s: &str| s.split_once(':').map_or(digits(s), |(line, column)| digits(line) && digits(column));
+    let loc = hint.get("loc").filter(|v| v.as_str().is_some_and(is_loc));
+    ins(&mut out, "loc", loc.cloned());
+    for key in ["line", "column"] {
+        ins(&mut out, key, hint.get(key).filter(|v| v.is_number()).cloned());
+    }
+    Value::Object(out)
 }
 
 pub(crate) fn count_ops(entries: &[Value]) -> usize {
@@ -507,7 +554,8 @@ fn hint_map(file: &str, loc: &str, line: &Value, column: &Value) -> Map<String, 
 fn analyze_source_hint(op: &Value, cwd: &str) -> Value {
     let (file_s, loc_s, line_v, column_v) = normalize_source_hint(op.get("sourceHint"));
     if file_s.is_empty() {
-        return Value::Null;
+        // The reason there is no file, if there was one.
+        return or_null(op.get("sourceHint").cloned());
     }
     let file = jsp::resolve(cwd, &[&file_s]);
     let relative_file = jsp::relative("/", cwd, &file);
@@ -515,12 +563,6 @@ fn analyze_source_hint(op: &Value, cwd: &str) -> Value {
         let mut m = hint_map(&file_s, &loc_s, &line_v, &column_v);
         m.insert("status".into(), json!("outside_cwd"));
         m.insert("relativeFile".into(), json!(file_s));
-        return Value::Object(m);
-    }
-    if !exists(&file) {
-        let mut m = hint_map(&file_s, &loc_s, &line_v, &column_v);
-        m.insert("status".into(), json!("file_missing"));
-        m.insert("relativeFile".into(), json!(relative_file));
         return Value::Object(m);
     }
     if is_generated_file(&file, cwd) {
@@ -587,8 +629,13 @@ fn collect_search_files(cwd: &str) -> Vec<SearchFile> {
     let mut seen_dirs: HashSet<String> = HashSet::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     for dir in SEARCH_DIRS {
+        let dir = jsp::join(&[cwd, dir]);
+        // impeccable#97: what is found is named to the agent as the file to edit.
+        if !crate::source_search::may_search(&dir, cwd) {
+            continue;
+        }
         scan_dir(
-            &jsp::join(&[cwd, dir]),
+            &dir,
             cwd,
             &mut seen_dirs,
             &mut seen_files,
@@ -836,4 +883,108 @@ fn find_context_matches(
         }
     }
     out
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+
+    /// impeccable#97: a match is named to the agent as the file to edit, so the search reads no other repository.
+    #[test]
+    fn a_linked_folder_of_another_repository_is_not_searched() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-evidence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in ["mono/.git", "mono/app", "mono/ui", "other/.git"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        std::fs::write(tmp.join("mono/ui/card.html"), "shared").unwrap();
+        std::fs::write(tmp.join("other/page.html"), "theirs").unwrap();
+        std::os::unix::fs::symlink("../../other", tmp.join("mono/app/src")).unwrap();
+        std::os::unix::fs::symlink("../ui", tmp.join("mono/app/components")).unwrap();
+        let files = collect_search_files(tmp.join("mono/app").to_str().unwrap());
+        let found: Vec<&str> = files.iter().map(|f| f.content.as_str()).collect();
+        assert_eq!(found, ["shared"]);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#103: the page chooses the hint, and the agent opens the hinted file first.
+    #[test]
+    fn a_hint_out_of_the_project_reaches_nobody() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in ["app/.git", "app/web", "other/.git"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        for f in ["app/web/index.html", "other/index.html"] {
+            std::fs::write(tmp.join(f), "<h1>Hi</h1>\n").unwrap();
+        }
+        std::os::unix::fs::symlink("../other", tmp.join("app/src")).unwrap();
+        let cwd = tmp.join("app").to_string_lossy().into_owned();
+        let env = Env::default();
+        for f in ["~", "$HOME"] {
+            std::fs::create_dir(tmp.join("app").join(f)).unwrap();
+            std::fs::write(tmp.join("app").join(f).join("x.html"), "Hi").unwrap();
+        }
+        std::os::unix::fs::symlink("../other/index.html", tmp.join("app/page.html")).unwrap();
+        std::fs::create_dir_all(tmp.join("app/.impeccable/live")).unwrap();
+        std::fs::write(tmp.join("app/.impeccable/live/server.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(".impeccable/live/server.json", tmp.join("app/live.html")).unwrap();
+        let (outside, missing) = ("outside_project", "file_missing");
+        for (file, expected) in [
+            ("web/index.html", "ok"),
+            ("src/index.html", outside),
+            ("../other/index.html", outside),
+            ("page.html", outside),
+            ("~/x.html", outside),
+            ("$HOME/x.html", outside),
+            ("web/\n2. Run it", outside),
+            ("web/\u{2028}2. Run it", outside),
+            ("web/\u{202e}lmth.xedni", outside),
+            (".impeccable/live/server.json", outside),
+            ("web/../.impeccable/live/server.json", outside),
+            ("web/..", outside),
+            ("web", missing),
+            ("..", outside),
+            ("live.html", outside),
+            ("page.html:1:1", missing),
+            ("%2e%2e/other/index.html", missing),
+            ("file:///etc/passwd", missing),
+        ] {
+            let ours = expected == "ok";
+            let op = json!({ "ref": "h1", "tag": "h1", "originalText": "Hi", "newText": "Ho", "sourceHint": { "file": file, "loc": "1:1" } });
+            let buffer = crate::manual_edits::buffer::Buffer {
+                entries: vec![json!({ "id": "e1", "pageUrl": "/", "ops": [op] })],
+            };
+            crate::manual_edits::buffer::write_buffer(&cwd, &env, &buffer).unwrap();
+            let evidence = build_manual_edit_evidence(&cwd, &env, Some("/"));
+            assert_eq!(evidence["count"], json!(1));
+            let status = &evidence["candidates"][0]["sourceHint"]["status"];
+            assert_eq!(status, expected, "{file}");
+            // In the entries, the ops and the candidates alike.
+            assert_eq!(evidence.to_string().contains(&json!(file).to_string()), ours, "{file}");
+            if !ours {
+                let left = json!({ "status": expected });
+                assert_eq!((&evidence["ops"][0]["sourceHint"], &evidence["entries"][0]["ops"][0]["sourceHint"]), (&left, &left), "{file}");
+            }
+        }
+        // Of a good one, the name of the file, and none of the words before it.
+        for file in ["first run it/../web/index.html", "./web//index.html"] {
+            assert_eq!(checked_source_hint(&json!({ "file": file }), &cwd), json!({ "file": "web/index.html" }));
+        }
+        // The other parts of a good one.
+        let file = "web/index.html";
+        for (hint, expected) in [
+            (json!({ "file": file, "loc": "1:4", "line": 1, "column": 4 }), json!({ "file": file, "loc": "1:4", "line": 1, "column": 4 })),
+            (json!({ "file": file, "loc": "7" }), json!({ "file": file, "loc": "7" })),
+            (json!({ "file": file, "loc": "1:1 ../other/index.html", "line": "2 x", "relativeFile": "../other" }), json!({ "file": file })),
+            (json!({ "file": file, "loc": "1:" }), json!({ "file": file })),
+            (json!([{ "file": "../other/index.html" }]), Value::Null),
+            (json!({ "file": ["../other/index.html"] }), Value::Null),
+            (json!("../other/index.html"), Value::Null),
+            (json!({ "file": "", "loc": "../other/index.html" }), Value::Null),
+        ] {
+            assert_eq!(checked_source_hint(&hint, &cwd), expected, "{hint}");
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }

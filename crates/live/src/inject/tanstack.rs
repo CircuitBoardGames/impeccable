@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 pub const TANSTACK_MARKER_OPEN: &str = "{/* impeccable-live-tanstack-start */}";
 pub const TANSTACK_MARKER_CLOSE: &str = "{/* impeccable-live-tanstack-end */}";
+pub const TANSTACK_COMPONENT_MARKER: &str = "impeccable-live-tanstack";
 pub const TANSTACK_COMPONENT_DIR: &str = "src/impeccable";
 pub const TANSTACK_COMPONENT_BASENAME: &str = "ImpeccableLiveRoot";
 
@@ -36,6 +37,11 @@ pub struct TanStackProject {
     pub component_file: String,
     pub component_import: String,
     pub ext: String,
+}
+
+/// Whether a file of this name can be the root route.
+pub fn is_root_route(name: &str) -> bool {
+    ROOT_ROUTE_CANDIDATES.iter().any(|route| route.rsplit('/').next() == Some(name))
 }
 
 /// JS: detectTanStackStartProject(cwd)
@@ -103,16 +109,28 @@ pub fn apply_tanstack_live_adapter(
 /// JS: removeTanStackLiveAdapter({ cwd, project })
 pub fn remove_tanstack_live_adapter(cwd: &str, project: &TanStackProject) -> Value {
     let mut removed = false;
+    let component_abs = jsp::join(&[cwd, &project.component_file]);
+    let ours = !exists(&component_abs) || is_managed_component(&safe_read(&component_abs).unwrap_or_default());
     let root_abs = jsp::join(&[cwd, &project.root_route]);
     if exists(&root_abs) {
         let before = safe_read(&root_abs).unwrap_or_default();
         let after = unpatch_tanstack_root(&before);
-        if after != before {
+        // With a component of the user's own, the import of it can be the user's too.
+        if after != before && (ours || before.contains(TANSTACK_MARKER_OPEN)) {
             let _ = write_file(&root_abs, &after);
             removed = true;
         }
     }
-    let component_abs = jsp::join(&[cwd, &project.component_file]);
+    // impeccable#119: the insert refuses such a file, and a removal deleted it.
+    if !ours {
+        return json!({
+            "file": project.component_file,
+            "adapter": "tanstack-start",
+            "removed": removed,
+            "error": "tanstack_component_conflict",
+            "hint": format!("{} is not managed by Impeccable Live and stays", project.component_file),
+        });
+    }
     if exists(&component_abs) {
         let _ = std::fs::remove_file(&component_abs);
         removed = true;
@@ -129,14 +147,15 @@ pub fn remove_tanstack_live_adapter(cwd: &str, project: &TanStackProject) -> Val
 static SCRIPTS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<Scripts\b").unwrap());
 static IMPORT_LINE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^import\b[^\n]*\n").unwrap());
 static MANAGED_IMPORT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?m)^import ImpeccableLiveRoot from '[^']*';[ \t]*\r?\n").unwrap());
+    Lazy::new(|| Regex::new(r#"(?m)^import ImpeccableLiveRoot from ['"][^'"]*/impeccable/ImpeccableLiveRoot['"];?[ \t]*\r?\n"#).unwrap());
 
 /// JS: patchTanStackRoot(content, componentImport)
 pub fn patch_tanstack_root(content: &str, component_import: &str) -> String {
     let mut out = content.to_string();
     let import_statement = format!("import ImpeccableLiveRoot from '{}';", component_import);
     if !out.contains(&import_statement) {
-        out = insert_after_last_import(&out, &import_statement);
+        // One that a formatter has rewritten, or with an old path, goes: the name can be declared once.
+        out = insert_after_last_import(&MANAGED_IMPORT_RE.replace_all(&out, ""), &import_statement);
     }
     if !out.contains(TANSTACK_MARKER_OPEN) {
         let block = format!(
@@ -206,7 +225,7 @@ export default function ImpeccableLiveRoot() {{
 }
 
 fn is_managed_component(content: &str) -> bool {
-    content.contains("impeccable-live-tanstack")
+    content.contains(TANSTACK_COMPONENT_MARKER)
 }
 
 static EXT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\.(tsx|ts|jsx|js)$").unwrap());
@@ -244,7 +263,7 @@ fn insert_after_last_import(content: &str, import_statement: &str) -> String {
 /// JS: tanstackStart.inject.artifacts({ project })
 pub fn tanstack_artifacts(project: &TanStackProject) -> Vec<Value> {
     vec![
-        json!({ "kind": "created", "path": project.component_file, "marker": "impeccable-live-tanstack", "pruneTo": "src" }),
+        json!({ "kind": "created", "path": project.component_file, "marker": TANSTACK_COMPONENT_MARKER, "pruneTo": "src" }),
         json!({ "kind": "patched", "path": project.root_route, "patch": "tanstack-root", "markers": [TANSTACK_MARKER_OPEN] }),
     ]
 }

@@ -31,38 +31,9 @@ macro_rules! re {
     };
 }
 
-re!(
-    VAR_REF_RE,
-    format!(r"var\({WS}*(--[a-zA-Z0-9_-]+){WS}*(?:,{WS}*([^)]+))?\)")
-);
-
-/// JS: checks.mjs#resolveVarRefs (Section 4). Kept private to the CSS-text
-/// scanners; the measures module carries the public port.
+/// JS: checks.mjs#resolveVarRefs (Section 4), with the one budget that this scan of the text has.
 pub(crate) fn resolve_var_refs(raw: &str, custom_props: &CustomProps) -> String {
-    resolve_var_refs_depth(raw, custom_props, 0)
-}
-
-fn resolve_var_refs_depth(raw: &str, custom_props: &CustomProps, depth: u32) -> String {
-    if !raw.contains("var(") {
-        return raw.to_string();
-    }
-    if depth > 8 {
-        return raw.to_string();
-    }
-    VAR_REF_RE
-        .replace_all(raw, |m: &regex::Captures| {
-            let name = &m[1];
-            if let Some(v) = custom_props.get(name) {
-                return resolve_var_refs_depth(v, custom_props, depth + 1);
-            }
-            match m.get(2).map(|f| f.as_str()) {
-                Some(fallback) if !fallback.is_empty() => {
-                    resolve_var_refs_depth(js::trim(fallback), custom_props, depth + 1)
-                }
-                _ => m[0].to_string(),
-            }
-        })
-        .into_owned()
+    custom_props.resolve(raw)
 }
 
 // ─── cssTextHasDarkRootBg ───────────────────────────────────────────────────
@@ -400,6 +371,10 @@ pub fn scan_css_text_for_radial_halo_with(
                 Some(e) => e,
                 None => break,
             };
+            // Gradients inside of gradients: each is read to its end.
+            if !custom_props.spend(end - open) {
+                break;
+            }
             let args = split_top_level_commas(&value[open + 1..end]);
             if args.len() < 2 {
                 continue;
@@ -414,7 +389,7 @@ pub fn scan_css_text_for_radial_halo_with(
             let px_stop = stops.iter().any(|s| {
                 PX_STOP_RE
                     .captures(s)
-                    .map_or(false, |pm| parse_float(&pm[1]).abs() <= 24.0)
+                    .is_some_and(|pm| parse_float(&pm[1]).abs() <= 24.0)
             });
             if px_stop {
                 continue;
@@ -470,7 +445,7 @@ pub fn scan_css_text_for_radial_halo_with(
     findings
 }
 
-re!(CSS_RULE_BLOCK_RE, CSS_RULE_BLOCK_SOURCE.to_string());
+re!(CSS_RULE_BLOCK_RE, CSS_RULE_BLOCK_SOURCE);
 
 /// JS `/(?:^|[<prefix>])(?:tok…)(?!<run class>)/i.test(s)`, evaluated as:
 /// at the start and after every prefix char, take the maximal run of
@@ -615,7 +590,7 @@ re!(
         hr = ci("hr")
     )
 );
-re!(FULL_PCT_RE, r"^100(?:\.0*)?%$".to_string());
+re!(FULL_PCT_RE, r"^100(?:\.0*)?%$");
 re!(
     NO_PAINT_BG_RE,
     format!(
@@ -728,8 +703,8 @@ pub fn scan_css_text_for_pseudo_stripe(raw_content: &str) -> Vec<PatternFinding>
             get_or(&decls, "height", "block-size"),
             &custom_props,
         ));
-        let vertical_candidate = width_px.map_or(false, |w| w >= 3.0 && w <= 12.0);
-        let horizontal_candidate = height_px.map_or(false, |h| h >= 3.0 && h <= 12.0)
+        let vertical_candidate = width_px.is_some_and(|w| (3.0..=12.0).contains(&w));
+        let horizontal_candidate = height_px.is_some_and(|h| (3.0..=12.0).contains(&h))
             && !selector_has_tag(
                 selector,
                 &["a", "button", "summary", "tr", "td", "th", "table", "li"],
@@ -925,7 +900,7 @@ pub fn scan_css_text_for_inset_stripe(content: &str) -> Vec<PatternFinding> {
             get_or(&decls, "width", "inline-size"),
             &custom_props,
         ));
-        if declared_width.map_or(false, |w| w <= 40.0) {
+        if declared_width.is_some_and(|w| w <= 40.0) {
             continue;
         }
         let value = resolve_var_refs(shadow, &custom_props);
@@ -965,7 +940,7 @@ pub fn scan_css_text_for_inset_stripe(content: &str) -> Vec<PatternFinding> {
             let ax = x.abs();
             let ay = y.abs();
             let is_stripe =
-                (ax >= 3.0 && ax <= 12.0 && ay == 0.0) || (ay >= 3.0 && ay <= 12.0 && ax == 0.0);
+                ((3.0..=12.0).contains(&ax) && ay == 0.0) || ((3.0..=12.0).contains(&ay) && ax == 0.0);
             if !is_stripe {
                 continue;
             }
@@ -2922,7 +2897,7 @@ pub fn scan_css_text_for_marquee(content: &str, markup: Option<&str>) -> Vec<Pat
     findings
 }
 
-re!(PCT_VALUE_RE, r"^([0-9.]+)%$".to_string());
+re!(PCT_VALUE_RE, r"^([0-9.]+)%$");
 
 /// JS: checks.mjs#isRoundDotRadius
 pub fn is_round_dot_radius(radius_value: &str, w: f64, h: f64) -> bool {
@@ -2972,6 +2947,9 @@ fn tw_side_px(cls: &str, side: &str) -> Option<f64> {
             .filter(|px| px.is_finite())
     })
 }
+/// What the check reads of a rule, itself and in `infinite_animation_names`.
+const PULSING_DOT_PROPS: [&str; 8] =
+    ["animation", "animation-name", "animation-iteration-count", "width", "inline-size", "height", "block-size", "border-radius"];
 
 /// JS: checks.mjs#scanCssTextForPulsingDot. `markup` defaults to `content`.
 pub fn scan_css_text_for_pulsing_dot(content: &str, markup: Option<&str>) -> Vec<PatternFinding> {
@@ -2985,11 +2963,14 @@ pub fn scan_css_text_for_pulsing_dot(content: &str, markup: Option<&str>) -> Vec
     let stripped = strip_reduced_motion_blocks(content);
     let scan_text = COMMENT_RE.replace_all(&stripped, " ").into_owned();
     let mut merged: JsMap<DeclMap> = JsMap::new();
+    let mut copied = 0usize;
     for m in CSS_RULE_BLOCK_RE.captures_iter(&scan_text) {
         let decls = parse_css_decl_block(&m[2]);
         if decls.is_empty() {
             continue;
         }
+        // Each selector of the list gets a copy, so only what is read below (impeccable#160).
+        let read: Vec<_> = PULSING_DOT_PROPS.iter().filter_map(|prop| Some((prop, decls.get(prop)?))).collect();
         for raw_selector in m[1].split(',') {
             let selector = js::trim(raw_selector);
             if selector.is_empty() || selector.starts_with('@') {
@@ -2999,8 +2980,13 @@ pub fn scan_css_text_for_pulsing_dot(content: &str, markup: Option<&str>) -> Vec
                 merged.set(selector, JsMap::new());
             }
             let acc = merged.get_mut(selector).unwrap();
-            for (prop, value) in decls.iter() {
-                acc.set(prop, value.clone());
+            for (prop, value) in &read {
+                // The size of a dot, or its animation, is short. So many long ones would take gigabytes.
+                let long = if value.len() > 200 { value.len() } else { 0 };
+                copied += long;
+                if long == 0 || copied <= 50_000_000 {
+                    acc.set(prop, value.to_string());
+                }
             }
         }
     }
@@ -3659,6 +3645,19 @@ mod tests {
         let r3 = landmark_source_ranges(html3);
         assert!(selector_hits_landmark(html3, ".two", &r3));
         assert!(!selector_hits_landmark(html3, ".tw", &r3));
+    }
+
+    #[test]
+    fn a_dot_is_found_by_each_way_to_write_it() {
+        for dot in [
+            "width:8px;height:8px;animation:pulse 1s infinite",
+            "inline-size:8px;block-size:8px;animation:pulse 1s infinite",
+            "width:8px;height:8px;animation-name:pulse;animation-iteration-count:infinite",
+        ] {
+            let found = |css: String| scan_css_text_for_pulsing_dot(&css, None).len();
+            assert_eq!(found(format!(".a,.b{{border-radius:50%;{dot}}}")), 2, "{dot}");
+            assert_eq!(found(format!(".a,.b{{{dot}}}")), 0, "{dot} is no circle");
+        }
     }
 
     #[test]

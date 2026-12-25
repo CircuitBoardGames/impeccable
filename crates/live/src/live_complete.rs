@@ -81,11 +81,31 @@ fn complete_cli(argv: &[String], io: &mut Io) -> i32 {
 
     if args.status == "complete" && !args.force {
         let store = create_live_session_store(&cwd, &env, Some(&id));
-        let snapshot = match store.get_snapshot(&id, true) {
-            Ok(s) => s,
-            Err(e) => {
-                crate::util::eprintln(io, &format!("Error: {}", e));
+        let snapshot = if store.refused(&id) {
+            // impeccable#95: this process has another key than the server, which has the session and would close it.
+            let session = crate::live_status::server_sessions(&cwd, &env)
+                .and_then(|active| active.into_iter().find(|s| s["id"] == json!(id)))
+                .and_then(|s| s.as_object().cloned());
+            if session.is_none() {
+                println(
+                    io,
+                    &json_pretty(&json!({
+                        "ok": false,
+                        "error": "source_unchecked",
+                        "id": id,
+                        "hint": "This process cannot read the session's journal, and no running server names the session as active, so its source file is not known and was not checked for live-mode leftovers. Nothing was closed. Either the session is closed already, or it can be closed only by a process with the key it was made with: see unreadSessions in live-status.",
+                    })),
+                );
                 return 1;
+            }
+            session
+        } else {
+            match store.get_snapshot(&id, true) {
+                Ok(s) => s,
+                Err(e) => {
+                    crate::util::eprintln(io, &format!("Error: {}", e));
+                    return 1;
+                }
             }
         };
         let source_file = snapshot
@@ -144,7 +164,7 @@ fn complete_cli(argv: &[String], io: &mut Io) -> i32 {
         .unwrap_or(false)
     {
         let store = create_live_session_store(&cwd, &env, Some(&id));
-        let snapshot = store.get_snapshot(&id, true).ok().flatten();
+        let snapshot = if store.refused(&id) { None } else { store.get_snapshot(&id, true).ok().flatten() };
         let phase = snapshot
             .as_ref()
             .and_then(|s| s.get("phase"))

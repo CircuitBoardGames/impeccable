@@ -27,6 +27,10 @@ selectors = "0.38"
 cssparser = "0.37"
 thiserror = { workspace = true }
 
+# A linked stylesheet is opened O_NONBLOCK | O_NOFOLLOW (impeccable#39).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 impeccable-core = { workspace = true, features = ["vectors"] }
 impeccable-html = { path = ".", features = ["vectors"] }

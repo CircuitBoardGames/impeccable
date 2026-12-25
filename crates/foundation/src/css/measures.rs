@@ -12,6 +12,7 @@
 
 use crate::color::{self, Rgba};
 use crate::js::{self, ci, math_max, math_max3, math_min, parse_float, WS, WS_CHARS};
+use crate::js_ext_a::split_commas_outside_parens;
 use crate::js_ext_b::num_truthy;
 use crate::rules::types::{Corners, D};
 use once_cell::sync::Lazy;
@@ -248,102 +249,186 @@ impl<F: Fn(&str) -> Option<String>> CustomProps for F {
     }
 }
 
-/// JS: checks.mjs#resolveVarRefs. Resolve `var(--x[, fallback])` refs in a
-/// value string, recursing up to 8 levels for chained refs. Returns the
-/// input unchanged when no refs are present or a chain does not resolve.
+/// How much text the `var()` references of one value may read, those inside of it included, beside the longest one that is in the page as
+/// it is: that may be an image. Browsers have a limit too (Chromium: 2 MiB for the value).
+const MAX_REFERENCED: usize = 128 << 10;
+
+/// What may be read through `var()`, in bytes. A few lines of `--b: var(--a) var(--a)` can ask for any amount of text, and each use of a
+/// long value asks for it again: so the cascade, and each scan of a stylesheet, has one of these for all that it resolves, and not one
+/// for a call (impeccable#28, #35).
+#[derive(Debug, Clone)]
+pub struct Budget(std::cell::Cell<usize>);
+
+thread_local! {
+    static REFUSALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How often a budget of this thread has refused something. Where a scan makes it grow, values were skipped: see `refusal_notice`.
+pub fn refusals() -> usize {
+    REFUSALS.get()
+}
+
+/// What to tell the user of such a scan.
+pub fn refusal_notice(file_path: &str) -> String {
+    format!("impeccable detect: the values in {file_path} are too long, or expand to too much text, and some were skipped; color and custom-property rules will be incomplete\n")
+}
+
+impl Budget {
+    pub fn new(bytes: usize) -> Self {
+        Budget(std::cell::Cell::new(bytes))
+    }
+    /// False, and nothing is taken, where less than `bytes` is left.
+    pub fn spend(&self, bytes: usize) -> bool {
+        let left = self.0.get().checked_sub(bytes);
+        self.0.set(left.unwrap_or(self.0.get()));
+        left.is_some() || refuse()
+    }
+}
+
+fn refuse() -> bool {
+    REFUSALS.set(REFUSALS.get() + 1);
+    false
+}
+
+/// What a custom property is, for a `var()` that names it.
+pub enum VarValue<'a> {
+    Missing,
+    /// CSS: "invalid at computed-value time". It has no value, and takes one from an ancestor neither.
+    Invalid,
+    Is { text: std::borrow::Cow<'a, str>, literal: usize },
+}
+
+impl<'a> VarValue<'a> {
+    /// The text of a declaration.
+    pub fn declared(text: impl Into<std::borrow::Cow<'a, str>>) -> Self {
+        let text = text.into();
+        VarValue::Is { literal: text.len(), text }
+    }
+}
+
+/// A value with its references resolved. `literal` is the length of the longest text read for it that is in the page as it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolved {
+    pub text: String,
+    pub literal: usize,
+}
+
+/// JS: checks.mjs#resolveVarRefs. Resolve `var(--x[, fallback])` refs in a value string, recursing up to 8 levels for chained refs. A
+/// reference to nothing stays as it is. `None` where the value is invalid: it, or a property that it names without a fallback, reads more
+/// than a value may, or than the budget has left. `raw` itself, with the fallbacks in it, costs nothing: who calls holds that text already.
+pub fn resolve_var_refs_within<'a>(raw: &str, lookup: &dyn Fn(&str) -> VarValue<'a>, budget: &Budget) -> Option<Resolved> {
+    let mut expansion = Expansion { lookup, budget, out: String::new(), read: 0, literal: raw.len() };
+    expansion.text(raw, 0).then_some(Resolved { text: expansion.out, literal: expansion.literal })
+}
+
+struct Expansion<'a, 'l> {
+    lookup: &'l dyn Fn(&str) -> VarValue<'a>,
+    budget: &'l Budget,
+    out: String,
+    read: usize,
+    literal: usize,
+}
+
+impl Expansion<'_, '_> {
+    /// The value of a property. All that is written comes from such a text or from the declaration, and each part of it only once. So a
+    /// price for reading bounds both, also where a value expands to nothing.
+    fn referenced(&mut self, text: &str, literal: usize, depth: u32) -> bool {
+        let (read, literal) = (self.read + text.len(), self.literal.max(literal));
+        if read.saturating_sub(literal) > MAX_REFERENCED {
+            return refuse();
+        }
+        (self.read, self.literal) = (read, literal);
+        self.budget.spend(text.len()) && self.text(text, depth)
+    }
+
+    fn text(&mut self, raw: &str, depth: u32) -> bool {
+        // CSS function names are ASCII case-insensitive; ASCII lowercasing keeps
+        // every byte offset, so positions found in `lower` index `raw` directly.
+        let lower = raw.to_ascii_lowercase();
+        if depth > 8 || !lower.contains("var(") {
+            self.out.push_str(raw);
+            return true;
+        }
+        let mut cursor = 0;
+        while let Some(start) = lower[cursor..].find("var(").map(|at| cursor + at) {
+            let Some(close) = closing_paren(raw, start + 3) else { break };
+            let (name, fallback) = name_and_fallback(&raw[start + 4..close]);
+            self.out.push_str(&raw[cursor..start]);
+            cursor = close + 1;
+            let valid_name = name.len() > 2 && name.starts_with("--") && name[2..].bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+            let at = self.out.len();
+            let found = if valid_name { (self.lookup)(name) } else { VarValue::Missing };
+            if let VarValue::Is { text, literal } = &found {
+                if self.referenced(text, *literal, depth + 1) {
+                    continue;
+                }
+                self.out.truncate(at);
+            }
+            let done = match (found, fallback) {
+                // A part of `raw`, so it is paid for.
+                (_, Some(fallback)) if valid_name => self.text(fallback, depth + 1),
+                (VarValue::Missing, _) => {
+                    self.out.push_str(&raw[start..cursor]);
+                    true
+                }
+                _ => false,
+            };
+            if !done {
+                return false;
+            }
+        }
+        self.out.push_str(&raw[cursor..]);
+        true
+    }
+}
+
+/// The `)` for the `(` at `open`. One in a string does not count, nor one after a `\`.
+fn closing_paren(raw: &str, open: usize) -> Option<usize> {
+    let (mut nesting, mut quote, mut escaped) = (0_u32, None, false);
+    for (index, byte) in raw.bytes().enumerate().skip(open) {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if quote.is_some() {
+            quote = quote.filter(|&active| active != byte);
+        } else if byte == b'\'' || byte == b'"' {
+            quote = Some(byte);
+        } else if byte == b'(' {
+            nesting += 1;
+        } else if byte == b')' {
+            nesting -= 1;
+            if nesting == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+/// What is in a `var()`: up to the first comma that is in no brackets, and after it.
+fn name_and_fallback(body: &str) -> (&str, Option<&str>) {
+    let mut nested = 0_u32;
+    for (index, byte) in body.bytes().enumerate() {
+        match byte {
+            b'(' => nested += 1,
+            b')' => nested = nested.saturating_sub(1),
+            b',' if nested == 0 => return (js::trim(&body[..index]), Some(js::trim(&body[index + 1..]))),
+            _ => {}
+        }
+    }
+    (js::trim(body), None)
+}
+
+/// The same for one value alone, with a budget of its own: a value that is invalid comes back as it is. What reads a document has one
+/// budget for all of it, and calls `resolve_var_refs_within`.
 pub fn resolve_var_refs(raw: &str, custom_props: &dyn CustomProps, depth: u32) -> String {
-    // CSS function names are ASCII case-insensitive; ASCII lowercasing keeps
-    // every byte offset, so positions found in `lower` index `raw` directly.
-    let lower = raw.to_ascii_lowercase();
-    if !lower.contains("var(") {
-        return raw.to_string();
+    let lookup = |name: &str| custom_props.get(name).map_or(VarValue::Missing, VarValue::declared);
+    let mut expansion = Expansion { lookup: &lookup, budget: &Budget::new(usize::MAX), out: String::new(), read: 0, literal: raw.len() };
+    match expansion.text(raw, depth) {
+        true => expansion.out,
+        false => raw.to_string(),
     }
-    if depth > 8 {
-        return raw.to_string();
-    }
-
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut cursor = 0;
-    while let Some(relative_start) = lower[cursor..].find("var(") {
-        let start = cursor + relative_start;
-        let open = start + 3;
-        let mut nesting = 1_u32;
-        let mut quote = None;
-        let mut escaped = false;
-        let mut close = None;
-        for (offset, byte) in bytes[open + 1..].iter().copied().enumerate() {
-            let index = open + 1 + offset;
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if byte == b'\\' {
-                escaped = true;
-                continue;
-            }
-            if let Some(active_quote) = quote {
-                if byte == active_quote {
-                    quote = None;
-                }
-                continue;
-            }
-            if byte == b'\'' || byte == b'"' {
-                quote = Some(byte);
-            } else if byte == b'(' {
-                nesting += 1;
-            } else if byte == b')' {
-                nesting -= 1;
-                if nesting == 0 {
-                    close = Some(index);
-                    break;
-                }
-            }
-        }
-        let Some(close) = close else {
-            out.push_str(&raw[cursor..]);
-            return out;
-        };
-
-        let body = &raw[open + 1..close];
-        let mut nested = 0_u32;
-        let mut comma = None;
-        for (index, byte) in body.as_bytes().iter().copied().enumerate() {
-            if byte == b'(' {
-                nested += 1;
-            } else if byte == b')' {
-                nested = nested.saturating_sub(1);
-            } else if byte == b',' && nested == 0 {
-                comma = Some(index);
-                break;
-            }
-        }
-        let (name, fallback) = match comma {
-            Some(index) => (js::trim(&body[..index]), Some(js::trim(&body[index + 1..]))),
-            None => (js::trim(body), None),
-        };
-        let valid_name = name.starts_with("--")
-            && name.len() > 2
-            && name[2..]
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
-
-        out.push_str(&raw[cursor..start]);
-        if valid_name {
-            if let Some(value) = custom_props.get(name) {
-                out.push_str(&resolve_var_refs(&value, custom_props, depth + 1));
-            } else if let Some(fallback) = fallback {
-                out.push_str(&resolve_var_refs(fallback, custom_props, depth + 1));
-            } else {
-                out.push_str(&raw[start..=close]);
-            }
-        } else {
-            out.push_str(&raw[start..=close]);
-        }
-        cursor = close + 1;
-    }
-    out.push_str(&raw[cursor..]);
-    out
 }
 
 /// JS: checks.mjs#parseColorResolved. Resolve var() refs (when a map is
@@ -521,10 +606,7 @@ pub fn parse_radial_gradient_stops(value: Option<&str>) -> Option<Vec<GradientSt
             continue; // repeating-* is a pattern, not a spotlight
         }
         let start = g.get(0).map(|m| m.start()).unwrap_or(0);
-        let open = match value[start..].find('(') {
-            Some(i) => start + i,
-            None => return None,
-        };
+        let open = start + value[start..].find('(')?;
         let end = matching_paren(bytes, open)?;
         let args = color::split_top_level_commas(&value[open + 1..end]);
         let stop_args: Vec<&String> = args
@@ -685,36 +767,6 @@ pub fn shadow_layer_alpha(layer: &str) -> f64 {
         .unwrap_or(1.0)
 }
 
-/// JS `boxShadow.split(/,(?![^()]*\))/)`: split on commas that are not
-/// inside parentheses (a comma followed by a `)` before any `(` stays).
-fn split_shadow_layers(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b != b',' {
-            continue;
-        }
-        let mut inside = false;
-        for &c in &bytes[i + 1..] {
-            if c == b'(' {
-                break;
-            }
-            if c == b')' {
-                inside = true;
-                break;
-            }
-        }
-        if inside {
-            continue;
-        }
-        out.push(&s[start..i]);
-        start = i + 1;
-    }
-    out.push(&s[start..]);
-    out
-}
-
 /// Whether a computed `box-shadow` draws anything: some layer with a visible
 /// color and a non-zero offset, blur or spread. Tailwind's ring and shadow
 /// variables compute to `rgba(0, 0, 0, 0) 0px 0px 0px 0px` layers, and a
@@ -730,7 +782,7 @@ pub fn box_shadow_paints(box_shadow: &str) -> bool {
     if box_shadow.is_empty() || box_shadow == "none" {
         return false;
     }
-    split_shadow_layers(box_shadow).into_iter().any(|layer| {
+    split_commas_outside_parens(box_shadow).into_iter().any(|layer| {
         if shadow_layer_alpha(layer) <= 0.0 {
             return false;
         }
@@ -746,7 +798,6 @@ pub fn box_shadow_paints(box_shadow: &str) -> bool {
         }
     })
 }
-
 /// JS: checks.mjs#shadowMaxBlurPx. Largest blur radius across the layers
 /// whose color alpha is at least `min_alpha` (JS default 0).
 pub fn shadow_max_blur_px(box_shadow: Option<&str>, min_alpha: Option<f64>) -> f64 {
@@ -781,7 +832,7 @@ fn shadow_max_blur_px_among(
         return 0.0;
     }
     let mut max_blur = 0.0f64;
-    for layer in split_shadow_layers(box_shadow) {
+    for layer in split_commas_outside_parens(box_shadow) {
         if shadow_layer_alpha(layer) < min_alpha {
             continue;
         }
@@ -844,7 +895,7 @@ pub fn parse_shadow_layers(box_shadow: &str) -> Vec<ShadowLayer> {
         return Vec::new();
     }
     let mut layers = Vec::new();
-    for layer in split_shadow_layers(box_shadow) {
+    for layer in split_commas_outside_parens(box_shadow) {
         let color = CSS_COLOR_TOKEN_RE
             .find(layer)
             .and_then(|m| color::parse_any_color(Some(m.as_str())));
@@ -1310,13 +1361,188 @@ mod tests {
 
     // Expected values below were produced by running the JS functions in Node.
 
+    // The resolver without the limits of impeccable#35, kept as the oracle: a value within the limits comes out exactly as from it.
+    fn reference_resolve_var_refs(raw: &str, custom_props: &dyn CustomProps, depth: u32) -> String {
+        // CSS function names are ASCII case-insensitive; ASCII lowercasing keeps
+        // every byte offset, so positions found in `lower` index `raw` directly.
+        let lower = raw.to_ascii_lowercase();
+        if !lower.contains("var(") {
+            return raw.to_string();
+        }
+        if depth > 8 {
+            return raw.to_string();
+        }
+
+        let bytes = raw.as_bytes();
+        let mut out = String::with_capacity(raw.len());
+        let mut cursor = 0;
+        while let Some(relative_start) = lower[cursor..].find("var(") {
+            let start = cursor + relative_start;
+            let open = start + 3;
+            let mut nesting = 1_u32;
+            let mut quote = None;
+            let mut escaped = false;
+            let mut close = None;
+            for (offset, byte) in bytes[open + 1..].iter().copied().enumerate() {
+                let index = open + 1 + offset;
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if byte == b'\\' {
+                    escaped = true;
+                    continue;
+                }
+                if let Some(active_quote) = quote {
+                    if byte == active_quote {
+                        quote = None;
+                    }
+                    continue;
+                }
+                if byte == b'\'' || byte == b'"' {
+                    quote = Some(byte);
+                } else if byte == b'(' {
+                    nesting += 1;
+                } else if byte == b')' {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        close = Some(index);
+                        break;
+                    }
+                }
+            }
+            let Some(close) = close else {
+                out.push_str(&raw[cursor..]);
+                return out;
+            };
+
+            let body = &raw[open + 1..close];
+            let mut nested = 0_u32;
+            let mut comma = None;
+            for (index, byte) in body.as_bytes().iter().copied().enumerate() {
+                if byte == b'(' {
+                    nested += 1;
+                } else if byte == b')' {
+                    nested = nested.saturating_sub(1);
+                } else if byte == b',' && nested == 0 {
+                    comma = Some(index);
+                    break;
+                }
+            }
+            let (name, fallback) = match comma {
+                Some(index) => (js::trim(&body[..index]), Some(js::trim(&body[index + 1..]))),
+                None => (js::trim(body), None),
+            };
+            let valid_name = name.starts_with("--")
+                && name.len() > 2
+                && name[2..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+
+            out.push_str(&raw[cursor..start]);
+            if valid_name {
+                if let Some(value) = custom_props.get(name) {
+                    out.push_str(&reference_resolve_var_refs(&value, custom_props, depth + 1));
+                } else if let Some(fallback) = fallback {
+                    out.push_str(&reference_resolve_var_refs(fallback, custom_props, depth + 1));
+                } else {
+                    out.push_str(&raw[start..=close]);
+                }
+            } else {
+                out.push_str(&raw[start..=close]);
+            }
+            cursor = close + 1;
+        }
+        out.push_str(&raw[cursor..]);
+        out
+    }
+
+    fn resolve_in(props: &HashMap<String, String>, raw: &str, budget: &Budget) -> Option<String> {
+        let lookup = |name: &str| props.get(name).map_or(VarValue::Missing, |v| VarValue::declared(v.as_str()));
+        resolve_var_refs_within(raw, &lookup, budget).map(|value| value.text)
+    }
+
     #[test]
-    fn split_shadow_layers_cases() {
-        assert_eq!(
-            split_shadow_layers("0 1px 2px rgba(0,0,0,0.3), 0 0 30px hsl(1, 2%, 3%)"),
-            vec!["0 1px 2px rgba(0,0,0,0.3)", " 0 0 30px hsl(1, 2%, 3%)"]
-        );
-        assert_eq!(split_shadow_layers("none"), vec!["none"]);
+    fn var_refs_resolve_as_they_did() {
+        let parts = [
+            "var(--a)", "var(--b)", "var(--c)", "var( --d )", "var(--e,", "var(--a, red )", "var(--e, )", "var(--e)", "var(--e,var(--b))",
+            "var(--e, rgb(1, 2, 3))", ")", "(", ",", " ", "\u{a0}", "#fff", "1px solid", "var(", "VAR(--a)", "var(a)", "--a", "é", "\"x)\"",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as usize % n
+        };
+        let mut changed = 0;
+        for _ in 0..20_000 {
+            let mut text = |most: usize| (0..next(most + 1)).map(|_| parts[next(parts.len())]).collect::<String>();
+            let mut props: HashMap<String, String> = ["--a", "--b", "--c"].iter().map(|n| (n.to_string(), text(2))).collect();
+            props.insert("--d".into(), "blue".into());
+            let raw = text(4);
+            let want = reference_resolve_var_refs(&raw, &props, 0);
+            assert_eq!(resolve_in(&props, &raw, &Budget::new(16 << 20)).as_ref(), Some(&want), "{raw:?} in {props:?}");
+            assert_eq!(resolve_var_refs(&raw, &props, 0), want, "{raw:?} in {props:?}");
+            changed += usize::from(want != raw);
+        }
+        assert!(changed > 5_000, "only {changed} of the values have a reference that resolves");
+    }
+
+    /// `--a0` is `first`, and each next one names the one before it `wide` times.
+    fn chain(first: &str, wide: usize, deep: usize) -> HashMap<String, String> {
+        (1..=deep)
+            .map(|i| (format!("--a{i}"), vec![format!("var(--a{})", i - 1); wide].join(" ")))
+            .chain([("--a0".to_string(), first.to_string())])
+            .collect()
+    }
+
+    #[test]
+    fn a_wide_chain_within_the_limit_resolves() {
+        // The fix that was not merged gave this one up, and a glow was then not reported.
+        let got = resolve_in(&chain("12345", 4, 6), "var(--a6)", &Budget::new(1 << 20)).expect("a value");
+        assert_eq!(got.len(), 4096 * 6 - 1);
+    }
+
+    #[test]
+    fn a_value_that_reads_too_much_is_invalid() {
+        let budget = Budget::new(1 << 30);
+        let half = "x".repeat(MAX_REFERENCED / 2 + 1);
+        for (name, props) in [("wide", chain("x", 20, 8)), ("long", chain(&half, 3, 1))] {
+            let (last, before) = (format!("--a{}", props.len() - 1), refusals());
+            assert_eq!(resolve_in(&props, &format!("1px var({last})"), &budget), None, "{name}");
+            assert!(refusals() > before, "{name}");
+        }
+        // A fallback applies, as for a property that is not there. What was written before the value was given up is gone.
+        let props = chain(&half, 3, 1);
+        assert_eq!(resolve_in(&props, "a var(--a1, red) b", &budget).as_deref(), Some("a red b"));
+        // For one value alone, the text comes back.
+        assert_eq!(resolve_var_refs("1px var(--a1)", &props, 0), "1px var(--a1)");
+        // The text of the declaration itself is not what its references read, nor are the fallbacks in it. One long value is not too much.
+        let (own, nothing) = ("y".repeat(2 * MAX_REFERENCED), Budget::new(0));
+        assert_eq!(resolve_in(&props, &format!("{own}var(--no, {own})"), &nothing), Some(own.repeat(2)));
+        let props = chain(&own, 1, 2);
+        assert_eq!(resolve_in(&props, "a var(--a2) b", &budget), Some(format!("a {own} b")));
+    }
+
+    #[test]
+    fn one_budget_is_for_all_values() {
+        let (props, budget, before) = (chain(&"x".repeat(60_000), 1, 1), Budget::new(16 << 20), refusals());
+        let resolves = |raw: &str| (0..10_000).filter(|_| resolve_in(&props, raw, &budget).is_some()).count();
+        // `var(--a0)`, which is what `--a1` is, and then the 60,000 bytes.
+        assert_eq!(resolves("var(--a1)"), (16 << 20) / 60_009);
+        assert_eq!(refusals() - before, 10_000 - (16 << 20) / 60_009);
+        // One that refers to nothing long is still read.
+        assert_eq!(resolves("red"), 10_000);
+    }
+
+    #[test]
+    fn a_reference_to_nothing_is_paid_for() {
+        // Each level names the one below 20 times, and the lowest gives no text at all: nothing is ever written.
+        let mut props: HashMap<String, String> = (1..=8).map(|i| (format!("--a{i}"), format!("var(--a{})", i - 1).repeat(20))).collect();
+        props.insert("--a0".into(), "var(--no, )".into());
+        assert_eq!(resolve_in(&props, "var(--a2)", &Budget::new(1 << 20)).as_deref(), Some(""));
+        assert_eq!(resolve_in(&props, "var(--a8)", &Budget::new(1 << 20)), None);
     }
 
     #[test]

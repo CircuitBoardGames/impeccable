@@ -26,6 +26,12 @@ fn s(v: Option<&Value>) -> Option<String> {
     }
 }
 
+/// An element's text as the verbs compare it: whitespace collapsed first, and then the first 80 characters. The other way round, the
+/// indentation of the source took up most of the 80, and two siblings looked the same (impeccable#100).
+pub fn locator_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect()
+}
+
 fn normalize_target(target: &Map<String, Value>) -> Target {
     let classes = match target.get("classes") {
         Some(Value::Array(a)) => a
@@ -41,7 +47,7 @@ fn normalize_target(target: &Map<String, Value>) -> Target {
         _ => String::new(),
     };
     let text = match target.get("textContent") {
-        Some(Value::String(t)) => t.trim().chars().take(80).collect::<String>(),
+        Some(Value::String(t)) => locator_text(t),
         _ => String::new(),
     };
     Target {
@@ -166,37 +172,34 @@ pub fn build_generation_preflight(
                 .unwrap_or_else(|| "after".to_string()),
         );
     }
+    // impeccable#45: one argument each. The verbs find `--file=` and `--target=` anywhere in their arguments, so a value
+    // passed on its own that looks like a flag chose the file or the project.
+    let mut push = |flag: &str, value: &str| args.push(format!("{}={}", flag, value));
     if let Some(v) = &target.element_id {
-        args.push("--element-id".to_string());
-        args.push(v.clone());
+        push("--element-id", v);
     }
     if let Some(v) = &target.classes {
-        args.push("--classes".to_string());
-        args.push(v.clone());
+        push("--classes", v);
     }
     if let Some(v) = &target.tag {
-        args.push("--tag".to_string());
-        args.push(v.clone());
+        push("--tag", v);
     }
     if let Some(v) = &target.text {
-        args.push("--text".to_string());
-        args.push(v.clone());
+        push("--text", v);
     }
     if !is_insert {
         if let Some(u) = event
             .get("pageUrl")
             .filter(|v| crate::inject::detect_utils::truthy(v))
         {
-            args.push("--page-url".to_string());
-            args.push(match u {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            });
+            match u {
+                Value::String(s) => push("--page-url", s),
+                other => push("--page-url", &other.to_string()),
+            }
         }
     }
     if let Some(f) = cached_file {
-        args.push("--file".to_string());
-        args.push(f.to_string());
+        push("--file", f);
     }
     Some(PreflightCommand {
         verb: if is_insert {
@@ -210,14 +213,31 @@ pub fn build_generation_preflight(
     })
 }
 
+/// impeccable#91: the code of a failed preflight. Its text repeats the locator, and the agent reads it as the tool's
+/// own words, so for an event read from a journal only the code is kept. The text may be cut (`compact_error`).
+pub fn error_code(error: &str) -> &'static str {
+    [
+        "element_ambiguous",
+        "element_not_found",
+        "element_not_in_source",
+        "file_is_generated",
+        "manual_edit_buffer_apply_failed",
+        "missing_page_url_with_pending_edits",
+        "session_wrapper_exists",
+        "session_wrapper_unclear",
+    ]
+    .into_iter()
+    .find(|code| error.starts_with(&format!("{{\"error\":\"{}\"", code)))
+    .unwrap_or("preflight_failed")
+}
+
 /// JS: compactError(error): last non-empty stderr line, else the message,
 /// else `preflight failed`, capped at 500 chars.
 pub fn compact_error(stderr: &str, message: Option<&str>) -> String {
     let last = stderr
         .trim()
         .split('\n')
-        .filter(|l| !l.is_empty())
-        .last()
+        .rfind(|l| !l.is_empty())
         .map(String::from);
     let msg = last
         .or_else(|| message.map(String::from))

@@ -11,9 +11,8 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::background::sv;
+use crate::background::{resolve_font_size_px, sv};
 use crate::dom::StaticElement;
-use crate::quality::resolve_font_size_px;
 use impeccable_core::checks::decorative_text::{classify_decorative_text, DecorativeShape};
 use impeccable_core::checks::text_context::{self, ContextNode};
 use impeccable_core::js;

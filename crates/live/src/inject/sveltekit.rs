@@ -13,13 +13,15 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 
 pub const SVELTE_LIVE_ROOT_COMPONENT: &str = "src/lib/impeccable/ImpeccableLiveRoot.svelte";
+pub const SVELTE_COMPONENT_MARKER: &str = "impeccable-live-root";
 pub const SVELTE_LAYOUT_MARKER_OPEN: &str = "<!-- impeccable-live-svelte-start -->";
 pub const SVELTE_LAYOUT_MARKER_CLOSE: &str = "<!-- impeccable-live-svelte-end -->";
 pub const SVELTE_ROOT_IMPORT: &str =
     "import ImpeccableLiveRoot from '$lib/impeccable/ImpeccableLiveRoot.svelte';";
 
 static SVELTE_ROOT_IMPORT_LINE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?m)^[ \t]*import ImpeccableLiveRoot from '\$lib/impeccable/ImpeccableLiveRoot\.svelte(?:\?[^']*)?';[ \t]*\r?\n?").unwrap()
+    // A formatter writes other quotes, or no semicolon.
+    Regex::new(r#"(?m)^[ \t]*import ImpeccableLiveRoot from ['"]\$lib/impeccable/ImpeccableLiveRoot\.svelte(?:\?[^'"]*)?['"];?[ \t]*\r?\n?"#).unwrap()
 });
 
 /// JS: svelteRootImportLine(rev)
@@ -76,16 +78,23 @@ pub fn detect_sveltekit_project(
     })
 }
 
-/// JS: applySvelteKitLiveAdapter({ cwd, port, token, config })
+/// JS: applySvelteKitLiveAdapter({ cwd, port, token, config }), for the project that was detected
 pub fn apply_sveltekit_live_adapter(
     cwd: &str,
     port: i64,
     token: Option<&str>,
-    config: Option<&LiveConfig>,
+    detected: &SvelteKitProject,
 ) -> Value {
-    let Some(detected) = detect_sveltekit_project(cwd, config) else {
-        return Value::Null;
-    };
+    // impeccable#112: not detected again. The heal of a committed journal can delete the layout that was checked, and a second
+    // look then finds another.
+    if !component_is_ours(cwd) {
+        return json!({
+            "file": SVELTE_LIVE_ROOT_COMPONENT,
+            "adapter": "sveltekit",
+            "error": "sveltekit_component_conflict",
+            "hint": format!("{SVELTE_LIVE_ROOT_COMPONENT} already exists and is not managed by Impeccable Live"),
+        });
+    }
     ensure_svelte_live_root_component(cwd, port, token);
     let layout_rel = detected.layout_file.clone();
     let layout_abs = jsp::join(&[cwd, &layout_rel]);
@@ -107,20 +116,29 @@ pub fn apply_sveltekit_live_adapter(
     })
 }
 
-/// JS: removeSvelteKitLiveAdapter({ cwd, config })
-pub fn remove_sveltekit_live_adapter(cwd: &str, config: Option<&LiveConfig>) -> Value {
-    let Some(detected) = detect_sveltekit_project(cwd, config) else {
-        return Value::Null;
-    };
+/// JS: removeSvelteKitLiveAdapter({ cwd, config }), for the project that was detected
+pub fn remove_sveltekit_live_adapter(cwd: &str, detected: &SvelteKitProject) -> Value {
     let layout_abs = jsp::join(&[cwd, &detected.layout_file]);
     let mut removed = false;
+    let ours = component_is_ours(cwd);
     if exists(&layout_abs) {
         let before = safe_read(&layout_abs).unwrap_or_default();
         let after = unpatch_svelte_layout(&before);
-        if after != before {
+        // With a component of the user's own, the import of it can be the user's too, unless it has live mode's query.
+        let has_code = || [SVELTE_LAYOUT_MARKER_OPEN, "ImpeccableLiveRoot.svelte?impeccable-live="].iter().any(|code| before.contains(code));
+        if after != before && (ours || has_code()) {
             let _ = write_file(&layout_abs, &after);
             removed = true;
         }
+    }
+    if !ours {
+        return json!({
+            "file": SVELTE_LIVE_ROOT_COMPONENT,
+            "adapter": "sveltekit",
+            "removed": removed,
+            "error": "sveltekit_component_conflict",
+            "hint": format!("{SVELTE_LIVE_ROOT_COMPONENT} is not managed by Impeccable Live and stays"),
+        });
     }
     let root_abs = jsp::join(&[cwd, SVELTE_LIVE_ROOT_COMPONENT]);
     if exists(&root_abs) {
@@ -135,6 +153,12 @@ pub fn remove_sveltekit_live_adapter(cwd: &str, config: Option<&LiveConfig>) -> 
         "appHtmlUntouched": true,
         "rootComponent": SVELTE_LIVE_ROOT_COMPONENT,
     })
+}
+
+/// impeccable#119: whether live mode may write and delete the component: there is none, or it has the marker.
+fn component_is_ours(cwd: &str) -> bool {
+    let at = jsp::join(&[cwd, SVELTE_LIVE_ROOT_COMPONENT]);
+    !exists(&at) || file_includes(&at, SVELTE_COMPONENT_MARKER)
 }
 
 static SCRIPT_OPEN_RE: Lazy<Regex> = Lazy::new(|| {
@@ -209,11 +233,15 @@ pub fn patch_svelte_layout(content: &str, rev: Option<&str>) -> String {
 /// JS: unpatchSvelteLayout(content)
 pub fn unpatch_svelte_layout(content: &str) -> String {
     let block_re = Regex::new(&format!(
-        "([ \\t]*){}\\n<ImpeccableLiveRoot\\s*/>\\n{}\\n?",
+        "([ \\t]*){}\\s*<ImpeccableLiveRoot\\s*/>\\s*{}\\r?\\n?",
         crate::util::escape_regex(SVELTE_LAYOUT_MARKER_OPEN),
         crate::util::escape_regex(SVELTE_LAYOUT_MARKER_CLOSE)
     ))
     .unwrap();
+    // The clean-up below is of the whole file: not for one that has no code of live mode (impeccable#119).
+    if !block_re.is_match(content) && !SVELTE_ROOT_IMPORT_LINE_RE.is_match(content) {
+        return content.to_string();
+    }
     let mut out = block_re.replace_all(content, "$1").into_owned();
     out = SVELTE_ROOT_IMPORT_LINE_RE
         .replace_all(&out, "")
@@ -389,7 +417,7 @@ pub fn prune_empty_dir(dir: &str, stop_dir: &str) {
 /// JS: sveltekit.inject.artifacts({ project })
 pub fn sveltekit_artifacts(project: &SvelteKitProject) -> Vec<Value> {
     vec![
-        json!({ "kind": "created", "path": SVELTE_LIVE_ROOT_COMPONENT, "marker": "impeccable-live-root", "pruneTo": "src" }),
+        json!({ "kind": "created", "path": SVELTE_LIVE_ROOT_COMPONENT, "marker": SVELTE_COMPONENT_MARKER, "pruneTo": "src" }),
         json!({ "kind": "patched", "path": project.layout_file, "patch": "sveltekit-layout", "markers": [SVELTE_LAYOUT_MARKER_OPEN] }),
     ]
 }

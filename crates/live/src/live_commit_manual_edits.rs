@@ -29,6 +29,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         );
         return 0;
     }
+    if let Err(code) = crate::roots::refuse_linked_state(io) {
+        return code;
+    }
 
     let cwd = io.cwd.to_string_lossy().into_owned();
     let env = io.env.clone();
@@ -58,6 +61,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         repair_only: false,
         transaction_id: None,
         batch: None,
+        stop: None,
+        transaction: None,
+        on_undo: None,
     };
     match commit_manual_edits_value(opts, page_url) {
         Ok(result) => {

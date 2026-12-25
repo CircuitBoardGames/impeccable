@@ -23,7 +23,7 @@ use crate::paths::{
 use crate::random::random_uuid;
 use crate::roots::enter_live_root;
 use crate::server_state::{
-    lease_event, lock, now_i64, resolve_project_context, truthy, ServerState, Shared,
+    lease_event, lock, now_i64, resolve_project_context, truthy, RunningApply, ServerState, Shared,
     DEFAULT_POLL_TIMEOUT, SSE_HEARTBEAT_INTERVAL_MS,
 };
 use crate::session::create_live_session_store;
@@ -111,6 +111,11 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return stop(&argv, &cwd, io);
     }
 
+    if let Some(unused) = crate::paths::unused_record(&cwd, &env).filter(|u| u.running) {
+        io.err(&format!("{}\n", unused.note));
+        return 1;
+    }
+
     if argv.iter().any(|a| a == "--background") {
         let child_args = background_child_args(&argv, roots.as_ref());
         return match crate::server::spawn_detached_with_args(&cwd, &env, &child_args) {
@@ -188,6 +193,8 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             commits_in_progress: Vec::new(),
             last_poll_at: 0,
             timed_out_apply_ids: Vec::new(),
+            discarded_applies: Vec::new(),
+            running_applies: Vec::new(),
             next_poll_id: 1,
             next_client_id: 1,
             next_apply_timer_gen: 0,
@@ -208,11 +215,28 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     // Startup sweeps (JS order).
     {
         let mut st = lock(&shared);
-        manual_apply::rollback_transaction(
+        if st.store.keeps_nothing() {
+            io.err(&format!("[impeccable] {}\n", crate::live_status::KEEPS_NOTHING));
+        }
+        if manual_apply::unread_manual_apply_transaction(&cwd, &env) {
+            io.err("[impeccable] .impeccable/live/manual-edit-apply-transaction.json was not written with this machine's key: nothing is restored from it. See unreadApply in live-status.\n");
+        }
+        let undone = manual_apply::rollback_transaction(
             &mut st,
             None,
             "manual_edit_server_start_recovered_abandoned_transaction",
         );
+        let kept = undone.as_ref().and_then(|u| u.get("keptIn")).and_then(Value::as_str);
+        let failures = undone.as_ref().and_then(|u| u["rollbackFailures"].as_array()).is_some_and(|f| !f.is_empty());
+        if failures {
+            let named = |f: &Value| f["file"].as_str().map(String::from);
+            let left: Vec<String> = undone.iter().flat_map(|u| u["rollbackFailures"].as_array()).flatten().filter_map(named).collect();
+            let left = crate::instructions::one_line(&left.join(", "));
+            let place = kept.map(|kept| format!("; what could be read of the text from before is in {kept}")).unwrap_or_default();
+            io.err(&format!("[impeccable] an apply of copy edits that was cut short is not undone in {left}{place}.\n"));
+        } else if let Some(kept) = kept {
+            io.err(&format!("[impeccable] an apply of copy edits was cut short, and its edits are not staged any more: nothing is rolled back, and the text from before is in {kept}.\n"));
+        }
         // applyLegacyDeferredAcceptsOnStartup
         let deferred = apply_deferred_svelte_component_accepts(&cwd, &env);
         let applied = deferred
@@ -234,7 +258,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(String::from))
             .filter(|s| !s.is_empty())
             .collect();
-        let sweep = sweep_inactive_svelte_component_sessions(&active_ids, &cwd);
+        // Nor are those of a session whose journal is not read (impeccable#95) thrown away here: its variants may be all that
+        // the user has left of it, after an update or a move of the project. An `exit` still removes every one.
+        let kept_ids: Vec<String> = active_ids.into_iter().chain(st.store.refused_sessions()).collect();
+        let sweep = sweep_inactive_svelte_component_sessions(&kept_ids, &cwd);
         let removed_n = sweep
             .get("removed")
             .and_then(|v| v.as_array())
@@ -281,7 +308,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     let port_arg = argv.iter().find(|a| a.starts_with("--port="));
     let listener = match port_arg {
         Some(a) => {
-            let raw = a.splitn(2, '=').nth(1).unwrap_or("");
+            let raw = a.split_once('=').map(|x| x.1).unwrap_or("");
             let p = impeccable_core::js::parse_int(raw, 10);
             let port = if p.is_nan() { 0u16 } else { p as u16 };
             match TcpListener::bind(("127.0.0.1", port)) {
@@ -465,7 +492,12 @@ fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
     };
     match stopped {
         Some(port) => println(io, &format!("Stopped live server on port {}.", port)),
-        None => println(io, "No running live server found."),
+        None => {
+            println(io, "No running live server found.");
+            if let Some(unused) = crate::paths::unused_record(cwd, &env) {
+                println(io, &unused.note);
+            }
+        }
     }
     // No live config means nothing was ever injected (inject reads its target
     // files from that config), so there is no tag to remove and nothing to
@@ -479,31 +511,38 @@ fn stop(argv: &[String], cwd: &str, io: &mut Io) -> i32 {
         let out = String::from_utf8_lossy(&captured.stdout.borrow()).into_owned();
         let err = String::from_utf8_lossy(&captured.stderr.borrow()).into_owned();
         io.err(&err);
+        let answer = out.trim().split('\n').rfind(|l| !l.is_empty()).and_then(|line| serde_json::from_str::<Value>(line).ok()).unwrap_or(Value::Null);
+        // A result with a hint is a page's that was left alone, or an adapter's if the removal failed: the note below has that.
+        let (hints, pages): (Vec<&Value>, Vec<&Value>) = answer["results"].as_array().into_iter().flatten().partition(|r| r["hint"].is_string());
+        for result in pages.iter().filter(|r| r["error"] == "file_outside_project") {
+            let file = crate::instructions::one_line(&js_display(&result["file"]));
+            // The pages that a glob finds inside were cleaned.
+            let what = if crate::config::is_glob(&file) { format!("what {file} finds there") } else { file };
+            println(io, &format!(
+                "Not touched, outside this project: {what}. If an older version put its tag there, take out the lines from impeccable-live-start to impeccable-live-end."
+            ));
+        }
         if code == 0 {
-            let line = out
-                .trim()
-                .split('\n')
-                .filter(|l| !l.is_empty())
-                .last()
-                .map(String::from);
-            if let Some(line) = line {
-                if let Ok(j) = serde_json::from_str::<Value>(&line) {
-                    if j.get("removed") == Some(&Value::Bool(true)) {
-                        let file = j
-                            .get("file")
-                            .map(js_display)
-                            .unwrap_or_else(|| "undefined".to_string());
-                        println(io, &format!("Removed live script tag from {}.", file));
-                    }
-                }
+            let notes = pages.iter().filter_map(|r| r["cspNote"].as_str());
+            for hint in hints.iter().filter_map(|r| r["hint"].as_str()).chain(notes) {
+                println(io, &crate::instructions::one_line(hint));
+            }
+            if answer.get("removed") == Some(&Value::Bool(true)) {
+                let file = answer
+                    .get("file")
+                    .map(js_display)
+                    .unwrap_or_else(|| "undefined".to_string());
+                println(io, &format!("Removed live script tag from {}.", file));
             }
         } else {
             let detail = if !err.trim().is_empty() {
                 err.trim().to_string()
+            } else if let Some(hint) = hints.first().and_then(|r| r["hint"].as_str()) {
+                crate::instructions::one_line(hint)
             } else if !out.trim().is_empty() {
                 out.trim().to_string()
             } else {
-                format!("Command failed: impeccable live-inject --remove")
+                "Command failed: impeccable live-inject --remove".to_string()
             };
             let first = detail.split('\n').next().unwrap_or("");
             io.err(&format!(
@@ -522,6 +561,7 @@ fn shutdown(shared: &Shared) {
         return;
     }
     st.cleaned_up = true;
+    crate::copy_edit_agent::end_running_agents(false);
     remove_all_svelte_component_sessions(&st.cwd);
     remove_live_server_info(&st.cwd, &st.env);
     st.lease_timer_gen += 1;
@@ -541,6 +581,35 @@ fn shutdown(shared: &Shared) {
     // Give response writers a moment to flush before the process exits.
     drop(st);
     std::thread::sleep(Duration::from_millis(50));
+    crate::copy_edit_agent::end_running_agents(true);
+}
+
+/// Does `host` (an HTTP `Host` header) name a loopback host: `localhost`, `127.0.0.1` or `[::1]`, with
+/// any port? The server binds 127.0.0.1 only, but a browser connects there for any hostname that resolves
+/// to it, so a DNS-rebinding page on `evil.example:PORT` would otherwise be same-origin with this server,
+/// past the CORS gate (deepsec impeccable#43). A rebinding page can never send a loopback hostname. The
+/// port is not checked: a forwarded port (`ssh -L 9000:localhost:8400`) arrives as `localhost:9000`.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let name = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((addr, port))
+                if port.is_empty()
+                    || port
+                        .strip_prefix(':')
+                        .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                format!("[{addr}]")
+            }
+            _ => return false,
+        },
+        None => match host.split_once(':') {
+            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name.to_string(),
+            Some(_) => return false,
+            None => host,
+        },
+    };
+    matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -645,6 +714,19 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
         ticket.wait_turn();
     }
     let token_now = lock(&shared).token.clone();
+    // Anti-DNS-rebinding: a Host that is not this server's loopback authority means a page rebound its
+    // own hostname to 127.0.0.1, so answer nothing (deepsec impeccable#43). A request with no Host at
+    // all is not a browser's, so it is not this attack.
+    if let Some(host) = req.header("host") {
+        if !is_loopback_host(host) {
+            respond(
+                &mut stream,
+                &[],
+                text_res(403, Some("text/plain"), "Forbidden"),
+            );
+            return;
+        }
+    }
     let mut cors: Vec<(String, String)> = Vec::new();
     if let Some(origin) = req.header("origin") {
         if !origin.is_empty()
@@ -758,7 +840,7 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
                 .iter()
                 .map(|e| st.summarize_pending_event_for_status(e))
                 .collect();
-            let body = json!({
+            let mut body = json!({
                 "status": "ok",
                 "port": st.port,
                 "connectedClients": st.sse_clients.len(),
@@ -768,6 +850,12 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
                 "activeSessions": sessions,
                 "manualEdits": st.manual_edit_status(),
             });
+            if manual_apply::unread_manual_apply_transaction(&st.cwd, &st.env) {
+                body["unreadApply"] = json!(true);
+            }
+            if st.store.keeps_nothing() {
+                body["sessionWarning"] = json!(crate::live_status::KEEPS_NOTHING);
+            }
             drop(st);
             respond(&mut stream, &cors, json_res(200, body));
         }
@@ -802,7 +890,9 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
                 (st.cwd.clone(), st.env.clone(), st.roots.clone())
             };
             let ctx = resolve_project_context(&cwd, &env, roots.as_ref());
-            let md_path = ctx.resolved_design_path.clone();
+            let folders: Vec<&str> = [Some(&cwd), roots.as_ref().map(|r| &r.repo_root)].into_iter().flatten().map(String::as_str).collect();
+            // The page is given what is in them.
+            let md_path = ctx.resolved_design_path.clone().filter(|f| impeccable_context::links::refused_link(f, &folders, &env).is_none());
             let project_root =
                 impeccable_context::context::resolve_project_root(&cwd, &Default::default(), &env);
             let context_dir = ctx
@@ -815,13 +905,12 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
             );
             let json_path = candidates
                 .iter()
-                .find(|c| exists(c))
-                .cloned()
-                .unwrap_or_else(|| jsp::join(&[&project_root, ".impeccable", "design.json"]));
+                .find(|c| exists(c) && impeccable_context::links::link_out(c, &folders, &env).is_none())
+                .cloned();
             let md_stat = md_path
                 .as_deref()
                 .and_then(impeccable_context::util::mtime_ms);
-            let json_stat = impeccable_context::util::mtime_ms(&json_path);
+            let json_stat = json_path.as_deref().and_then(impeccable_context::util::mtime_ms);
             if p == "/design-system/raw" {
                 let Some(md) = md_path
                     .as_deref()
@@ -866,7 +955,7 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
                 }
             }
             if json_stat.is_some() {
-                let raw = safe_read(&json_path).unwrap_or_default();
+                let raw = json_path.as_deref().and_then(safe_read).unwrap_or_default();
                 match serde_json::from_str::<Value>(&raw) {
                     Ok(v) => {
                         response.insert("sidecar".into(), v);
@@ -1016,11 +1105,10 @@ fn handle_annotation(
         );
         return;
     }
-    if req
+    if !req
         .header("content-type")
         .unwrap_or("")
-        .to_ascii_lowercase()
-        != "image/png"
+        .eq_ignore_ascii_case("image/png")
     {
         respond(
             stream,
@@ -1080,7 +1168,7 @@ fn handle_sse(
         st.clear_exit_timer();
         st.cancel_queued_anonymous_exit_events();
         let has_ctx = resolve_project_context(&st.cwd, &st.env, st.roots.as_ref()).has_product;
-        let frame = format!(
+        let mut frame = format!(
             "data: {}\n\n",
             serde_json::to_string(&json!({
                 "type": "connected",
@@ -1091,6 +1179,9 @@ fn handle_sse(
             }))
             .unwrap_or_default()
         );
+        for error in st.refused_session_errors() {
+            frame.push_str(&format!("data: {}\n\n", error));
+        }
         let (id, rx, tx) = st.add_sse_client(agent_client_id);
         (id, rx, tx, frame)
     };
@@ -1902,7 +1993,14 @@ fn handle_poll_post(
             "carbonize".into(),
             json!(msg.get("data").and_then(|d| d.get("carbonize")) == Some(&Value::Bool(true))),
         );
-        let _ = st.store.append_event(&Value::Object(ev));
+        let written = st.store.append_event(&Value::Object(ev));
+        if let (Err(e), "complete" | "discarded") = (written, event_type) {
+            // Not closed: the session is open again after a restart.
+            st.flush_pending_polls();
+            drop(st);
+            respond(stream, cors, json_res(500, json!({ "error": "session_store_append_failed", "message": e })));
+            return;
+        }
     }
     st.flush_pending_polls();
     // 10. Broadcast
@@ -2174,6 +2272,13 @@ fn handle_manual_edit_route(
                 return;
             }
             let mut st = lock(shared);
+            // impeccable#103: nothing is restored from it, and the page says "rolled back" to any 200.
+            if manual_apply::unread_manual_apply_transaction(&cwd, &env) {
+                drop(st);
+                let file = manual_apply::TRANSACTION_FILE;
+                respond(stream, cors, json_res(409, json!({ "error": "manual_edit_transaction_not_read", "file": file })));
+                return;
+            }
             let page_url_str = page_url.as_str().map(String::from);
             let rollback = manual_apply::rollback_transaction(
                 &mut st,
@@ -2185,16 +2290,31 @@ fn handle_manual_edit_route(
                 Some(pu) => per_page.get(pu).and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                 None => total,
             };
+            let failed = |r: &Value| r["rollbackFailures"].as_array().is_some_and(|f| !f.is_empty());
+            let error = match &rollback {
+                None => Some("manual_edit_transaction_missing"),
+                Some(r) if r.get("skipped").is_some() => Some("manual_edit_transaction_missing"),
+                Some(r) if failed(r) => Some("manual_edit_rollback_incomplete"),
+                Some(_) => None,
+            };
             let mut response = Map::new();
+            if let Some(error) = error {
+                response.insert("error".into(), json!(error));
+            }
             response.insert("action".into(), json!(action));
             response.insert("pageUrl".into(), page_url);
+            let kept = manual_apply::kept_manual_apply_transactions(&cwd, &env);
+            if rollback.is_none() && !kept.is_empty() {
+                // An apply of another page can have moved it.
+                response.insert("keptApplies".into(), json!(kept));
+            }
             response.insert("rollback".into(), rollback.unwrap_or(Value::Null));
             response.insert("remainingCount".into(), json!(remaining));
             response.insert("totalCount".into(), json!(total));
             response.insert("perPage".into(), Value::Object(per_page));
             st.record_manual_edit_activity("manual_edit_repair_rollback_done", response.clone());
             drop(st);
-            respond(stream, cors, json_res(200, Value::Object(response)));
+            respond(stream, cors, json_res(if error.is_some() { 409 } else { 200 }, Value::Object(response)));
         }
         ("/manual-edit-discard", "POST") => {
             if !token_ok {
@@ -2262,6 +2382,12 @@ fn handle_manual_edit_route(
                 page_url.as_deref(),
                 "manual_edit_discarded",
             );
+            // The applies end, also if the list cannot be written below: the files are given back. One whose files are not does that itself.
+            let undone = transaction_rollback.as_ref().filter(|r| r.get("skipped").is_none() && r["rollbackFailures"] == json!([]));
+            st.discarded_applies.extend(undone.and_then(|r| r["id"].as_str()).map(String::from));
+            let of_the_page = |apply: &&mut RunningApply| page_url.is_none() || apply.page_url.is_none() || apply.page_url == page_url;
+            st.running_applies.iter_mut().filter(of_the_page).for_each(|apply| apply.stopped = true);
+            let canceled = manual_apply::cancel_pending_events(&mut st, page_url.as_deref());
             let (discarded_entries, discarded): (Vec<Value>, usize) = match page_url.as_deref() {
                 Some(pu) => {
                     let entries: Vec<Value> = buffer
@@ -2302,11 +2428,6 @@ fn handle_manual_edit_route(
                     (buffer.entries.clone(), n)
                 }
             };
-            let canceled = manual_apply::cancel_pending_events(
-                &mut st,
-                page_url.as_deref(),
-                "manual_edit_discarded",
-            );
             let (total, per_page) = manual_buffer::count_by_page(&cwd, &env);
             let mut details = Map::new();
             details.insert(
@@ -2343,14 +2464,16 @@ fn handle_manual_edit_route(
             details.insert("totalCount".into(), json!(total));
             st.record_manual_edit_activity("manual_edit_discarded", details);
             drop(st);
-            respond(
-                stream,
-                cors,
-                json_res(
-                    200,
-                    json!({ "discarded": discarded, "entries": discarded_entries, "canceledApplyEvents": canceled, "totalCount": total, "perPage": per_page }),
-                ),
-            );
+            let mut answer = json!({ "discarded": discarded, "entries": discarded_entries, "canceledApplyEvents": canceled, "totalCount": total, "perPage": per_page });
+            // The edits are gone, and the source is not as it was before them.
+            let undone = transaction_rollback.as_ref().filter(|r| r["rollbackFailures"].as_array().is_some_and(|f| !f.is_empty()));
+            if let Some(rollback) = undone {
+                answer["rollbackFailures"] = rollback["rollbackFailures"].clone();
+                answer["keptIn"] = rollback["keptIn"].clone();
+            } else if manual_apply::unread_manual_apply_transaction(&cwd, &env) {
+                answer["unreadApply"] = json!({ "file": manual_apply::TRANSACTION_FILE });
+            }
+            respond(stream, cors, json_res(200, answer));
         }
         ("/manual-edit", "POST") => {
             respond(
@@ -2366,6 +2489,8 @@ fn handle_manual_edit_route(
     }
 }
 
+// Positional parameters kept; an options struct would only rename the same inputs.
+#[allow(clippy::too_many_arguments)]
 fn handle_manual_edit_commit(
     shared: &Shared,
     stream: &mut TcpStream,
@@ -2385,7 +2510,12 @@ fn handle_manual_edit_commit(
     let async_mode = flag_truthy(req.query_get("async"));
     let repair_only = flag_truthy(req.query_get("repair"));
     let existing_transaction = manual_apply::read_manual_apply_transaction(cwd, env);
-    if repair_only && existing_transaction.is_none() {
+    // Of another page: the end of this repair would clear it.
+    let of_this_page = existing_transaction.as_ref().is_some_and(|t| match (t["pageUrl"].as_str(), page_url.as_deref()) {
+        (Some(theirs), Some(ours)) => theirs == ours,
+        _ => true,
+    });
+    if repair_only && !of_this_page {
         respond(
             stream,
             cors,
@@ -2468,23 +2598,36 @@ fn handle_manual_edit_commit(
             ),
         );
     }
-    // The commit itself.
+    // The commit itself. The process of a discarded apply can write until it has ended, and that is not what the files were before
+    // this one.
+    let still_ends = || lock(shared).running_applies.iter().any(|a| a.stopped);
+    for _ in 0..200 {
+        if !still_ends() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let mut routed_provider = "subprocess";
     let mut transaction: Option<Value> = None;
     let mut commit_batch: Option<Value> = None;
-    if pending_count > 0 {
+    let mut not_started: Option<String> = still_ends().then(|| "an apply that was discarded has not ended yet: try again".to_string());
+    if pending_count > 0 && not_started.is_none() {
         let transaction_batch = crate::manual_edits::evidence::build_manual_edit_evidence(
             cwd,
             env,
             page_url.as_deref(),
         );
         if !repair_only && manual_apply::count_manual_apply_ops(&transaction_batch) > 0 {
-            transaction = Some(manual_apply::write_manual_apply_transaction(
-                cwd,
-                env,
-                &page_url_val,
-                &transaction_batch,
-            ));
+            match manual_apply::write_manual_apply_transaction(cwd, env, &page_url_val, &transaction_batch) {
+                Ok(t) => {
+                    if let Some(aside) = t.get("setAside") {
+                        let moved = Map::from_iter([("file".to_string(), aside.clone())]);
+                        lock(shared).record_manual_edit_activity("manual_edit_transaction_set_aside", moved);
+                    }
+                    transaction = Some(t)
+                }
+                Err(e) => not_started = Some(e),
+            }
         } else if repair_only && existing_transaction.is_some() {
             transaction = existing_transaction.clone();
         }
@@ -2519,12 +2662,32 @@ fn handle_manual_edit_commit(
                 .and_then(|v| v.as_str())
                 .map(String::from)
         });
-    let result: Result<Value, String> = if use_chat {
+    let apply_id = transaction.as_ref().and_then(|t| t["id"].as_str()).map(String::from);
+    if let Some(id) = &apply_id {
+        lock(shared).running_applies.push(RunningApply { transaction: id.clone(), page_url: page_url.clone(), stopped: false, named: Vec::new() });
+    }
+    let on_undo = || {
+        if let Some(t) = &transaction {
+            manual_apply::snapshots_from_before(&mut lock(shared), t);
+        }
+    };
+    let stop = || -> Option<&'static str> {
+        let id = apply_id.as_ref()?;
+        let st = lock(shared);
+        if st.discarded_applies.contains(id) {
+            return Some(manual_apply::DISCARDED);
+        }
+        st.running_applies.iter().any(|a| a.transaction == *id && a.stopped).then_some(manual_apply::DISCARD_INCOMPLETE)
+    };
+    let result: Result<Value, String> = if let Some(message) = not_started {
+        Err(message)
+    } else if use_chat {
         routed_provider = "chat";
         let shared_c = shared.clone();
         let page_url_c = page_url_val.clone();
+        let apply_id = apply_id.clone();
         let mut apply_cb = move |batch: &Value, repair: Option<&Value>| -> Result<Value, String> {
-            manual_apply::push_batch_in_chunks_and_wait(&shared_c, batch, &page_url_c, repair)
+            manual_apply::push_batch_in_chunks_and_wait(&shared_c, batch, &page_url_c, repair, apply_id.as_deref())
         };
         crate::manual_edits::commit::commit_manual_edits(
             crate::manual_edits::commit::CommitOptions {
@@ -2538,6 +2701,9 @@ fn handle_manual_edit_commit(
                 repair_only,
                 transaction_id: transaction_id.as_deref(),
                 batch: commit_batch.as_ref(),
+                stop: Some(&stop),
+                transaction: transaction.as_ref(),
+                on_undo: Some(&on_undo),
             },
         )
     } else {
@@ -2558,9 +2724,19 @@ fn handle_manual_edit_commit(
                 repair_only,
                 transaction_id: transaction_id.as_deref(),
                 batch: commit_batch.as_ref(),
+                stop: Some(&stop),
+                transaction: transaction.as_ref(),
+                on_undo: Some(&on_undo),
             },
         )
     };
+    let mut named: Vec<Value> = Vec::new();
+    if let Some(id) = &apply_id {
+        let mut st = lock(shared);
+        if let Some(at) = st.running_applies.iter().position(|a| a.transaction == *id) {
+            named = st.running_applies.remove(at).named;
+        }
+    }
     let result = match result {
         Ok(r) => r,
         Err(message) => {
@@ -2585,16 +2761,9 @@ fn handle_manual_edit_commit(
                     .cloned()
                     .unwrap_or(Value::Null),
             );
+            // The rollback above cleared the transaction, or has left it because it is still needed.
             st.record_manual_edit_activity("manual_edit_commit_failed", details);
             st.end_commit(page_url.as_deref());
-            // finally: clear transaction (result undefined -> not kept)
-            if let Some(t) = &transaction {
-                manual_apply::clear_manual_apply_transaction(
-                    cwd,
-                    env,
-                    t.get("id").and_then(|v| v.as_str()),
-                );
-            }
             drop(st);
             if !async_mode {
                 respond(
@@ -2609,14 +2778,43 @@ fn handle_manual_edit_commit(
             return;
         }
     };
+    let mut result = result;
     if let Some(t) = &transaction {
+        let id = t.get("id").and_then(|v| v.as_str());
         let keep = result.get("needsManualDecision") == Some(&Value::Bool(true));
-        if !keep {
-            manual_apply::clear_manual_apply_transaction(
-                cwd,
-                env,
-                t.get("id").and_then(|v| v.as_str()),
-            );
+        // The commit undid the whole apply.
+        if result.get("rolledBackFiles").is_some() {
+            manual_apply::snapshots_from_before(&mut lock(shared), t);
+        } else if result["applied"].as_array().is_some_and(|a| !a.is_empty()) {
+            manual_apply::snapshots_after(&mut lock(shared), t, result["files"].as_array().map_or(&[], Vec::as_slice));
+        }
+        let some = |key: &str| result[key].as_array().is_some_and(|a| !a.is_empty());
+        if some("failed") && !some("applied") && !keep {
+            let mut left = result["rollbackFailures"].as_array().cloned().unwrap_or_default();
+            let known: Vec<Value> = left.iter().map(|f| f["file"].clone()).collect();
+            left.extend(manual_apply::changed_beside_the_project(t, cwd).into_iter().filter(|f| !known.contains(&f["file"])));
+            if left.len() > known.len() {
+                result["rollbackFailures"] = json!(left);
+            }
+        }
+        // An answer to an earlier chunk of a discarded apply is not in the result.
+        if result["failed"].as_array().is_some_and(|f| f.iter().any(|f| f["reason"].as_str().is_some_and(manual_apply::is_a_discard))) {
+            let mut left = result["rollbackFailures"].as_array().cloned().unwrap_or_default();
+            manual_apply::report_named(&mut left, &named, t["files"].as_array().map_or(&[], Vec::as_slice), cwd);
+            result["rollbackFailures"] = json!(left);
+        }
+        // `changed_since`: some of the edits can be left in the file.
+        let not_restored = |f: &Value| f["reason"] == "restore_failed" || f["reason"] == "changed_since";
+        if result["rollbackFailures"].as_array().is_some_and(|f| f.iter().any(not_restored)) && !keep {
+            // It has the text of a file that the rollback could not write.
+            if let Some(kept) = manual_apply::keep_manual_apply_transaction(cwd, env, id) {
+                result["keptIn"] = json!(kept);
+            }
+        } else if !keep {
+            manual_apply::clear_manual_apply_transaction(cwd, env, id);
+        }
+        if let Some(aside) = t.get("setAside") {
+            result["setAside"] = aside.clone();
         }
     }
     let (total, per_page) = manual_buffer::count_by_page(cwd, env);
@@ -2708,6 +2906,11 @@ fn handle_manual_edit_commit(
             manual_apply::summarize_manual_diagnostics(result.get("rollbackFailures"), cwd)
         {
             details.insert("rollbackFailures".into(), rf);
+        }
+        for key in ["keptIn", "setAside"] {
+            if let Some(file) = result.get(key) {
+                details.insert(key.into(), file.clone());
+            }
         }
         if let Some(Value::Array(_)) = result.get("unreportedFiles") {
             details.insert(
@@ -3094,5 +3297,41 @@ mod background_tests {
         enter_live_root(&mut child_argv, &mut child).unwrap();
         let _ = std::fs::remove_dir_all(&ws);
         assert_eq!(child.cwd, parent.cwd);
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    /// deepsec impeccable#43: a loopback hostname passes on any port; a rebound hostname does not.
+    #[test]
+    fn only_a_loopback_hostname_is_a_valid_host() {
+        for ok in [
+            "localhost",
+            "localhost:8400",
+            "localhost:9000",
+            "127.0.0.1",
+            "127.0.0.1:8400",
+            "[::1]",
+            "[::1]:8400",
+            "LOCALHOST:8400",
+        ] {
+            assert!(is_loopback_host(ok), "{ok}");
+        }
+        for bad in [
+            "evil.example:8400",
+            "evil.example",
+            "localhost.evil.example:8400",
+            "127.0.0.1.nip.io:8400",
+            "[::1]evil:8400",
+            "[::2]:8400",
+            "localhost:80@evil.example",
+            "localhost:evil.example",
+            "[::1]:evil",
+            "",
+        ] {
+            assert!(!is_loopback_host(bad), "{bad}");
+        }
     }
 }

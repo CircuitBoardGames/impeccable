@@ -205,6 +205,31 @@ describe('live server leak guard', () => {
     }
   });
 
+  it('kills a dev server too when the test process is SIGKILLed', {
+    skip: process.platform === 'win32',
+    timeout: 30_000,
+  }, async () => {
+    // impeccable#101: about 100 `vite` servers were left after some twenty runs that were cut off.
+    const lib = new URL('./lib/live-servers.mjs', import.meta.url).href;
+    const script = `
+      const { armLiveServerReaper } = await import(${JSON.stringify(lib)});
+      const { spawn } = await import('node:child_process');
+      armLiveServerReaper();
+      const dev = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true });
+      console.log(dev.pid);
+      setInterval(() => {}, 1000);
+    `;
+    const parent = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const pid = await new Promise((resolve) => parent.stdout.once('data', (d) => resolve(Number(String(d).trim()))));
+    assert.ok(pid > 0 && alive(pid), 'control: the dev server runs');
+    parent.kill('SIGKILL');
+    const deadline = Date.now() + 15_000;
+    while (alive(pid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    const left = alive(pid);
+    if (left) process.kill(pid, 'SIGKILL');
+    assert.equal(left, false);
+  });
+
   it('scopes a sweep to the marker, never to the name alone', () => {
     // No marker, no match: a sweep can never take out a live server that some
     // other checkout, or the user's own session, is running.

@@ -274,7 +274,7 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
         // down before the per-session edit cap can turn the variants wrap
         // into a suppression notice.
         if primary_files.contains(file_path) {
-            if let Ok(bytes) = std::fs::read(file_path) {
+            if let Ok(bytes) = impeccable_common::scan_path::read_project_file(file_path.as_ref()) {
                 if crate::hook_lib::has_live_preview_markers(&String::from_utf8_lossy(&bytes)) {
                     if live_preview_edit.is_none() {
                         live_preview_edit = Some(file_path.clone());
@@ -304,7 +304,7 @@ pub fn run_hook(rt: &Runtime, stdin: &str) -> RunResult {
             }
         }
 
-        let content = match std::fs::read(file_path) {
+        let content = match impeccable_common::scan_path::read_project_file(file_path.as_ref()) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) => {
                 // JS: fs.readFileSync throws out of runHook's try; the catch
@@ -839,7 +839,7 @@ pub fn run_stop_hook(rt: &Runtime, stdin: &str) -> RunResult {
                 continue;
             }
             scanned += 1;
-            let content = match std::fs::read(file_path) {
+            let content = match impeccable_common::scan_path::read_project_file(file_path.as_ref()) {
                 Ok(b) => String::from_utf8_lossy(&b).into_owned(),
                 Err(_) => continue,
             };

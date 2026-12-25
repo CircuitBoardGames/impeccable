@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+use impeccable_common::scan_path::{found_path_stays_inside, walked_link_stays_inside};
 use once_cell::sync::Lazy;
 use regex::Regex;
 
@@ -74,7 +75,7 @@ pub fn uses_html_engine(file_path: &str, extensions: &[ExtensionEntry]) -> bool 
 /// JS: file-system.mjs#walkDir. Files in `readdirSync` order (the OS order,
 /// which Node does not sort either), recursive; an unreadable dir yields [].
 pub fn walk_dir(dir: &str) -> Vec<String> {
-    walk_dir_reporting(dir, &[], &mut |_, _| {})
+    walk_dir_reporting(dir, &[], None, &mut |_, _| {})
 }
 
 /// JS: file-system.mjs#walkDir(dir, onReadError). An unreadable directory is
@@ -82,6 +83,35 @@ pub fn walk_dir(dir: &str) -> Vec<String> {
 pub fn walk_dir_reporting(
     dir: &str,
     extra_exts: &[ExtensionEntry],
+    home: Option<&std::path::Path>,
+    on_read_error: &mut dyn FnMut(&str, &std::io::Error),
+) -> Vec<String> {
+    let root = std::fs::canonicalize(dir).ok();
+    walk_dir_within(dir, extra_exts, root.as_deref(), home, on_read_error)
+}
+
+/// What a directory entry is, by its own type (a symlink is not followed).
+#[derive(Clone, Copy, PartialEq)]
+enum EntryKind {
+    Dir,
+    File,
+    Symlink,
+    /// A FIFO, socket or device: never a candidate, since reading one can block forever or never end.
+    Other,
+}
+
+/// `walk_dir_reporting` below `root`, the canonical scan root every candidate must resolve inside (impeccable#31).
+///
+/// JS-PARITY: Node treats every non-directory entry with a scannable name as a candidate, and its read follows a
+/// symlink anywhere, so a checked-out `styles.css -> /etc/passwd` or `x.css -> ~/.config/forge/token` was read and its
+/// matching lines echoed as finding snippets. Here a symlink is a candidate only if it resolves to a regular file
+/// inside the scan root (in-repo symlinks keep working), and a FIFO, socket or device is never one. A symlinked
+/// directory is skipped as before.
+fn walk_dir_within(
+    dir: &str,
+    extra_exts: &[ExtensionEntry],
+    root: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
     on_read_error: &mut dyn FnMut(&str, &std::io::Error),
 ) -> Vec<String> {
     let mut files = Vec::new();
@@ -92,33 +122,75 @@ pub fn walk_dir_reporting(
             return files;
         }
     };
-    let mut entries: Vec<(String, bool)> = Vec::new();
+    let mut entries: Vec<(String, EntryKind)> = Vec::new();
     for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // `withFileTypes` reports the entry's own type: a symlink is neither a
-        // directory nor a file, so Node skips it in the directory branch and
-        // treats it as a candidate file when its name has a scannable ext.
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        entries.push((name, is_dir));
+        // A name that is not UTF-8 is skipped: its lossy form names a different path, which can be a symlink planted
+        // beside it (`a\xff.css` next to `a\u{FFFD}.css -> /etc/passwd`), and the scan would read that instead.
+        // JS-PARITY: Node decodes such names lossily too.
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let kind = match entry.file_type() {
+            Ok(t) if t.is_dir() => EntryKind::Dir,
+            Ok(t) if t.is_file() => EntryKind::File,
+            Ok(t) if t.is_symlink() => EntryKind::Symlink,
+            _ => EntryKind::Other,
+        };
+        entries.push((name, kind));
     }
     // Node's readdir returns entries in the order libuv's scandir yields,
     // which on macOS/Linux is sorted by name for the common filesystems.
     entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    for (name, is_dir) in entries {
+    for (name, kind) in entries {
         if SKIP_DIRS.contains(&name.as_str()) {
             continue;
         }
+        let is_dir = kind == EntryKind::Dir;
         if is_dir && name.starts_with('.') && !HIDDEN_SOURCE_DIRS.contains(&name.as_str()) {
             continue;
         }
         let full = jsp::join(&[dir, &name]);
-        if is_dir {
-            files.extend(walk_dir_reporting(&full, extra_exts, on_read_error));
-        } else if has_scannable_extension_with(&name, extra_exts) {
-            files.push(full);
+        match kind {
+            EntryKind::Dir => files.extend(walk_dir_within(&full, extra_exts, root, home, on_read_error)),
+            EntryKind::File if has_scannable_extension_with(&name, extra_exts) => files.push(full),
+            EntryKind::Symlink
+                if has_scannable_extension_with(&name, extra_exts) && symlink_stays_inside(&full, root, home) =>
+            {
+                files.push(full)
+            }
+            _ => {}
         }
     }
     files
+}
+
+/// Whether what the link at `path` leads to is scanned by its own name too, where `path` is by its. `app.css -> .env`
+/// stays in the project, and its name would have the scan read what no scan reads. The other names of a script, a style
+/// or a page are fine (`index.js -> index.cjs`).
+pub fn is_a_link_to_another_kind(path: &std::path::Path) -> bool {
+    const SAME_KIND: [&str; 9] =
+        ["mjs", "cjs", "mts", "cts", "pcss", "postcss", "styl", "stylus", "xhtml"];
+    let scannable =
+        |p: &std::path::Path| p.file_name().is_some_and(|n| has_scannable_extension(&n.to_string_lossy()));
+    let same_kind = |p: &std::path::Path| {
+        p.extension().is_some_and(|ext| SAME_KIND.iter().any(|s| ext.eq_ignore_ascii_case(s)))
+    };
+    scannable(path)
+        && std::fs::canonicalize(path)
+            .is_ok_and(|real| real.is_file() && !scannable(&real) && !same_kind(&real))
+}
+
+/// Whether the symlink at `path` resolves to a regular file inside `root`, inside the project it lies in, and of a
+/// kind that is scanned. No root (it could not be canonicalized) admits no symlink.
+fn symlink_stays_inside(
+    path: &str,
+    root: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> bool {
+    let path = std::path::Path::new(path);
+    root.is_some_and(|root| walked_link_stays_inside(root, path, home))
+        && path.is_file()
+        && !is_a_link_to_another_kind(path)
 }
 
 // ─── Import graph ────────────────────────────────────────────────────────────
@@ -144,18 +216,18 @@ pub fn resolve_import(specifier: &str, from_dir: &str, file_set: &[String]) -> O
         return None;
     }
     let base = jsp::resolve(from_dir, &[specifier]);
-    if file_set.iter().any(|f| *f == base) {
+    if file_set.contains(&base) {
         return Some(base);
     }
     for ext in SCANNABLE_EXTENSIONS {
         let with_ext = format!("{base}{ext}");
-        if file_set.iter().any(|f| *f == with_ext) {
+        if file_set.contains(&with_ext) {
             return Some(with_ext);
         }
     }
     for ext in SCANNABLE_EXTENSIONS {
         let index_file = jsp::join(&[&base, &format!("index{ext}")]);
-        if file_set.iter().any(|f| *f == index_file) {
+        if file_set.contains(&index_file) {
             return Some(index_file);
         }
     }
@@ -311,7 +383,7 @@ pub struct DetectedFramework {
 }
 
 /// JS: file-system.mjs#detectFrameworkConfig
-pub fn detect_framework_config(dir: &str) -> Option<DetectedFramework> {
+pub fn detect_framework_config(dir: &str, home: Option<&std::path::Path>) -> Option<DetectedFramework> {
     let rd = std::fs::read_dir(dir).ok()?;
     let entries: Vec<String> = rd
         .flatten()
@@ -323,7 +395,12 @@ pub fn detect_framework_config(dir: &str) -> Option<DetectedFramework> {
         };
         let config_path = jsp::join(&[dir, matched]);
         let mut port = cfg.default_port;
-        if let Some(content) = read_text(&config_path) {
+        // The name alone tells the framework. The text is read only of a regular file that is not a link out of the
+        // project: a FIFO of that name hangs the scan, and a link reads a file of the user (impeccable#79).
+        let path = std::path::Path::new(&config_path);
+        let readable = path.is_file()
+            && found_path_stays_inside(dir.as_ref(), path, home);
+        if let Some(content) = readable.then(|| read_text(&config_path)).flatten() {
             let re: &Regex = if cfg.port_re == "json" {
                 &JSON_PORT_RE
             } else {
@@ -464,6 +541,8 @@ fn http_get_localhost(port: u32, deadline: Instant) -> Option<(Vec<(String, Stri
     None
 }
 
+// (status, headers, body): a private one-use tuple, not worth an alias.
+#[allow(clippy::type_complexity)]
 fn http_get_once(
     host: &str,
     port: u16,
@@ -554,6 +633,100 @@ fn dechunk(body: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temp directory removed when the test ends.
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch() -> Scratch {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "impeccable-walk-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Scratch(d)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_files_inside_the_scan_root_are_candidates() {
+        // impeccable#31: a checked-out `leak.css -> <outside>` was read and its matching lines echoed as snippets.
+        use std::os::unix::fs::symlink;
+        let s = scratch();
+        std::fs::create_dir_all(s.0.join("outside")).unwrap();
+        std::fs::write(s.0.join("outside/token.css"), "SECRET-TOKEN").unwrap();
+        let root = s.0.join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.css"), ".a{}").unwrap();
+        symlink(s.0.join("outside/token.css"), root.join("src/leak.css")).unwrap();
+        symlink(root.join("src/app.css"), root.join("src/alias.css")).unwrap(); // in-repo: kept
+        symlink(root.join("no-such.css"), root.join("src/dangling.css")).unwrap();
+        symlink(root.join("src"), root.join("linked-dir.css")).unwrap(); // a directory
+        let made_fifo = std::process::Command::new("mkfifo")
+            .arg(root.join("src/pipe.css"))
+            .status()
+            .is_ok_and(|st| st.success());
+        assert!(
+            made_fifo,
+            "mkfifo is needed: without it the FIFO case would pass unchecked"
+        );
+        let files = walk_dir(&root.to_string_lossy());
+        let names: Vec<String> = files.iter().map(|f| jsp::basename(f)).collect();
+        assert_eq!(names, ["alias.css", "app.css"], "{files:?}");
+        // The root is canonicalized: scanned through a symlink to it, the in-repo symlink still counts as inside.
+        symlink(&root, s.0.join("root-link")).unwrap();
+        let files = walk_dir(&s.0.join("root-link").to_string_lossy());
+        let names: Vec<String> = files.iter().map(|f| jsp::basename(f)).collect();
+        assert_eq!(names, ["alias.css", "app.css"], "{files:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_is_not_read_through_its_lossy_twin() {
+        // `a\xff.css` decodes lossily to `a\u{FFFD}.css`, which is a symlink to a file outside the root.
+        use std::os::unix::ffi::OsStrExt;
+        let s = scratch();
+        std::fs::create_dir_all(s.0.join("outside")).unwrap();
+        std::fs::write(s.0.join("outside/token.css"), "SECRET-TOKEN").unwrap();
+        let root = s.0.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"a\xff.css")), ".a{}").unwrap();
+        std::os::unix::fs::symlink(s.0.join("outside/token.css"), root.join("a\u{FFFD}.css"))
+            .unwrap();
+        std::fs::write(root.join("b.css"), ".b{}").unwrap();
+        let files = walk_dir(&root.to_string_lossy());
+        let names: Vec<String> = files.iter().map(|f| jsp::basename(f)).collect();
+        assert_eq!(names, ["b.css"], "{files:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_framework_config_is_read_only_inside_the_project() {
+        let s = scratch();
+        let root = s.0.join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(s.0.join("outside.js"), "port: 4444").unwrap();
+        let port = |dir: &std::path::Path| {
+            detect_framework_config(&dir.to_string_lossy(), None).map(|f| (f.name, f.port))
+        };
+        let config = root.join("next.config.js");
+        std::fs::write(&config, "port: 4444").unwrap();
+        assert_eq!(port(&root), Some(("Next.js", 4444)));
+        std::fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(s.0.join("outside.js"), &config).unwrap();
+        assert_eq!(port(&root), Some(("Next.js", 3000)));
+        std::fs::remove_file(&config).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&config).status();
+        assert!(made.is_ok_and(|st| st.success()), "mkfifo is needed");
+        assert_eq!(port(&root), Some(("Next.js", 3000)));
+    }
 
     #[test]
     fn extensions() {

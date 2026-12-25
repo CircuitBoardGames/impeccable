@@ -15,9 +15,16 @@ pub fn artifact_path(root: &Path, state: &Value) -> Option<PathBuf> {
     absolute.starts_with(&root).then_some(absolute)
 }
 
+/// The bytes of a file that the state names. A checkout can commit the state and links, and a Stop hook asks for the report
+/// unasked: a read of `/dev/zero` never ends (impeccable#79). The limit is that of `input_hash`, as an asset can be large.
+fn bound_bytes(path: &Path) -> Option<Vec<u8>> {
+    if !std::fs::metadata(path).ok()?.is_file() { return None; }
+    impeccable_common::scan_path::read_at_most(path, 256 * 1024 * 1024).ok()
+}
+
 pub fn artifact_hash(root: &Path, state: &Value) -> Option<String> {
     let path = artifact_path(root, state)?;
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = bound_bytes(&path)?;
     Some(format!("{:x}", Sha256::digest(bytes)))
 }
 
@@ -66,7 +73,7 @@ pub fn changed_capture_inputs(root: &Path, state: &Value) -> Option<Vec<String>>
         if relative.is_empty() || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
             return None;
         }
-        let current = std::fs::read(root.join(path)).ok().map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        let current = bound_bytes(&root.join(path)).map(|bytes| format!("{:x}", Sha256::digest(bytes)));
         if current.as_deref() != Some(recorded) {
             changed.push(relative.to_string());
         }
@@ -88,7 +95,7 @@ pub fn bound_fingerprint(root: &Path, state: &Value) -> Option<String> {
             hasher.update([0]);
             hasher.update(relative.as_bytes());
             if !relative.is_empty() && path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-                if let Ok(bytes) = std::fs::read(root.join(path)) { hasher.update(Sha256::digest(bytes)); }
+                if let Some(bytes) = bound_bytes(&root.join(path)) { hasher.update(Sha256::digest(bytes)); }
             }
         }
     }
@@ -177,5 +184,24 @@ mod tests {
             let state = json!({"sessionId":"owner","artifact":"missing.html"});
             assert_eq!(report(Path::new("."), Some(&state), session)["canContinue"], false);
         }
+    }
+
+    /// impeccable#79: a checkout can commit a state, and a link where an input of the capture is. It counts as changed; read, it never ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_bound_input_that_is_no_regular_file_is_not_read() {
+        let root = std::env::temp_dir().join(format!("impeccable-bound-input-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.html"), "<p>x</p>").unwrap();
+        std::fs::write(root.join("a.css"), "p{}").unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("b.css")).unwrap();
+        let state = json!({ "artifact": "index.html", "finish": { "captureInputs": [
+            { "path": "a.css", "sha256": format!("{:x}", Sha256::digest("p{}")) },
+            { "path": "b.css", "sha256": "0" },
+        ] } });
+        assert_eq!(changed_capture_inputs(&root, &state), Some(vec!["b.css".to_string()]));
+        assert!(bound_fingerprint(&root, &state).is_some());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

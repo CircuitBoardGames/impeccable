@@ -6,9 +6,11 @@
 use crate::manifests::RootsManifest;
 use crate::paths::live_dir;
 use crate::preflight::{build_generation_preflight, compact_error};
-use crate::session::{SessionStore, GENERATION_FENCED_SESSION_PHASES};
+use crate::session::{pending_event_refused, SessionStore, GENERATION_FENCED_SESSION_PHASES};
+use crate::source_search::source_search_leaves;
 use crate::util::{iso_now, jsp, now_ms, Env};
 use crate::vocabulary::VARIANT_PROGRESS_CHECKPOINT_REASONS;
+use crate::wrap_common::{INSIDE_PROJECT_FLAG, SOURCE_OUTSIDE_EXIT};
 use impeccable_context::target_args::TargetOptions;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -27,6 +29,8 @@ pub struct PendingEntry {
     pub event: Map<String, Value>,
     pub lease_until: i64,
     pub seq: i64,
+    /// Read back from a journal, not received from the browser.
+    pub restored: bool,
 }
 
 pub struct ParkedPoll {
@@ -84,27 +88,43 @@ pub struct AgentTargetPending {
     pub resolve_grace_until: Option<i64>,
 }
 
-/// One pre-apply file snapshot entry (`{ exists, content }`).
+/// One pre-apply file snapshot entry (`{ exists, content }`). No content: the file could not be read.
 #[derive(Clone, Debug)]
 pub struct FileSnapshot {
     pub exists: bool,
-    pub content: String,
+    pub content: Option<Vec<u8>>,
 }
 
 pub struct ApplyDeferred {
     pub tx: Sender<Result<Value, String>>,
     pub event: Map<String, Value>,
     pub batch: Value,
+    pub ops: Vec<Value>,
     pub page_url: Value,
     pub rollback_snapshot: Vec<(String, FileSnapshot)>,
     pub cwd: String,
+    /// The id of the transaction of the apply that it is a part of.
+    pub transaction: Option<String>,
     pub timer_gen: u64,
 }
 
 pub struct TimedOutApply {
     pub batch: Value,
+    /// The edits of the whole apply. The batch of an event can have some of them only.
+    pub ops: Vec<Value>,
     pub rollback_snapshot: Vec<(String, FileSnapshot)>,
     pub cwd: String,
+    pub transaction: Option<String>,
+}
+
+pub struct RunningApply {
+    pub transaction: String,
+    /// None for all pages.
+    pub page_url: Option<String>,
+    /// The user discarded its edits.
+    pub stopped: bool,
+    /// The files that its chat agent said it changed, chunk by chunk.
+    pub named: Vec<Value>,
 }
 
 pub struct ServerState {
@@ -150,6 +170,10 @@ pub struct ServerState {
     pub hide_live_bar: bool,
     pub last_poll_at: i64,
     pub timed_out_apply_ids: Vec<(String, TimedOutApply)>,
+    /// The transactions of applies that the user discarded on the way, where that gave every file back: no more events for them.
+    pub discarded_applies: Vec<String>,
+    /// The applies that run now, for a discard that does not give every file back (impeccable#132).
+    pub running_applies: Vec<RunningApply>,
     pub next_poll_id: u64,
     pub next_client_id: u64,
     pub next_apply_timer_gen: u64,
@@ -299,6 +323,7 @@ impl ServerState {
             event,
             lease_until: 0,
             seq,
+            restored: false,
         });
         self.flush_pending_polls();
     }
@@ -306,8 +331,17 @@ impl ServerState {
     /// JS: restorePendingEventsFromStore()
     pub fn restore_pending_events_from_store(&mut self) {
         for snapshot in self.store.list_active_sessions() {
+            if pending_event_refused(&snapshot) {
+                self.log_err(&format!(
+                    "[impeccable] session {}: its pending event is refused, not requeued; see live-resume\n",
+                    ev_str(&snapshot, "id").unwrap_or("")
+                ));
+            }
             if let Some(Value::Object(pe)) = snapshot.get("pendingEvent") {
                 self.enqueue_event(pe.clone());
+                if let Some(entry) = self.pending_events.last_mut() {
+                    entry.restored = true;
+                }
             }
         }
     }
@@ -553,8 +587,13 @@ impl ServerState {
         }
         let v = Value::Object(entry);
         self.manual_edit_activity = Some(v.clone());
-        if self.debug_manual_edit_events {
-            let file = jsp::join(&[&live_dir(&self.cwd, &self.env), "manual-edit-events.jsonl"]);
+        let file = jsp::join(&[&live_dir(&self.cwd, &self.env), "manual-edit-events.jsonl"]);
+        // impeccable#116: not through a committed link.
+        let ours = || {
+            (crate::session::nothing_at(&file) || crate::session::regular_file(&file))
+                && crate::roots::linked_state(&self.cwd, &self.env).is_none()
+        };
+        if self.debug_manual_edit_events && ours() {
             if let Some(parent) = std::path::Path::new(&file).parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -648,6 +687,23 @@ impl ServerState {
             .list_active_sessions()
             .iter()
             .map(summarize_active_session_for_client)
+            .collect()
+    }
+
+    /// impeccable#91: an `error` for each session whose pending event the store refused, as an agent's error reply sends
+    /// one: the overlay ends the session it restored from its own cache, which would wait for ever.
+    pub fn refused_session_errors(&self) -> Vec<Value> {
+        self.store
+            .list_active_sessions()
+            .iter()
+            .filter(|s| pending_event_refused(s))
+            .map(|s| {
+                json!({
+                    "type": "error",
+                    "id": s.get("id"),
+                    "message": "This session could not be restored after a restart; pick the element again.",
+                })
+            })
             .collect()
     }
 
@@ -1448,15 +1504,51 @@ fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<S
         return;
     }
     let id = ev_str(event, "id").unwrap_or("").to_string();
-    let (cwd, env, cached) = {
+    let (cwd, env, cached, restored) = {
         let mut st = lock(shared);
+        let restored = st
+            .pending_events
+            .iter()
+            .any(|e| e.seq == seq && e.restored);
         st.record_agent_phase(&id, "picked_up", &[]);
         st.record_agent_phase(&id, "scaffolding", &[]);
         let sig = crate::preflight::target_signature(event);
         let cached = st.source_resolution_cache.get(&sig).cloned();
-        (st.cwd.clone(), st.env.clone(), cached)
+        (st.cwd.clone(), st.env.clone(), cached, restored)
     };
-    let result = run_generation_preflight(event, &cwd, &env, cached.as_deref());
+    if restored {
+        // The commands printed for it carry `--inside-project`.
+        event.insert("restored".into(), json!(true));
+    }
+    let mut result = run_generation_preflight(event, &cwd, &env, cached.as_deref(), restored);
+    if let (true, PreflightOutcome::Err { error, .. }) = (restored, &mut result) {
+        *error = crate::preflight::error_code(error).to_string();
+    }
+    // impeccable#91: the search follows a committed `src -> ../elsewhere`, and a journal picks what it looks for.
+    // The user's own click may lead there; a journal may not. A search that did not finish may have been there, and the
+    // fallback would have the agent search again, without a limit.
+    let refused = match &result {
+        PreflightOutcome::Err { failure, .. } if restored => match failure {
+            PreflightFailure::SourceOutside => Some("is outside the app root, or in .git"),
+            PreflightFailure::Unfinished => source_search_leaves(&cwd)
+                .then_some("was not found in time, and the search follows a link out of the app root"),
+            PreflightFailure::Other => None,
+        },
+        _ => None,
+    };
+    if let Some(error) = refused {
+        event.insert("scaffoldRefused".into(), json!(true));
+        result = PreflightOutcome::Err {
+            signature: crate::preflight::target_signature(event),
+            duration_ms: match &result {
+                PreflightOutcome::Skipped => 0.0,
+                PreflightOutcome::Ok { duration_ms, .. }
+                | PreflightOutcome::Err { duration_ms, .. } => *duration_ms,
+            },
+            error: format!("the source of this session, restored after a restart, {}", error),
+            failure: PreflightFailure::Other,
+        };
+    }
     let mut st = lock(shared);
     match &result {
         PreflightOutcome::Skipped => {}
@@ -1465,7 +1557,11 @@ fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<S
             resolved_source,
             ..
         } => {
-            if let Some(src) = resolved_source {
+            // One the search reached through a link out of the project is searched for again: as `--file` it is refused.
+            if let Some(src) = resolved_source
+                .as_ref()
+                .filter(|src| !crate::svelte_component::file_leaves_project(src, &cwd))
+            {
                 st.source_resolution_cache
                     .insert(signature.clone(), src.clone());
             }
@@ -1507,7 +1603,10 @@ fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<S
     if let Some(entry) = st.pending_events.iter_mut().find(|e| e.seq == seq) {
         entry.event = event.clone();
     }
-    let _ = st.store.append_event(&Value::Object(event.clone()));
+    // A session delivered before a restart keeps the progress in its journal: a second `generate` would reset it.
+    if !truthy(event.get("generationReadyAt")) {
+        let _ = st.store.append_event(&Value::Object(event.clone()));
+    }
     st.record_agent_phase(
         &id,
         if ok {
@@ -1531,7 +1630,16 @@ pub enum PreflightOutcome {
         signature: String,
         duration_ms: f64,
         error: String,
+        failure: PreflightFailure,
     },
+}
+
+/// What a restored event is refused for (impeccable#91), said where it happens and not read from the error's text.
+pub enum PreflightFailure {
+    SourceOutside,
+    /// Killed, at the time limit or by something else.
+    Unfinished,
+    Other,
 }
 
 /// JS: runGenerationPreflight(event, { cwd, scriptsDir }): spawns this binary's
@@ -1541,6 +1649,7 @@ pub fn run_generation_preflight(
     cwd: &str,
     env: &Env,
     cached_file: Option<&str>,
+    inside_project: bool,
 ) -> PreflightOutcome {
     let Some(cmd) = build_generation_preflight(event, cached_file) else {
         return PreflightOutcome::Skipped;
@@ -1552,6 +1661,7 @@ pub fn run_generation_preflight(
     let mut child = match std::process::Command::new(&exe)
         .arg(cmd.verb)
         .args(&cmd.args)
+        .args(inside_project.then_some(INSIDE_PROJECT_FLAG))
         .current_dir(cwd)
         .env_clear()
         .envs(env)
@@ -1566,6 +1676,7 @@ pub fn run_generation_preflight(
                 signature: cmd.signature,
                 duration_ms: elapsed_ms(started),
                 error: compact_error("", Some(&e.to_string())),
+                failure: PreflightFailure::Other,
             };
         }
     };
@@ -1617,6 +1728,11 @@ pub fn run_generation_preflight(
         // JS: execFile rejects with `Command failed: <cmd> <args>` (plus the
         // stderr, which compactError prefers when non-empty).
         let _ = timed_out;
+        let failure = match status.and_then(|s| s.code()) {
+            None => PreflightFailure::Unfinished,
+            Some(SOURCE_OUTSIDE_EXIT) => PreflightFailure::SourceOutside,
+            _ => PreflightFailure::Other,
+        };
         let message = format!(
             "Command failed: {} {} {}",
             exe,
@@ -1627,19 +1743,20 @@ pub fn run_generation_preflight(
             signature: cmd.signature,
             duration_ms,
             error: compact_error(&stderr, Some(&message)),
+            failure,
         };
     }
     let line = stdout
         .trim()
         .split('\n')
-        .filter(|l| !l.is_empty())
-        .last()
+        .rfind(|l| !l.is_empty())
         .map(String::from);
     let Some(line) = line else {
         return PreflightOutcome::Err {
             signature: cmd.signature,
             duration_ms,
             error: compact_error("", Some("preflight returned no scaffold metadata")),
+            failure: PreflightFailure::Other,
         };
     };
     let scaffold: Value = match serde_json::from_str(&line) {
@@ -1651,6 +1768,7 @@ pub fn run_generation_preflight(
                 signature: cmd.signature,
                 duration_ms,
                 error: compact_error("", Some(&msg)),
+                failure: PreflightFailure::Other,
             };
         }
     };
@@ -1719,11 +1837,16 @@ pub fn resolve_project_context(
 }
 
 /// JS: live-server.mjs#stripPollerOwnedEventFields (#488) — `_instructions`,
-/// `_completionAck`, and `_acceptResult` are owned by the poller: a
+/// `_completionAck`, `_acceptResult`, and `_replyAck` are owned by the poller: a
 /// page-supplied value must never suppress or impersonate the locally
 /// generated next step.
 pub fn strip_poller_owned_event_fields(event: &mut Map<String, Value>) {
-    for key in ["_instructions", "_completionAck", "_acceptResult"] {
+    for key in [
+        "_instructions",
+        "_completionAck",
+        "_acceptResult",
+        "_replyAck",
+    ] {
         event.remove(key);
     }
 }

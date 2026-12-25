@@ -331,6 +331,8 @@ fn is_circle(opts: &BorderOpts) -> bool {
 }
 
 /// JS: checks.mjs#checkBorders
+// `i` indexes SIDE_NAMES and the widths/colors sides together.
+#[allow(clippy::needless_range_loop)]
 pub fn check_borders(
     tag: &str,
     widths: &Sides<f64>,
@@ -954,6 +956,8 @@ pub fn is_declared_purple(c: &Rgba) -> bool {
 const PURPLE_LARGE_TEXT_MIN_SATURATION: f64 = 0.3;
 
 /// JS: checks.mjs#checkColors
+// The `is_some()` check sits in a compound condition; an if-let would split the chain.
+#[allow(clippy::unnecessary_unwrap)]
 pub fn check_colors(opts: &ColorOpts) -> Vec<RuleHit> {
     let tag = opts.tag.as_str();
     let bg_image = opts.bg_image.as_deref().unwrap_or("");
@@ -1514,7 +1518,7 @@ fn contrast_findings(opts: &ColorOpts, text_color: &Rgba) -> Vec<RuleHit> {
     if ratio < threshold {
         let is_alpha_fallback_fp = !opts.detector_is_browser
             && opts.effective_bg.is_none()
-            && text_color.a.map_or(false, |a| a < 1.0);
+            && text_color.a.is_some_and(|a| a < 1.0);
         if !is_alpha_fallback_fp {
             let ratio_label = crate::color::ratio_label(ratio, threshold);
             let source = opts
@@ -1610,7 +1614,7 @@ pub fn check_placeholder_colors(
         opts
     };
     let mut flat: Option<ColorOpts> = None;
-    if text_color.a.map_or(false, |a| a < 1.0) {
+    if text_color.a.is_some_and(|a| a < 1.0) {
         if let Some(bg) = opts.effective_bg {
             text_color = composite_color_over(&text_color, &bg);
         } else if let Some(stops) = opts.effective_bg_stops.as_ref().filter(|s| !s.is_empty()) {
@@ -1647,7 +1651,7 @@ pub fn check_hover_contrast(opts: &HoverContrastOpts) -> Vec<RuleHit> {
     {
         return Vec::new();
     }
-    if set_has(SAFE_TAGS, &opts.tag) && !opts.own_bg_alpha.map_or(false, |a| a > 0.5) {
+    if set_has(SAFE_TAGS, &opts.tag) && !opts.own_bg_alpha.is_some_and(|a| a > 0.5) {
         return Vec::new();
     }
     let text_color = opts.text_color.unwrap();
@@ -1705,10 +1709,10 @@ pub fn check_icon_tile(opts: &IconTileOpts) -> Vec<RuleHit> {
     }
     let w = opts.sibling_width;
     let h = opts.sibling_height;
-    if !(w >= 32.0 && w <= 128.0) {
+    if !(32.0..=128.0).contains(&w) {
         return Vec::new();
     }
-    if !(h >= 32.0 && h <= 128.0) {
+    if !(32.0..=128.0).contains(&h) {
         return Vec::new();
     }
     let ratio = w / h;
@@ -1723,7 +1727,7 @@ pub fn check_icon_tile(opts: &IconTileOpts) -> Vec<RuleHit> {
         || opts
             .sibling_bg_image
             .as_deref()
-            .map_or(false, |s| !s.is_empty() && s != "none");
+            .is_some_and(|s| !s.is_empty() && s != "none");
     let border_visible = opts.sibling_border_width > 0.0;
     if !bg_visible && !border_visible {
         return Vec::new();
@@ -1946,6 +1950,8 @@ pub fn resolve_hero_heading_size_px(value: Option<&str>) -> f64 {
 }
 
 /// JS: checks.mjs#checkHeroEyebrow
+// `!(a >= b)` is deliberately true for NaN (JS comparison semantics); `<` would flip it.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn check_hero_eyebrow(opts: &HeroEyebrowOpts) -> Vec<RuleHit> {
     if opts.heading_tag != "h1" {
         return Vec::new();
@@ -1965,7 +1971,7 @@ pub fn check_hero_eyebrow(opts: &HeroEyebrowOpts) -> Vec<RuleHit> {
     }
     let text = js::trim(opts.sibling_text.as_deref().unwrap_or(""));
     let text_len = utf16_length(text);
-    if text_len < 2 || text_len > 60 {
+    if !(2..=60).contains(&text_len) {
         return Vec::new();
     }
     if !(opts.sibling_font_size > 0.0 && opts.sibling_font_size <= 14.0) {

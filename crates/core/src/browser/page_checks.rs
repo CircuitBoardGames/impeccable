@@ -3016,7 +3016,7 @@ pub fn check_cream_palette(dom: &dyn Dom) -> Vec<RuleHit> {
     let html = dom.document_element();
 
     let mut bg = super::background::read_own_background_color(dom, body);
-    if bg.is_none() || bg.map_or(false, |c| c.a == Some(0.0)) {
+    if bg.is_none() || bg.is_some_and(|c| c.a == Some(0.0)) {
         if let Some(h) = html {
             bg = super::background::read_own_background_color(dom, h);
         }
@@ -3534,19 +3534,33 @@ pub fn measure_hidden_text_dom(dom: &dyn Dom) -> HiddenTextMeasure {
         sliders: &mut std::collections::HashMap<ElId, bool>,
         el: Option<ElId>,
     ) -> HiddenState {
-        let Some(el) = el else { return HiddenState::Visible };
-        if Some(el) == root {
-            return HiddenState::Visible;
-        }
-        if let Some(s) = cache.get(&el) {
-            return *s;
-        }
-        let tag = tag_lower(dom, el);
-        let state = if HIDDEN_TEXT_EXCLUDE_TAGS.contains(&tag.as_str()) {
-            HiddenState::Excluded
-        } else {
-            let parent_state = state_of(dom, root, cache, closed_ids, style_text, sliders, dom.parent(el));
-            if parent_state == HiddenState::Excluded {
+        // Up the ancestors to the first with a known state, then back down:
+        // a loop, as a tree can be deeper than the call stack. The reads
+        // happen in the order the recursive form made them (tags going up,
+        // styles coming down).
+        let mut pending: Vec<ElId> = Vec::new();
+        let mut cur = el;
+        let mut state = loop {
+            let Some(c) = cur else {
+                break HiddenState::Visible;
+            };
+            if Some(c) == root {
+                break HiddenState::Visible;
+            }
+            if let Some(s) = cache.get(&c) {
+                break *s;
+            }
+            let tag = tag_lower(dom, c);
+            if HIDDEN_TEXT_EXCLUDE_TAGS.contains(&tag.as_str()) {
+                cache.insert(c, HiddenState::Excluded);
+                break HiddenState::Excluded;
+            }
+            pending.push(c);
+            cur = dom.parent(c);
+        };
+        while let Some(el) = pending.pop() {
+            let parent_state = state;
+            state = if parent_state == HiddenState::Excluded {
                 HiddenState::Excluded
             } else {
                 let display = dom.style(el, "display");
@@ -3600,9 +3614,9 @@ pub fn measure_hidden_text_dom(dom: &dyn Dom) -> HiddenTextMeasure {
                 } else {
                     HiddenState::Visible
                 }
-            }
-        };
-        cache.insert(el, state);
+            };
+            cache.insert(el, state);
+        }
         state
     }
 
@@ -3894,7 +3908,7 @@ pub fn check_edge_flush_cards_dom(dom: &dyn Dom) -> Vec<ElFinding> {
                 continue;
             }
             let bg = parse_any_color(Some(&dom.style(card, "backgroundColor")));
-            let has_bg = bg.map_or(false, |c| c.alpha_or_one() > 0.5);
+            let has_bg = bg.is_some_and(|c| c.alpha_or_one() > 0.5);
             let border_sides = ["Top", "Right", "Bottom", "Left"]
                 .iter()
                 .filter(|s| style_px(dom, card, &format!("border{s}Width")) > 0.0)

@@ -8,6 +8,39 @@ pub const MOUNT_URL_MAX_LENGTH: usize = 2000;
 pub const MOUNT_ERROR_MAX_LENGTH: usize = 1000;
 const FORBIDDEN_MANUAL_EDIT_TEXT_CHARS: [char; 4] = ['<', '{', '}', '`'];
 
+/// The knobs of a variant are numbers, switches and short words. An accept writes them into the source, in a comment and in the
+/// styles, so none may hold what ends one of these, or what makes the parser of the styles, or a template language, read on past it
+/// (impeccable#42).
+pub fn param_values_fault(values: &Value) -> Option<&'static str> {
+    let Value::Object(values) = values else {
+        return Some("must be an object");
+    };
+    let plain = |text: &str| {
+        let mut open = 0;
+        let closed = text.chars().all(|c| {
+            open += i32::from(c == '(') - i32::from(c == ')');
+            open >= 0
+        });
+        closed
+            && open == 0
+            && text.chars().count() <= 200
+            && !text.contains(['<', '>', '{', '}', '[', ']', ';', '"', '\'', '`', '\\', '@'])
+            && !["*/", "/*", "//"].iter().any(|mark| text.contains(mark))
+            // Beside it, the variant's own styles can hold the other half of such a mark.
+            && !text.starts_with(['/', '*'])
+            && !text.ends_with(['/', '*'])
+            && !text.to_ascii_lowercase().contains("url(")
+            && !text.contains(char::is_control)
+    };
+    let fits = |value: &Value| match value {
+        Value::String(text) => plain(text),
+        Value::Array(_) | Value::Object(_) => false,
+        _ => true,
+    };
+    let all = values.iter().all(|(id, value)| plain(id) && fits(value));
+    (!all).then_some("can hold only numbers, booleans and short CSS values without < > { } [ ] ; @ \\ quotes, url(), comments, an open bracket, or a / or * at an end")
+}
+
 fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
@@ -23,7 +56,7 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-fn is_valid_id(v: Option<&Value>) -> bool {
+pub(crate) fn is_valid_id(v: Option<&Value>) -> bool {
     match v {
         Some(Value::String(s)) => {
             s.len() == 8 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -122,6 +155,12 @@ pub fn can_create_insert(
 }
 
 fn validate_insert_generate(msg: &Map<String, Value>) -> Option<String> {
+    // The browser sends no action here, and the instructions name a reference file by it (impeccable#91).
+    if truthy(msg.get("action"))
+        && !matches!(msg.get("action"), Some(Value::String(a)) if VISUAL_ACTIONS.contains(&a.as_str()))
+    {
+        return Some("generate: invalid action".into());
+    }
     let insert = match msg.get("insert") {
         Some(Value::Object(o)) => o,
         _ => return Some("generate: insert mode requires insert object".into()),
@@ -335,8 +374,8 @@ pub fn validate_event(msg: &Value) -> Option<String> {
                 return Some("accept: missing or malformed variantId".into());
             }
             if let Some(pv) = obj.get("paramValues") {
-                if !matches!(pv, Value::Object(_)) {
-                    return Some("accept: paramValues must be an object".into());
+                if let Some(fault) = param_values_fault(pv) {
+                    return Some(format!("accept: paramValues {fault}"));
                 }
             }
             None
@@ -439,4 +478,24 @@ pub fn validate_event(msg: &Value) -> Option<String> {
 /// && !Array.isArray(x)` check.
 pub fn is_object(v: Option<&Value>) -> bool {
     is_plain_object(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_knob_holds_nothing_that_ends_a_comment_or_a_style() {
+        for good in [json!({}), json!({ "lead": 1.8, "italic": false, "none": null, "density": "snug", "ease": "cubic-bezier(.2, 0, 0, 1)", "hue": "#fff", "ratio": "16/9", "size": "calc(100% - 2 * 1rem)" })] {
+            assert_eq!(param_values_fault(&good), None, "{good}");
+        }
+        for text in ["a--><script>x</script>", "a*/b", "a*/}", "a/*b", "red}", "{x", "red;top:0", "</style", "a\nb", "calc(1", "a)(", "a//b", "url(a)", "\"a", "it's", "`", "a\\", "[a", "a]", "@php", "url(//host/x)", "URL(a)", "1px/", "/1", "2*", "*2", "a".repeat(201).as_str()] {
+            assert!(param_values_fault(&json!({ "x": text })).is_some(), "{text}");
+            assert!(param_values_fault(&json!({ text: 1 })).is_some(), "{text} as a name");
+        }
+        for other in [json!({ "x": ["-->"] }), json!({ "x": { "y": "-->" } }), json!([]), json!("x")] {
+            assert!(param_values_fault(&other).is_some(), "{other}");
+        }
+    }
 }

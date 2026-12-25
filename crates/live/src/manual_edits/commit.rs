@@ -4,19 +4,18 @@
 
 use crate::copy_edit_agent::{run_copy_edit_batch_agent, run_copy_edit_post_apply_checks};
 use crate::event_validation::truthy;
-use crate::manual_edits::buffer::{
-    count_by_page_value, read_buffer, read_buffer_strict, write_buffer, Buffer,
-};
+use crate::manual_edits::buffer::{count_by_page_value, read_buffer_strict, update_buffer};
 use crate::manual_edits::evidence::{
     arr, build_manual_edit_evidence_value, collapse_ws, count_ops, ins, js_string_or_empty,
     utf16_len,
 };
+use crate::manual_edits::apply::{is_a_discard, DISCARDED, DISCARD_INCOMPLETE};
 use crate::manual_edits::is_generated_file;
 use crate::util::{exists, jsp, Env};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
-const ROLLBACK_EXTENSIONS: [&str; 23] = [
+pub(crate) const ROLLBACK_EXTENSIONS: [&str; 23] = [
     ".astro", ".cjs", ".css", ".eex", ".ex", ".heex", ".htm", ".html", ".js", ".json", ".jsx",
     ".md", ".mdx", ".mjs", ".scss", ".svelte", ".svg", ".ts", ".tsx", ".txt", ".vue", ".yaml",
     ".yml",
@@ -49,12 +48,20 @@ pub struct CommitOptions<'a> {
     pub provider: Option<&'a str>,
     pub timeout_ms: Option<f64>,
     /// chat provider callback: (batch, repair) -> raw result value.
+    // A callback signature spelled out where it is used; an alias would hide it.
+    #[allow(clippy::type_complexity)]
     pub apply_batch_to_source:
         Option<&'a mut dyn FnMut(&Value, Option<&Value>) -> Result<Value, String>>,
     pub chat_available: Option<&'a dyn Fn() -> bool>,
     pub repair_only: bool,
     pub transaction_id: Option<&'a str>,
     pub batch: Option<&'a Value>,
+    /// Whether the user discarded the edits on the way: `DISCARDED` if that gave every file back, `DISCARD_INCOMPLETE` if not.
+    pub stop: Option<&'a dyn Fn() -> Option<&'static str>>,
+    /// The transaction of this apply. It has the files as they were, also for a repair that began when they were half applied.
+    pub transaction: Option<&'a Value>,
+    /// Called before the files are given back. A late answer that comes after it must find what they were before the apply.
+    pub on_undo: Option<&'a dyn Fn()>,
 }
 
 /// JS: commitManualEdits(opts). `Err(message)` models a thrown error.
@@ -78,6 +85,8 @@ pub fn commit_manual_edits_value(opts: CommitOptions, page_url: Value) -> Result
         timeout_ms: opts.timeout_ms,
         apply_batch_to_source: opts.apply_batch_to_source,
         chat_available: opts.chat_available,
+        stop: opts.stop,
+        named: Vec::new(),
     };
     let transaction_id = opts.transaction_id.map(String::from);
     run_commit(
@@ -88,6 +97,8 @@ pub fn commit_manual_edits_value(opts: CommitOptions, page_url: Value) -> Result
         opts.repair_only,
         transaction_id.as_deref(),
         opts.batch,
+        opts.transaction,
+        opts.on_undo.unwrap_or(&|| ()),
     )
 }
 
@@ -96,19 +107,58 @@ struct Agent<'a> {
     env: Env,
     provider: Option<String>,
     timeout_ms: Option<f64>,
+    // A callback signature spelled out where it is used; an alias would hide it.
+    #[allow(clippy::type_complexity)]
     apply_batch_to_source:
         Option<&'a mut dyn FnMut(&Value, Option<&Value>) -> Result<Value, String>>,
     chat_available: Option<&'a dyn Fn() -> bool>,
+    stop: Option<&'a dyn Fn() -> Option<&'static str>>,
+    /// The files that it said it changed.
+    named: Vec<Value>,
 }
 
 impl Agent<'_> {
+    fn discarded(&self) -> Option<&'static str> {
+        self.stop.and_then(|asked| asked())
+    }
+
+    /// An error that `is_a_discard` is the end of the apply.
     fn run(&mut self, batch: &Value) -> Result<Value, String> {
-        let cb = match self.apply_batch_to_source.as_mut() {
-            Some(f) => {
-                Some(&mut **f as &mut dyn FnMut(&Value, Option<&Value>) -> Result<Value, String>)
-            }
-            None => None,
-        };
+        if let Some(why) = self.discarded() {
+            return Err(why.to_string());
+        }
+        let is_chat = self.apply_batch_to_source.is_some();
+        let result = self.run_once(batch);
+        if let Ok(result) = &result {
+            self.named.extend(arr(result.get("files")));
+        }
+        match self.discarded() {
+            // A process can have written after the discard gave the files back, up to its end.
+            Some(why) => Err(if is_chat { why } else { DISCARD_INCOMPLETE }.to_string()),
+            None => result,
+        }
+    }
+
+    /// Takes the applied edits off the list, unless they were discarded. That is asked after it too: a discard that came first has
+    /// given the files back, and one that comes later finds nothing on the list.
+    fn finish(&self, applied_entry_ids: &[Value], warnings: &mut Vec<Value>) -> Result<usize, String> {
+        if let Some(why) = self.discarded() {
+            return Err(why.to_string());
+        }
+        let cleared = clear_applied_entries(&self.cwd, &self.env, applied_entry_ids);
+        if let Some(why) = self.discarded() {
+            return Err(why.to_string());
+        }
+        Ok(cleared.unwrap_or_else(|e| {
+            // First, as the page is given only some of them.
+            warnings.insert(0, still_staged(e));
+            0
+        }))
+    }
+
+    fn run_once(&mut self, batch: &Value) -> Result<Value, String> {
+        let stop = self.stop;
+        let cb = self.apply_batch_to_source.as_mut().map(|f| &mut **f as &mut dyn FnMut(&Value, Option<&Value>) -> Result<Value, String>);
         run_copy_edit_batch_agent(
             batch,
             &self.cwd,
@@ -117,6 +167,7 @@ impl Agent<'_> {
             self.timeout_ms,
             cb,
             self.chat_available,
+            stop.is_some().then_some(&|| stop.is_some_and(|asked| asked().is_some())),
         )
     }
 }
@@ -327,7 +378,7 @@ fn repair_attempt_limit(env: &Env) -> f64 {
     if !value.is_finite() {
         return DEFAULT_REPAIR_ATTEMPTS;
     }
-    value.trunc().min(10.0).max(1.0)
+    value.trunc().clamp(1.0, 10.0)
 }
 
 fn slice_map<F: Fn(&Value) -> Value>(items: &[Value], limit: usize, f: F) -> Vec<Value> {
@@ -453,10 +504,31 @@ fn normalize_project_source_path(
     if require_exists && !exists(&absolute) {
         return None;
     }
+    // impeccable#103: with its links followed too.
+    if !crate::source_search::may_name(&file, cwd) {
+        return None;
+    }
     if is_generated_file(&absolute, cwd) {
         return None;
     }
     Some(relative)
+}
+
+/// The same for a file to roll back. One that `snapshot` holds was not generated when the apply began: a copy edit to
+/// "Do not edit" makes it read like one.
+fn path_to_roll_back(cwd: &str, snapshot: &Map<String, Value>, file: &Value) -> Option<String> {
+    normalize_rollback_path(cwd, file).or_else(|| {
+        let name = file.as_str().filter(|f| !f.is_empty())?;
+        let relative = jsp::relative("/", cwd, &jsp::resolve(cwd, &[name]));
+        (snapshot.contains_key(&relative) && crate::source_search::may_name(name, cwd)).then_some(relative)
+    })
+}
+
+/// `scope`, and what was in it before the agent wrote.
+fn with_base_scope(mut scope: Vec<String>, base: &[String]) -> Vec<String> {
+    let gone: Vec<String> = base.iter().filter(|f| !scope.contains(f)).cloned().collect();
+    scope.extend(gone);
+    scope
 }
 
 fn normalize_relative_file(cwd: &str, file: Option<&Value>) -> Option<String> {
@@ -1182,23 +1254,32 @@ fn verification_failures_for_entries(
 }
 
 /// JS: clearAppliedEntries(cwd, appliedEntryIds)
-fn clear_applied_entries(cwd: &str, env: &Env, applied_entry_ids: &[Value]) -> usize {
+fn clear_applied_entries(cwd: &str, env: &Env, applied_entry_ids: &[Value]) -> Result<usize, String> {
     let ids: HashSet<String> = applied_entry_ids.iter().map(|v| key_of(Some(v))).collect();
     if ids.is_empty() {
-        return 0;
+        return Ok(0);
     }
-    let buffer = read_buffer(cwd, env);
-    let mut cleared = 0usize;
-    let mut kept = Vec::new();
-    for entry in buffer.entries {
-        if ids.contains(&key_of(entry.get("id"))) {
-            cleared += arr(entry.get("ops")).len();
-        } else {
-            kept.push(entry);
-        }
-    }
-    let _ = write_buffer(cwd, env, &Buffer { entries: kept });
-    cleared
+    // Under the buffer lock, from a fresh read: the commit gave up its
+    // turnstile turn before the agent ran, so stashes landed meanwhile and
+    // one may be landing now. A buffer that does not read is left as it is
+    // (nothing cleared) rather than written back empty.
+    update_buffer(cwd, env, |entries| {
+        let mut cleared = 0usize;
+        entries.retain(|entry| {
+            let applied = ids.contains(&key_of(entry.get("id")));
+            if applied {
+                cleared += arr(entry.get("ops")).len();
+            }
+            !applied
+        });
+        cleared
+    })
+}
+
+/// The edits are in the source and still staged: whoever applies again must be told (impeccable#65).
+fn still_staged(message: String) -> Value {
+    // The page shows the first 300 characters.
+    json!({ "reason": "applied_edits_still_staged", "message": format!("The edits are in the source and still on the list. Discard them before the next Apply. If the page cannot, `impeccable live-discard-manual-edits` empties the list of all pages. The cause: {message}") })
 }
 
 /// JS: snapshotRollbackFiles(cwd, files)
@@ -1215,10 +1296,9 @@ fn snapshot_rollback_files(cwd: &str, files: Option<&[String]>) -> Map<String, V
         let absolute = jsp::resolve(cwd, &[&relative_file]);
         match std::fs::read(&absolute) {
             Ok(b) => {
-                snapshot.insert(
-                    relative_file,
-                    json!({ "existed": true, "content": String::from_utf8_lossy(&b) }),
-                );
+                let mut before = super::content_to_keep(&b);
+                before.insert("existed".into(), json!(true));
+                snapshot.insert(relative_file, Value::Object(before));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 snapshot.insert(relative_file, json!({ "existed": false }));
@@ -1307,7 +1387,7 @@ fn changed_files_since_snapshot(
     let scoped_files: Option<Vec<String>> = match scope_files {
         Some(f) if !f.is_empty() => Some(
             f.iter()
-                .filter_map(|file| normalize_rollback_path(cwd, &json!(file)))
+                .filter_map(|file| path_to_roll_back(cwd, snapshot, &json!(file)))
                 .collect(),
         ),
         _ => None,
@@ -1341,8 +1421,7 @@ fn changed_files_since_snapshot(
         let Ok(bytes) = std::fs::read(&absolute) else {
             continue;
         };
-        let content = String::from_utf8_lossy(&bytes).into_owned();
-        if before.get("content") != Some(&Value::String(content)) {
+        if super::content_to_restore(before).is_none_or(|kept| kept != bytes) {
             changed.insert(
                 relative_file.clone(),
                 json!({ "file": relative_file, "kind": "modified" }),
@@ -1365,6 +1444,8 @@ fn changed_files_since_snapshot(
 }
 
 /// JS: rollbackChangedFiles(cwd, snapshot, extraFiles, scopeFiles)
+// The `is_some()` check sits in a compound condition; an if-let would split the chain.
+#[allow(clippy::unnecessary_unwrap)]
 fn rollback_changed_files(
     cwd: &str,
     snapshot: &Map<String, Value>,
@@ -1378,7 +1459,7 @@ fn rollback_changed_files(
         .map(|s| json!(s))
         .chain(extra_files.iter().cloned())
     {
-        if let Some(rel) = normalize_rollback_path(cwd, &file) {
+        if let Some(rel) = path_to_roll_back(cwd, snapshot, &file) {
             if scope_set.insert(rel.clone()) {
                 scope.push(rel);
             }
@@ -1390,8 +1471,18 @@ fn rollback_changed_files(
         let key = js_string_or_empty(item.get("file"));
         by_file.insert(key, item);
     }
+    let mut rollback_failures = Vec::new();
     for file in extra_files {
-        if let Some(relative) = normalize_rollback_path(cwd, file) {
+        // The agent says it changed a file that is not the project's (impeccable#103), or of a package beside it: it is not
+        // touched, and that is said.
+        if file.as_str().is_some_and(|f| !f.is_empty()) && path_to_roll_back(cwd, snapshot, file).is_none() {
+            let named = file.as_str().unwrap_or_default();
+            let generated = crate::source_search::may_name(named, cwd) && is_generated_file(&jsp::resolve(cwd, &[named]), cwd);
+            let beside = jsp::relative("/", cwd, &jsp::resolve(cwd, &[named])).starts_with("..");
+            let reason = if generated && !beside { "generated" } else { "outside_project" };
+            rollback_failures.push(json!({ "file": file, "reason": reason }));
+        }
+        if let Some(relative) = path_to_roll_back(cwd, snapshot, file) {
             if !by_file.contains_key(&relative) {
                 let kind = if snapshot.contains_key(&relative) {
                     "reported"
@@ -1404,7 +1495,6 @@ fn rollback_changed_files(
     }
 
     let mut rolled_back_files = Vec::new();
-    let mut rollback_failures = Vec::new();
     for item in by_file.values() {
         let file = js_string_or_empty(item.get("file"));
         if !scope_set.contains(&file) {
@@ -1413,15 +1503,10 @@ fn rollback_changed_files(
         let absolute = jsp::resolve(cwd, &[&file]);
         let before = snapshot.get(&file);
         let existed_false = before.and_then(|b| b.get("existed")) == Some(&Value::Bool(false));
-        let content = before
-            .and_then(|b| b.get("content"))
-            .and_then(|c| c.as_str());
+        let content = before.and_then(super::content_to_restore);
         if !existed_false && content.is_some() {
             let content = content.unwrap();
-            if let Some(parent) = std::path::Path::new(&absolute).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(&absolute, content) {
+            match crate::util::write_back(&absolute, &content) {
                 Ok(()) => rolled_back_files.push(file),
                 Err(e) => rollback_failures.push(
                     json!({ "file": file, "reason": "restore_failed", "message": e.to_string() }),
@@ -1493,12 +1578,12 @@ fn unreported_changed_files(
 ) -> Vec<String> {
     let reported: HashSet<String> = reported_files
         .iter()
-        .filter_map(|f| normalize_rollback_path(cwd, f))
+        .filter_map(|f| path_to_roll_back(cwd, snapshot, f))
         .collect();
     let mut scope: Vec<String> = Vec::new();
     let mut scope_set: HashSet<String> = HashSet::new();
     for file in scope_files {
-        if let Some(rel) = normalize_rollback_path(cwd, &json!(file)) {
+        if let Some(rel) = path_to_roll_back(cwd, snapshot, &json!(file)) {
             if scope_set.insert(rel.clone()) {
                 scope.push(rel);
             }
@@ -1583,7 +1668,8 @@ struct RepairArgs<'a> {
     repair_failures: Vec<Value>,
 }
 
-fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Value {
+/// An error is only that the user discarded the edits on the way.
+fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Result<Value, String> {
     let RepairArgs {
         batch,
         cwd,
@@ -1629,6 +1715,7 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Value {
 
         let repair_result = match agent.run(&build_repair_batch(batch, Value::Object(repair))) {
             Ok(v) => v,
+            Err(message) if is_a_discard(&message) => return Err(message),
             Err(message) => {
                 current_failures = vec![json!({
                     "reason": "repair_agent_failed",
@@ -1666,7 +1753,7 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Value {
             continue;
         }
 
-        let cleared = clear_applied_entries(cwd, env, &verified.verified_ids);
+        let cleared = agent.finish(&verified.verified_ids, &mut current_warnings)?;
         let counts = count_by_page_value(cwd, env);
         let verified_id_set: HashSet<String> = verified
             .verified_ids
@@ -1705,9 +1792,12 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Value {
         for (k, v) in counts {
             m.insert(k, v);
         }
-        return Value::Object(m);
+        return Ok(Value::Object(m));
     }
 
+    if let Some(why) = agent.discarded() {
+        return Err(why.to_string());
+    }
     let decision_failed_entries: Vec<Value> = if !current_applied_ids.is_empty() {
         let applied: HashSet<&String> = current_applied_ids.iter().collect();
         get_arr(batch, "entries")
@@ -1774,7 +1864,7 @@ fn repair_post_apply_validation(args: RepairArgs, agent: &mut Agent) -> Value {
     for (k, v) in count_by_page_value(cwd, env) {
         m.insert(k, v);
     }
-    Value::Object(m)
+    Ok(Value::Object(m))
 }
 
 // ---------------------------------------------------------------------------
@@ -1799,6 +1889,7 @@ fn base_result(
     m
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_commit(
     cwd: &str,
     env: &Env,
@@ -1807,6 +1898,8 @@ fn run_commit(
     repair_only: bool,
     transaction_id: Option<&str>,
     provided_batch: Option<&Value>,
+    transaction: Option<&Value>,
+    on_undo: &dyn Fn(),
 ) -> Result<Value, String> {
     if let Err(message) = read_buffer_strict(cwd, env) {
         let mut m = base_result(vec![], vec![], vec![], 0, 0, &page_url);
@@ -1834,6 +1927,10 @@ fn run_commit(
 
     let base_rollback_scope = collect_apply_owned_files(&batch, cwd, &[]);
     let rollback_snapshot = snapshot_rollback_files(cwd, Some(&base_rollback_scope));
+    let give_back = |extra_files: &[Value], scope: &[String]| {
+        on_undo();
+        rollback_changed_files(cwd, &rollback_snapshot, extra_files, scope)
+    };
 
     let result = if repair_only {
         let mut m = Map::new();
@@ -1853,35 +1950,45 @@ fn run_commit(
         agent.run(&batch)
     };
 
+    // `named` are the files that the agent said it changed.
+    let undone = |message: String, named: &[Value]| -> Result<Value, String> {
+        let (rolled_back_files, rollback_failures) = if is_a_discard(&message) {
+            // Not the whole files: the user, or an apply of another page, can have written there since.
+            on_undo();
+            let ops: Vec<Value> = get_arr(&batch, "entries").iter().flat_map(|e| get_arr(e, "ops")).collect();
+            let files = transaction.map(|t| arr(t.get("files"))).unwrap_or_default();
+            let given_back = message == DISCARDED;
+            super::apply::take_edits_back(if given_back { &[] } else { &files }, &files, named, &ops, cwd)
+        } else {
+            give_back(&[], &base_rollback_scope)
+        };
+        let failed: Vec<Value> = get_arr(&batch, "entries")
+            .iter()
+            .map(|entry| {
+                let mut m = Map::new();
+                ins(&mut m, "id", entry.get("id").cloned());
+                m.insert("reason".into(), json!(message));
+                m.insert(
+                    "candidates".into(),
+                    Value::Array(candidates_for_entry(&batch, entry.get("id"))),
+                );
+                Value::Object(m)
+            })
+            .collect();
+        let mut m = base_result(vec![], failed, vec![], 0, count, &page_url);
+        m.insert(
+            "rolledBackFiles".into(),
+            Value::Array(to_values(&rolled_back_files)),
+        );
+        m.insert("rollbackFailures".into(), Value::Array(rollback_failures));
+        for (k, v) in count_by_page_value(cwd, env) {
+            m.insert(k, v);
+        }
+        Ok(Value::Object(m))
+    };
     let result = match result {
         Ok(v) => v,
-        Err(message) => {
-            let (rolled_back_files, rollback_failures) =
-                rollback_changed_files(cwd, &rollback_snapshot, &[], &base_rollback_scope);
-            let failed: Vec<Value> = get_arr(&batch, "entries")
-                .iter()
-                .map(|entry| {
-                    let mut m = Map::new();
-                    ins(&mut m, "id", entry.get("id").cloned());
-                    m.insert("reason".into(), json!(message));
-                    m.insert(
-                        "candidates".into(),
-                        Value::Array(candidates_for_entry(&batch, entry.get("id"))),
-                    );
-                    Value::Object(m)
-                })
-                .collect();
-            let mut m = base_result(vec![], failed, vec![], 0, count, &page_url);
-            m.insert(
-                "rolledBackFiles".into(),
-                Value::Array(to_values(&rolled_back_files)),
-            );
-            m.insert("rollbackFailures".into(), Value::Array(rollback_failures));
-            for (k, v) in count_by_page_value(cwd, env) {
-                m.insert(k, v);
-            }
-            return Ok(Value::Object(m));
-        }
+        Err(message) => return undone(message, &agent.named),
     };
 
     let result_files = arr(result.get("files"));
@@ -1890,9 +1997,9 @@ fn run_commit(
     let status = str_of(result.get("status")).unwrap_or_default();
 
     if status == "error" {
-        let rollback_scope = collect_apply_owned_files(&batch, cwd, &result_files);
+        let rollback_scope = with_base_scope(collect_apply_owned_files(&batch, cwd, &result_files), &base_rollback_scope);
         let (rolled_back_files, rollback_failures) =
-            rollback_changed_files(cwd, &rollback_snapshot, &result_files, &rollback_scope);
+            give_back(&result_files, &rollback_scope);
         let message = if truthy(result.get("message")) {
             js_string_or_empty(result.get("message"))
         } else {
@@ -1923,7 +2030,7 @@ fn run_commit(
         .filter_map(|file| normalize_relative_file(cwd, Some(&json!(file))))
         .collect();
     let ai_failed = normalize_failed_entries(&batch, &result, "AI copy edit failed");
-    let rollback_scope = collect_apply_owned_files(&batch, cwd, &result_files);
+    let rollback_scope = with_base_scope(collect_apply_owned_files(&batch, cwd, &result_files), &base_rollback_scope);
     let failed_ids: HashSet<String> = ai_failed
         .iter()
         .filter_map(|item| str_of(item.get("id")))
@@ -1937,7 +2044,7 @@ fn run_commit(
 
     if !conflicting_applied_ids.is_empty() {
         let (rolled_back_files, rollback_failures) =
-            rollback_changed_files(cwd, &rollback_snapshot, &result_files, &rollback_scope);
+            give_back(&result_files, &rollback_scope);
         let conflicting_entries: Vec<Value> = get_arr(&batch, "entries")
             .into_iter()
             .filter(|entry| match entry.get("id") {
@@ -1979,7 +2086,7 @@ fn run_commit(
         let mut scope = rollback_scope.clone();
         scope.extend(unreported_files.iter().cloned());
         let (rolled_back_files, rollback_failures) =
-            rollback_changed_files(cwd, &rollback_snapshot, &result_files, &scope);
+            give_back(&result_files, &scope);
         let failed = verification_failures_for_entries(
             &batch,
             &get_arr(&batch, "entries"),
@@ -2007,7 +2114,7 @@ fn run_commit(
 
     if status == "done" && reported_applied_ids.is_empty() {
         let (rolled_back_files, rollback_failures) =
-            rollback_changed_files(cwd, &rollback_snapshot, &result_files, &rollback_scope);
+            give_back(&result_files, &rollback_scope);
         let failed = verification_failures_for_entries(
             &batch,
             &get_arr(&batch, "entries"),
@@ -2036,7 +2143,7 @@ fn run_commit(
         .collect();
 
     if !reported_applied_ids.is_empty() && reported_files.is_empty() {
-        return Ok(repair_post_apply_validation(
+        return repair_post_apply_validation(
             RepairArgs {
                 batch: &batch,
                 cwd,
@@ -2058,7 +2165,8 @@ fn run_commit(
                 ),
             },
             agent,
-        ));
+        )
+        .or_else(|message| undone(message, &agent.named));
     }
 
     let mut verified_applied_ids: Vec<Value> = Vec::new();
@@ -2147,7 +2255,7 @@ fn run_commit(
             })
             .collect();
         let (rolled_back_files, rollback_failures) =
-            rollback_changed_files(cwd, &rollback_snapshot, &result_files, &rollback_scope);
+            give_back(&result_files, &rollback_scope);
         let mut all_failed = leaked_unapplied.clone();
         all_failed.extend(
             failed
@@ -2182,7 +2290,7 @@ fn run_commit(
     }
 
     if !verification_failed.is_empty() {
-        return Ok(repair_post_apply_validation(
+        return repair_post_apply_validation(
             RepairArgs {
                 batch: &batch,
                 cwd,
@@ -2199,7 +2307,8 @@ fn run_commit(
                 repair_failures: verification_failed.clone(),
             },
             agent,
-        ));
+        )
+        .or_else(|message| undone(message, &agent.named));
     }
 
     let post_check_files = unique_strings(&result_files);
@@ -2232,7 +2341,7 @@ fn run_commit(
         };
         let mut warnings = result_warnings.clone();
         warnings.extend(arr(post_checks.get("warnings")));
-        return Ok(repair_post_apply_validation(
+        return repair_post_apply_validation(
             RepairArgs {
                 batch: &batch,
                 cwd,
@@ -2249,10 +2358,16 @@ fn run_commit(
                 repair_failures: arr(post_checks.get("failures")),
             },
             agent,
-        ));
+        )
+        .or_else(|message| undone(message, &agent.named));
     }
 
-    let cleared = clear_applied_entries(cwd, env, &verified_applied_ids);
+    let mut warnings = result_warnings;
+    warnings.extend(arr(post_checks.get("warnings")));
+    let cleared = match agent.finish(&verified_applied_ids, &mut warnings) {
+        Ok(cleared) => cleared,
+        Err(message) => return undone(message, &agent.named),
+    };
     let counts = count_by_page_value(cwd, env);
     let mut m = base_result(
         summarize_applied_entries(&get_arr(&batch, "entries"), &verified_applied_ids),
@@ -2262,12 +2377,204 @@ fn run_commit(
         count,
         &page_url,
     );
-    let mut warnings = result_warnings;
-    warnings.extend(arr(post_checks.get("warnings")));
     m.insert("warnings".into(), Value::Array(warnings));
     m.insert("notes".into(), Value::Array(result_notes));
     for (k, v) in counts {
         m.insert(k, v);
     }
     Ok(Value::Object(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manual_edits::buffer::{buffer_path, stage_entry};
+
+    fn project(tag: &str) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "impeccable-manual-buffer-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".impeccable/live")).unwrap();
+        dir.to_string_lossy().into_owned()
+    }
+
+    fn entry(id: &str) -> Value {
+        json!({
+            "id": id,
+            "pageUrl": "/",
+            "element": { "tagName": "p" },
+            "ops": [{ "ref": format!("ref-{id}"), "tag": "p", "originalText": "a", "newText": "b" }],
+        })
+    }
+
+    fn staged_ids(cwd: &str, env: &Env) -> Vec<String> {
+        read_buffer_strict(cwd, env)
+            .expect("the buffer reads")
+            .entries
+            .iter()
+            .filter_map(|e| e.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect()
+    }
+
+    /// A commit clears what it applied after it gave up its turnstile turn,
+    /// so stashes land while it runs. Each one stays staged: the clear and
+    /// the stage never interleave their read and write, and the clear never
+    /// reads a half-written buffer as empty and writes that back.
+    #[test]
+    fn clearing_applied_entries_keeps_edits_staged_beside_it() {
+        const STASHES: usize = 200;
+        let cwd = project("race");
+        let env = Env::new();
+        stage_entry(&cwd, &env, &entry("applied")).unwrap();
+        // Each stash as the /manual-edit-stash route makes it; a failed one
+        // (a 500 to the page) is collected, not a panic that ends the loop.
+        let stasher = {
+            let (cwd, env) = (cwd.clone(), env.clone());
+            std::thread::spawn(move || {
+                (0..STASHES)
+                    .filter_map(|i| stage_entry(&cwd, &env, &entry(&format!("keep-{i}"))).err())
+                    .collect::<Vec<String>>()
+            })
+        };
+        let mut clears = 0usize;
+        while !stasher.is_finished() {
+            clear_applied_entries(&cwd, &env, &[json!("applied")]).unwrap();
+            clears += 1;
+        }
+        let failed = stasher.join().unwrap();
+        assert!(
+            failed.is_empty(),
+            "{} of {STASHES} stashes failed beside {clears} clears: {:?}",
+            failed.len(),
+            failed.first()
+        );
+        let ids = staged_ids(&cwd, &env);
+        let lost: Vec<String> = (0..STASHES)
+            .map(|i| format!("keep-{i}"))
+            .filter(|id| !ids.contains(id))
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "{} of {STASHES} staged edits lost beside {clears} clears: {lost:?}",
+            lost.len()
+        );
+        assert!(!ids.contains(&"applied".to_string()), "{ids:?}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// impeccable#132: the discard comes while the list is cleared. The page must not be told that the edits are applied.
+    #[test]
+    fn a_discard_while_the_list_is_cleared_is_seen() {
+        let cwd = project("discard-at-the-end");
+        let env = Env::new();
+        for discarded_from in [0, 1, 2] {
+            stage_entry(&cwd, &env, &entry("applied")).unwrap();
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                (asked.get() > discarded_from).then_some(DISCARDED)
+            };
+            let agent = Agent {
+                cwd: cwd.clone(),
+                env: env.clone(),
+                provider: None,
+                timeout_ms: None,
+                apply_batch_to_source: None,
+                chat_available: None,
+                stop: Some(&stop),
+                named: Vec::new(),
+            };
+            let expected = if discarded_from == 2 { Ok(1) } else { Err(DISCARDED.to_string()) };
+            assert_eq!(agent.finish(&[json!("applied")], &mut Vec::new()), expected, "{discarded_from}");
+            assert_eq!(staged_ids(&cwd, &env).len(), usize::from(discarded_from == 0), "{discarded_from}");
+        }
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A buffer that does not parse is not an empty buffer: clearing leaves
+    /// it as it is instead of writing `entries: []` over the staged edits.
+    #[test]
+    fn clearing_applied_entries_leaves_an_unreadable_buffer_alone() {
+        let cwd = project("torn");
+        let env = Env::new();
+        let torn = "{\n  \"version\": 1,\n  \"entries\": [\n    {\n      \"id\": \"keep\",";
+        let file = buffer_path(&cwd, &env);
+        std::fs::write(&file, torn).unwrap();
+        assert!(clear_applied_entries(&cwd, &env, &[json!("applied")]).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), torn);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+
+    /// impeccable#62: a change of bytes that are not UTF-8 was not seen, and the rollback of one that was wrote U+FFFD.
+    #[test]
+    fn a_rollback_sees_and_gives_back_bytes_that_are_not_text() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-commit-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        let cwd = tmp.to_string_lossy().into_owned();
+        let page = tmp.join("index.html");
+        let scope = ["index.html".to_string()];
+        std::fs::write(&page, b"caf\xe9").unwrap();
+        let snapshot = snapshot_rollback_files(&cwd, Some(&scope));
+        assert_eq!(rollback_changed_files(&cwd, &snapshot, &[], &scope).0, Vec::<String>::new(), "control");
+        for changed in [&b"caf\xe8"[..], b"tea"] {
+            std::fs::write(&page, changed).unwrap();
+            assert_eq!(rollback_changed_files(&cwd, &snapshot, &[], &scope), (scope.to_vec(), vec![]));
+            assert_eq!(std::fs::read(&page).unwrap(), b"caf\xe9");
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#103: a file the agent reports is read, checked and rolled back only if it is the project's.
+    #[test]
+    fn a_reported_file_behind_a_link_out_is_not_the_projects() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-reported-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in ["app/.git", "other/.git"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+            std::fs::write(tmp.join(d).with_file_name("index.html"), "").unwrap();
+        }
+        std::os::unix::fs::symlink("../other", tmp.join("app/src")).unwrap();
+        let cwd = tmp.join("app").to_string_lossy().into_owned();
+        let own = Some("index.html".to_string());
+        for (file, expected) in [("index.html", own), ("src/index.html", None), ("src/new.html", None)] {
+            assert_eq!(normalize_relative_file(&cwd, Some(&json!(file))), expected, "{file}");
+            assert_eq!(normalize_rollback_path(&cwd, &json!(file)), expected, "{file}");
+        }
+        // Nor is it quoted by the check after the apply, and the answer says that it was not rolled back.
+        for d in ["app", "other"] {
+            std::fs::write(tmp.join(d).join("bad.json"), "secret").unwrap();
+        }
+        for (file, reason) in [("bad.json", "invalid_json"), ("src/bad.json", "file_missing_or_outside_cwd")] {
+            let checks = run_copy_edit_post_apply_checks(&cwd, &[file.to_string()]).to_string();
+            assert!(checks.contains(reason), "{file}: {checks}");
+            assert_eq!(checks.contains("secret"), file == "bad.json", "{file}: {checks}");
+        }
+        let (_, failures) = rollback_changed_files(&cwd, &Map::new(), &[json!("index.html"), json!("src/index.html")], &[]);
+        let expected = json!([{ "file": "src/index.html", "reason": "outside_project" }, { "file": "index.html", "reason": "no_snapshot" }]);
+        assert_eq!(json!(failures), expected);
+        // One of the project that is made from another is not rolled back either, for another reason.
+        std::fs::create_dir(tmp.join("app/dist")).unwrap();
+        std::fs::write(tmp.join("app/dist/x.html"), "<!-- @generated -->").unwrap();
+        let (_, failures) = rollback_changed_files(&cwd, &Map::new(), &[json!("dist/x.html")], &[]);
+        assert_eq!(json!(failures), json!([{ "file": "dist/x.html", "reason": "generated" }]));
+        // A package beside this one, in the same repository: it may be named, and is not rolled back.
+        for d in ["ui", "site"] {
+            std::fs::create_dir(tmp.join("app").join(d)).unwrap();
+        }
+        std::fs::write(tmp.join("app/ui/a.html"), "").unwrap();
+        let site = tmp.join("app/site").to_string_lossy().into_owned();
+        assert!(crate::source_search::may_name("../ui/a.html", &site));
+        let (_, failures) = rollback_changed_files(&site, &Map::new(), &[json!("../ui/a.html")], &[]);
+        assert_eq!(json!(failures), json!([{ "file": "../ui/a.html", "reason": "outside_project" }]));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }

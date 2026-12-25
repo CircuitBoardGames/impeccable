@@ -276,7 +276,7 @@ pub const COLOR_FUNCTION_NAMES: &[&str] = &[
     "color-mix",
 ];
 
-re!(FN_NAME, r"([a-zA-Z][a-zA-Z\-]*)\(".to_string());
+re!(FN_NAME, r"([a-zA-Z][a-zA-Z\-]*)\(");
 
 /// JS `extractColorFunctionTokens(value)`.
 pub fn extract_color_function_tokens(value: Option<&str>) -> Vec<String> {
@@ -320,7 +320,7 @@ pub fn extract_color_function_tokens(value: Option<&str>) -> Vec<String> {
 
 re!(
     HEX_IN_GRADIENT,
-    r"#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?-u:\b)".to_string()
+    r"#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?-u:\b)"
 );
 
 /// JS `parseGradientColors(bgImage)`.
@@ -345,10 +345,13 @@ pub fn parse_gradient_colors(bg_image: Option<&str>) -> Vec<Rgba> {
             colors.push(c);
         }
     }
+    // Both are in the order of the text, so each span is passed once (impeccable#74).
+    let mut spans = token_spans.into_iter().peekable();
     for m in HEX_IN_GRADIENT.captures_iter(bg) {
         // Nested hex inside color-mix is an ingredient, not a stop (issue #578).
         let idx = m.get(0).unwrap().start();
-        if token_spans.iter().any(|&(s, e)| idx >= s && idx < e) {
+        while spans.next_if(|&(_, e)| e <= idx).is_some() {}
+        if spans.peek().is_some_and(|&(s, _)| idx >= s) {
             continue;
         }
         let h = m.get(1).unwrap().as_str();
@@ -544,6 +547,8 @@ pub fn oklch_to_rgb(l: f64, c: f64, h: f64) -> Rgba {
 }
 
 /// JS `labToRgb(L, a, b)`.
+// Matrix coefficients kept digit-for-digit as published, trailing zeros included.
+#[allow(clippy::excessive_precision)]
 pub fn lab_to_rgb(l: f64, a: f64, b: f64) -> Rgba {
     let kappa = 24389.0 / 27.0;
     let epsilon = 216.0 / 24389.0;
@@ -581,6 +586,8 @@ pub fn lch_to_rgb(l: f64, c: f64, h: f64) -> Rgba {
 }
 
 /// JS `colorFunctionToRgb(space, c1, c2, c3)`.
+// Matrix coefficients kept digit-for-digit as published, trailing zeros included.
+#[allow(clippy::excessive_precision)]
 pub fn color_function_to_rgb(space: &str, c1: f64, c2: f64, c3: f64) -> Option<Rgba> {
     match space {
         "srgb" => Some(Rgba::new(
@@ -734,7 +741,7 @@ struct MixComponent {
     pct: Option<f64>,
 }
 
-fn parse_mix_component(component: &str) -> Option<MixComponent> {
+fn parse_mix_component(component: &str, nesting: u32) -> Option<MixComponent> {
     let mut pct = None;
     let mut color_str = component;
     if let Some(m) = PCT_TRAIL.captures(component) {
@@ -747,13 +754,29 @@ fn parse_mix_component(component: &str) -> Option<MixComponent> {
     let color = if TRANSPARENT_RE.is_match(color_str) {
         Some(Rgba::new(0.0, 0.0, 0.0, 0.0))
     } else {
-        parse_any_color(Some(color_str))
+        parse_any_color_depth(Some(color_str), nesting + 1)
     };
     color.map(|color| MixComponent { color, pct })
 }
 
+/// How deep `color-mix()` may nest inside `color-mix()`. parse_any_color -> parse_color_mix ->
+/// parse_mix_component -> parse_any_color is one stack cycle per level, and a stack overflow in the native
+/// binary is an uncatchable abort of the whole scan (impeccable#34); JS throws a catchable RangeError there.
+/// Past this the value is not a colour we read, like any other unparseable value. Matches the cap on
+/// `resolve_var_refs` (css/measures.rs).
+const MAX_COLOR_MIX_DEPTH: u32 = 8;
+
 /// JS `parseColorMix(str)`.
 pub fn parse_color_mix(s: &str) -> Option<Rgba> {
+    parse_color_mix_depth(s, 0)
+}
+
+fn parse_color_mix_depth(s: &str, nesting: u32) -> Option<Rgba> {
+    // JS-PARITY: parseColorMix recurses without a bound and returns a colour until the JS stack throws a
+    // RangeError; here a nest deeper than MAX_COLOR_MIX_DEPTH is None. No oracle case nests deeper than 1.
+    if nesting > MAX_COLOR_MIX_DEPTH {
+        return None;
+    }
     if !COLOR_MIX_HEAD.is_match(js::trim(s)) {
         return None;
     }
@@ -779,8 +802,8 @@ pub fn parse_color_mix(s: &str) -> Option<Rgba> {
     if args.len() != 3 || !IN_SPACE.is_match(&args[0]) {
         return None;
     }
-    let c1 = parse_mix_component(&args[1])?;
-    let c2 = parse_mix_component(&args[2])?;
+    let c1 = parse_mix_component(&args[1], nesting)?;
+    let c2 = parse_mix_component(&args[2], nesting)?;
     let (p1, p2) = match (c1.pct, c2.pct) {
         (None, None) => (50.0, 50.0),
         (None, Some(p2)) => (100.0 - p2, p2),
@@ -869,7 +892,7 @@ re!(
         r"rgba?\({WS}*({D}+(?:\.{D}+)?){WS}*,?{WS}*({D}+(?:\.{D}+)?){WS}*,?{WS}*({D}+(?:\.{D}+)?)(?:{WS}*[,/]{WS}*([0-9.]+)(%)?)?{WS}*\)"
     )
 );
-re!(ANY_HEX, r"^#([0-9a-fA-F]{3,8})$".to_string());
+re!(ANY_HEX, r"^#([0-9a-fA-F]{3,8})$");
 re!(
     ANY_OKLCH,
     format!(
@@ -942,6 +965,10 @@ fn alpha_from(num: &str, pct: Option<&str>) -> f64 {
 
 /// JS `parseAnyColor(s)`.
 pub fn parse_any_color(s: Option<&str>) -> Option<Rgba> {
+    parse_any_color_depth(s, 0)
+}
+
+fn parse_any_color_depth(s: Option<&str>, nesting: u32) -> Option<Rgba> {
     let s = s?;
     if s.is_empty() {
         return None;
@@ -951,7 +978,7 @@ pub fn parse_any_color(s: Option<&str>) -> Option<Rgba> {
         return None;
     }
     if COLOR_MIX_HEAD.is_match(str_) {
-        return parse_color_mix(str_);
+        return parse_color_mix_depth(str_, nesting);
     }
     if let Some(m) = caps(&ANY_RGB, str_) {
         let mut c = Rgba::new(
@@ -1159,6 +1186,20 @@ mod tests {
     }
 
     #[test]
+    fn a_gradient_has_each_hex_outside_of_a_function() {
+        let got = parse_gradient_colors(Some(
+            "linear-gradient(#010203, rgb(4, 0, 0), color-mix(in srgb, #141414, #1e1e1e), #070707 1%, rgba(8, 0, 0, 1)#090909)",
+        ));
+        let mut reds: Vec<f64> = got.iter().map(|c| c.r).collect();
+        reds.sort_by(f64::total_cmp);
+        // Those inside of color-mix() are not stops, their mixture is. Those before, between and after the functions are.
+        assert_eq!(reds, [1.0, 4.0, 7.0, 8.0, 9.0, 25.0]);
+        // Each hex against each function takes minutes here (impeccable#74).
+        let many = format!("linear-gradient({}{})", "rgb(1, 1, 1) ".repeat(150_000), "#020202 ".repeat(150_000));
+        assert_eq!(parse_gradient_colors(Some(&many)).len(), 300_000);
+    }
+
+    #[test]
     fn regexes_compile() {
         let _ = &*NEUTRAL_RGB;
         let _ = &*NEUTRAL_OKLCH;
@@ -1260,6 +1301,37 @@ mod tests {
             vec!["a", "b(c, d)", "e"]
         );
         assert_eq!(parse_any_color(Some("Constructor")), None);
+
+        // impeccable#34: nesting is capped, not followed down the stack. Thousands of levels used to overflow the
+        // stack and abort the process; a shallow nest still parses.
+        let nest = |n: usize| {
+            format!(
+                "{}red{}",
+                "color-mix(in srgb, ".repeat(n),
+                ", blue)".repeat(n)
+            )
+        };
+        assert!(parse_any_color(Some(&nest(3))).is_some());
+        assert!(parse_any_color(Some(&nest(MAX_COLOR_MIX_DEPTH as usize + 1))).is_some());
+        assert_eq!(
+            parse_any_color(Some(&nest(MAX_COLOR_MIX_DEPTH as usize + 2))),
+            None
+        );
+        assert_eq!(parse_any_color(Some(&nest(20_000))), None);
+        // The public parse_color_mix entry counts too, and so does a nest in the SECOND component.
+        assert_eq!(
+            parse_color_mix(&nest(MAX_COLOR_MIX_DEPTH as usize + 2)),
+            None
+        );
+        let nest_right = |n: usize| {
+            format!(
+                "{}blue{}",
+                "color-mix(in srgb, red, ".repeat(n),
+                ")".repeat(n)
+            )
+        };
+        assert!(parse_any_color(Some(&nest_right(MAX_COLOR_MIX_DEPTH as usize + 1))).is_some());
+        assert_eq!(parse_any_color(Some(&nest_right(20_000))), None);
         assert!(is_no_paint_color_value(None));
     }
 

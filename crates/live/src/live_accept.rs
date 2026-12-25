@@ -3,8 +3,8 @@
 //! Svelte component inline path, receipts, source locks, buffer scrub.
 
 use crate::inject::resolve_source_traits;
+use crate::manual_edits::buffer::update_buffer_if_changed;
 use crate::paths::{live_dir, safe_session_id};
-use crate::pending_edits::{read_buffer, write_buffer};
 use crate::roots::enter_live_root;
 use crate::source_lock::with_source_lock;
 use crate::source_search::{find_source_file, is_generated_file, resolve_live_template_extensions};
@@ -12,7 +12,7 @@ use crate::svelte_component::{
     find_svelte_component_manifest, inline_svelte_component_accept, remove_svelte_component_session,
 };
 use crate::util::{eprintln, iso_now, json_compact, json_pretty, jsp, println, safe_read, Env};
-use crate::wrap_common::{arg_val, leading_ws, min_leading_spaces, slice_chars};
+use crate::wrap_common::{arg_val, arg_val_eq, leading_ws, min_leading_spaces, slice_chars};
 use impeccable_common::Io;
 use impeccable_core::js::{trim, trim_start, WS};
 use once_cell::sync::Lazy;
@@ -49,6 +49,7 @@ Output (JSON):
 /// which session to name in it.
 struct BakeRequest {
     cwd: String,
+    env: Env,
     session_id: String,
     /// The element descriptor the overlay journaled with the session's
     /// generate event: the anchor it saw and how many elements matched it.
@@ -57,11 +58,9 @@ struct BakeRequest {
 
 /// The `element` of the session's journaled generate event, if any.
 fn journaled_element(cwd: &str, env: &Env, id: &str) -> Option<Map<String, Value>> {
-    let state = crate::session::create_live_session_store(cwd, env, Some(id)).read_state(id, true).ok()?;
-    let journal = safe_read(&state.journal_path)?;
-    journal
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    crate::session::create_live_session_store(cwd, env, Some(id))
+        .journal_entries(id)
+        .iter()
         .find_map(|entry| {
             let event = entry.get("event")?;
             if event.get("type").and_then(Value::as_str) != Some("generate") {
@@ -192,7 +191,7 @@ fn accept_cli(args: &[String], io: &mut Io) -> i32 {
     let id = nonempty(arg_val(args, "--id"));
     let variant_num = nonempty(arg_val(args, "--variant"));
     let param_values_raw = nonempty(arg_val(args, "--param-values"));
-    let page_url = nonempty(arg_val(args, "--page-url"));
+    let page_url = nonempty(arg_val_eq(args, "--page-url"));
     let is_discard = args.iter().any(|a| a == "--discard");
     let bake_flag = args.iter().any(|a| a == "--bake");
     let no_bake = args.iter().any(|a| a == "--no-bake");
@@ -218,6 +217,16 @@ fn accept_cli(args: &[String], io: &mut Io) -> i32 {
         }
     }
     let variant_num = variant_num.unwrap_or_default();
+    let param_values = match param_values_raw.as_deref().map(serde_json::from_str::<Value>) {
+        Some(Ok(values @ Value::Object(_))) if !is_discard => {
+            if let Some(fault) = crate::event_validation::param_values_fault(&values) {
+                eprintln(io, &format!("Invalid --param-values: it {fault}"));
+                return 1;
+            }
+            values.as_object().cloned()
+        }
+        _ => None,
+    };
 
     let requested_operation = if is_discard { "discard" } else { "accept" };
     if let Some(prior) = read_accept_receipt(&cwd, &env, &id) {
@@ -267,14 +276,6 @@ fn accept_cli(args: &[String], io: &mut Io) -> i32 {
         }
         println(io, &json_compact(&result));
     };
-
-    let param_values: Option<Map<String, Value>> =
-        param_values_raw
-            .as_deref()
-            .and_then(|raw| match serde_json::from_str::<Value>(raw) {
-                Ok(Value::Object(o)) => Some(o),
-                _ => None,
-            });
 
     let found = find_session_file(&id, &cwd);
     let svelte_manifest = if found.is_some() {
@@ -431,7 +432,7 @@ fn accept_cli(args: &[String], io: &mut Io) -> i32 {
         // which is what makes the result read as designed rather than
         // appended.
         let bake = if !no_bake && bake_flag {
-            Some(BakeRequest { cwd: cwd.clone(), session_id: id.clone(), element: journaled_element(&cwd, &env, &id) })
+            Some(BakeRequest { cwd: cwd.clone(), env: env.clone(), session_id: id.clone(), element: journaled_element(&cwd, &env, &id) })
         } else {
             None
         };
@@ -552,9 +553,7 @@ fn original_block_has_exact_manual_text(block: &str, text: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    manual_edit_text_segments(block)
-        .iter()
-        .any(|s| *s == needle)
+    manual_edit_text_segments(block).contains(&needle)
 }
 
 fn manual_edit_op_appears_in_block(op: &Value, block: &str) -> bool {
@@ -576,7 +575,16 @@ fn scrub_manual_edits_against_original_block(
         return;
     }
     let Some(page_url) = page_url else { return };
-    let mut entries = read_buffer(cwd, env);
+    // Under the buffer lock: the live server stages and clears entries on
+    // its own threads while this runs in the accept process.
+    let _ = update_buffer_if_changed(cwd, env, |buffer| scrub_entries(buffer, block, page_url));
+}
+
+/// The scrub itself: drop `page_url`'s ops whose text the original block
+/// already holds, then entries left with no ops. Changes `entries` only when
+/// an op was dropped.
+fn scrub_entries(buffer: &mut Vec<Value>, block: &str, page_url: &str) {
+    let mut entries = buffer.clone();
     if entries.is_empty() {
         return;
     }
@@ -606,7 +614,7 @@ fn scrub_manual_edits_against_original_block(
         .filter(|e| matches!(e.get("ops"), Some(Value::Array(a)) if !a.is_empty()))
         .collect();
     if mutated {
-        write_buffer(cwd, env, &entries);
+        *buffer = entries;
     }
 }
 
@@ -640,6 +648,83 @@ fn find_marker_block(id: &str, lines: &[String]) -> Option<MarkerBlock> {
     }
 }
 
+/// The wrapper of a session that is in its source already.
+pub(crate) struct WrittenWrapper {
+    pub range: crate::wrap_common::ElementMatch,
+    /// None in the wrapper of an insert.
+    pub original: Option<Vec<String>>,
+    pub variants: usize,
+}
+
+static VARIANT_NUMBER_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"data-impeccable-variant="(\d+)""#).unwrap());
+
+/// A session that is restored after a restart is scaffolded again, and its element is then found inside the wrapper, or in one of the
+/// variants. So `live-wrap` and `live-insert` ask this first, and give the whole wrapper as what is to be replaced (impeccable#96).
+pub(crate) fn has_session_markers(id: &str, lines: &[String]) -> bool {
+    let marks = ["start", "end"].map(|mark| format!("impeccable-variants-{mark} {id}"));
+    lines.iter().any(|l| marks.iter().any(|mark| l.contains(mark)))
+}
+
+/// `Err` says why what is there cannot be replaced: the agent looks at it then, and nothing of the user's is taken with it.
+fn written_wrapper(id: &str, lines: &[String], target_file: &str) -> Result<WrittenWrapper, &'static str> {
+    let block = find_marker_block(id, lines).filter(|b| b.start < b.end).ok_or("one of its two markers is missing or out of place")?;
+    let is_jsx = is_jsx_file(target_file);
+    let (start_line, end_line) = expand_replace_range(&block, lines, is_jsx, id);
+    // In JSX the element of the wrapper is around the markers, and nothing else may be between the two.
+    if is_jsx
+        && !(lines[start_line..block.start].iter().any(|l| has_variant_wrapper_attr(l, id))
+            && trim(&lines[block.end + 1..=end_line].join("\n")) == "</div>")
+    {
+        return Err("where it begins or ends is not clear");
+    }
+    let own = &lines[block.start..=block.end];
+    if own.iter().any(|l| l.contains("<style") && !l.contains("data-impeccable-css")) {
+        return Err("there is a <style> in it that live mode did not write");
+    }
+    let markup = strip_style_and_join(lines, &block);
+    let original = match markup.contains("data-impeccable-variant=\"original\"") {
+        // One that is there and cannot be read is empty, and refused below.
+        true => Some(extract_original(lines, &block).unwrap_or_default()),
+        false => None,
+    };
+    if original.as_ref().is_some_and(|o| o.iter().all(|l| trim(l).is_empty()) || o.iter().any(|l| l.contains("data-impeccable-variant"))) {
+        return Err("its original cannot be told from the rest");
+    }
+    let variants: std::collections::BTreeSet<&str> = VARIANT_NUMBER_RE.captures_iter(&markup).map(|c| c.get(1).unwrap().as_str()).collect();
+    Ok(WrittenWrapper { range: crate::wrap_common::ElementMatch { start_line, end_line: Some(end_line) }, original, variants: variants.len() })
+}
+
+/// The wrapper that `live-wrap`, or `live-insert`, offers to replace. `Err` is the exit code, and what to do is said: a wrapper that
+/// is not clear, or of the other kind, and any wrapper where the verb itself would write, as that threw away the variants in it.
+/// Asked for a file that `has_session_markers`.
+pub(crate) fn wrapper_to_replace(id: &str, file: &crate::wrap_common::SourceFile, insert: bool, defer: bool, io: &mut Io) -> Result<WrittenWrapper, i32> {
+    let target_file = file.path.as_str();
+    let written = match written_wrapper(id, &file.lines, target_file) {
+        Ok(w) if w.original.is_some() == insert => Err("it is one of the other mode (replace or insert)"),
+        written => written,
+    };
+    let error = match written {
+        Ok(w) if defer => return Ok(w),
+        Ok(w) => serde_json::json!({
+            "error": "session_wrapper_exists",
+            "fallback": "agent-driven",
+            "file": target_file,
+            "startLine": w.range.start_line + 1,
+            "endLine": w.range.end_line.map(|e| e + 1),
+            "variantsWritten": w.variants,
+            "hint": "The file has the wrapper of this session already, and nothing was written. Complete or replace what is in these lines.",
+        }),
+        Err(why) => serde_json::json!({
+            "error": "session_wrapper_unclear",
+            "fallback": "agent-driven",
+            "file": target_file,
+            "hint": format!("The file has markers of this session already, but {why}. Nothing was written. Look at them, and complete that wrapper by hand; do not put another one inside it."),
+        }),
+    };
+    eprintln(io, &json_compact(&error));
+    Err(1)
+}
+
 fn is_jsx_file(path: &str) -> bool {
     let ext = jsp::extname(path).to_lowercase();
     ext == ".jsx" || ext == ".tsx"
@@ -668,8 +753,7 @@ fn handle_discard_unlocked(id: &str, lines: &[String], target_file: &str) -> Res
     new_lines.extend_from_slice(&lines[..rs]);
     new_lines.extend(restored);
     new_lines.extend_from_slice(&lines[(re + 1).min(lines.len())..]);
-    let _ = std::fs::write(target_file, new_lines.join("\n"));
-    Ok(())
+    crate::util::write_file_atomic(target_file, &new_lines.join("\n")).map_err(|e| format!("could not write {target_file}: {e}"))
 }
 
 /// The opening `<style>` tag of a carbonize block in `target_file` and its
@@ -694,6 +778,8 @@ fn carbonize_style_tags(target_file: &str, id: &str) -> (String, &'static str) {
 /// They are the same pair the variants block was authored with for this file
 /// type (`carbonize_style_tags`), so accept never changes how the framework's
 /// compiler treats the block.
+// Positional parameters kept; an options struct would only rename the same inputs.
+#[allow(clippy::too_many_arguments)]
 fn build_carbonize_replacement(
     indent: &str,
     cs: (&str, &str),
@@ -839,7 +925,7 @@ fn handle_accept_unlocked(
             &source_after,
         );
         match planned {
-            Ok(plan) => match crate::bake::apply(&plan, &req.session_id, variant_num, target_file, &source_after) {
+            Ok(plan) => match crate::bake::apply(&plan, &req.session_id, variant_num, target_file, &source_after, &req.cwd, &req.env) {
                 Ok(_) => {
                     return Ok(AcceptOutcome::Baked {
                         original: original_content.join("\n"),
@@ -869,7 +955,7 @@ fn handle_accept_unlocked(
     new_lines.extend_from_slice(&lines[..rs]);
     new_lines.extend(replacement);
     new_lines.extend_from_slice(&lines[(re + 1).min(lines.len())..]);
-    let _ = std::fs::write(target_file, new_lines.join("\n"));
+    crate::util::write_file_atomic(target_file, &new_lines.join("\n")).map_err(|e| format!("could not write {target_file}: {e}"))?;
     Ok(AcceptOutcome::Carbonized {
         carbonize: needs_carbonize,
         original: original_content.join("\n"),
@@ -1000,8 +1086,46 @@ fn has_variant_wrapper_attr(line: &str, id: &str) -> bool {
 }
 
 static DIV_OPEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<div(?-u:\b)").unwrap());
-static DIV_TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(&format!(r"<div(?-u:\b)[^>]*?(/?)>|</div{}*>", WS)).unwrap());
+/// Where the opening tag at `from` ends. A `>` in a quoted attribute or in braces is not its end: `onClick={() => close()}`.
+fn tag_end(text: &str, from: usize) -> Option<usize> {
+    // An apostrophe in a comment, a regex or the text in the braces is no quote, and the next one can be in another tag, or in another
+    // variant. So where a `<` comes before the end that is found, or none is found, it is the first `>`.
+    let first = || text[from..].find('>').map(|i| from + i + 1);
+    let (mut quote, mut braces) = (None, 0i32);
+    for (i, c) in text[from..].char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '{') => braces += 1,
+            (None, '}') => braces -= 1,
+            (None, '>') if braces <= 0 => {
+                return if text[from + 1..from + i].contains('<') { first() } else { Some(from + i + 1) };
+            }
+            _ => {}
+        }
+    }
+    first()
+}
+
+/// The tags of the elements called `name`: start, end, and what each does to the depth (1, -1, or 0 where it closes itself).
+fn tags_of(text: &str, name: &str) -> Vec<(usize, usize, i64)> {
+    let Ok(re) = Regex::new(&format!(r"</?{}(?-u:\b)", regex::escape(name))) else {
+        return Vec::new();
+    };
+    let (mut tags, mut at) = (Vec::new(), 0);
+    while let Some(m) = re.find_at(text, at) {
+        let close = m.as_str().starts_with("</");
+        let end = if close { text[m.start()..].find('>').map(|i| m.start() + i + 1) } else { tag_end(text, m.start()) };
+        let Some(end) = end else {
+            break;
+        };
+        let closes_itself = text[m.start()..end - 1].trim_end().ends_with('/');
+        tags.push((m.start(), end, if close { -1 } else if closes_itself { 0 } else { 1 }));
+        at = end;
+    }
+    tags
+}
 
 /// JS: expandReplaceRange(block, lines, isJsx) → (start, end)
 fn expand_replace_range(
@@ -1038,17 +1162,10 @@ fn expand_replace_range(
     }
     let joined = lines[start..].join("\n");
     let mut depth: i64 = 0;
-    for m in DIV_TAG_RE.captures_iter(&joined) {
-        let whole = m.get(0).unwrap();
-        let is_close = whole.as_str().starts_with("</");
-        let is_self_close = !is_close && m.get(1).map(|g| g.as_str() == "/").unwrap_or(false);
-        if is_close {
-            depth -= 1;
-        } else if !is_self_close {
-            depth += 1;
-        }
+    for (_, tag_end, step) in tags_of(&joined, "div") {
+        depth += step;
         if depth <= 0 {
-            let lines_before = joined[..whole.end()].matches('\n').count();
+            let lines_before = joined[..tag_end].matches('\n').count();
             let candidate_end = start + lines_before;
             if candidate_end >= end {
                 end = candidate_end;
@@ -1126,25 +1243,12 @@ fn extract_inner_by_attr(text: &str, attr: &str) -> Option<String> {
     let m = opener_re.captures(&masked)?;
     let tag_name = m[1].to_string();
     let whole = m.get(0).unwrap();
-    let inner_start = whole.end();
-    let tag_re = Regex::new(&format!(
-        r"<(?:/)?{}(?-u:\b)[^>]*>",
-        regex::escape(&tag_name)
-    ))
-    .ok()?;
-    let self_close_re = Regex::new(&format!(r"/{}*>$", WS)).unwrap();
+    let inner_start = tag_end(text, whole.start())?;
     let mut depth = 1i64;
-    for t in tag_re.find_iter(&masked[inner_start..]) {
-        let s = t.as_str();
-        let is_close = s.starts_with("</");
-        let is_self_close = !is_close && self_close_re.is_match(s);
-        if is_close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(text[inner_start..inner_start + t.start()].to_string());
-            }
-        } else if !is_self_close {
-            depth += 1;
+    for (start, _, step) in tags_of(&masked[inner_start..], &tag_name) {
+        depth += step;
+        if depth == 0 {
+            return Some(text[inner_start..inner_start + start].to_string());
         }
     }
     None
@@ -1811,7 +1915,92 @@ mod carbonize_tests {
 #[cfg(test)]
 mod bake_tests {
     use super::*;
-    use std::path::PathBuf;
+
+    /// The attributes of a `<div>` can hold a `>` that ends no tag, and an apostrophe that is no quote.
+    #[test]
+    fn accept_and_discard_cut_at_the_tags_whatever_the_attributes_hold() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-accept-tags-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("Page.jsx").to_string_lossy().into_owned();
+        let shapes: [(&str, &str); 10] = [
+            ("<div>NAME</div>", "plain"),
+            ("<section>NAME<div onClick={() => close()} /></section>", "an arrow"),
+            ("<div onClick={(e) => {\n// don't bubble\ne.stopPropagation();\n}}>NAME</div>", "a comment"),
+            (r"<div onClick={() => say('don\'t')}>NAME</div>", "a backslash"),
+            ("<div onChange={() => set(v.replace(/'/g, ''))}>NAME</div>", "a regex"),
+            ("<div title={<b>Don't</b>}>NAME</div>", "text"),
+            ("<div title=\"a > b\">NAME</div>", "a quoted one"),
+            ("<div onClick={() => {\n// don't lose the draft\nclose();\n}}>\n<div onClick={(e) => {\n// clicks in here don't close it\ne.stopPropagation();\n}}>NAME</div>\n</div>", "two nested"),
+            (r"<div onClick={() => say('don\'t')}><Icon onClick={() => say('don\'t')} />NAME</div>", "an icon"),
+            (r"<div onClick={() => say('don\'t')}><>{say('can\'t')}</>NAME</div>", "a fragment"),
+        ];
+        for (shape, what) in shapes {
+            for in_variants in [true, false] {
+                let element = |name: &str| if in_variants || name == "Original" { shape.replace("NAME", name) } else { format!("<div>{name}</div>") };
+                let page = |inner: &str| format!("<main>\n{inner}\n<p>It's a footer</p>\n</main>\nexport const Other = () => {{\n}};\n");
+                let variants: Vec<String> = ["One", "Two", "Three"].iter().enumerate().map(|(n, name)| format!("<div data-impeccable-variant=\"{}\">\n{}\n</div>", n + 1, element(name))).collect();
+                let source = page(&format!(
+                    "<div data-impeccable-variants=\"ab12cd34\" style={{{{ display: \"contents\" }}}}>\n{{/* impeccable-variants-start ab12cd34 */}}\n<div data-impeccable-variant=\"original\">\n{}\n</div>\n{{/* Variants: insert below this line */}}\n{}\n{{/* impeccable-variants-end ab12cd34 */}}\n</div>",
+                    element("Original"),
+                    variants.join("\n")
+                ));
+                let lines: Vec<String> = source.split('\n').map(String::from).collect();
+                handle_discard_unlocked("ab12cd34", &lines, &file).unwrap();
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), page(&element("Original")), "discard, {what}, {in_variants}");
+                for (n, name) in [("1", "One"), ("2", "Two"), ("3", "Three")] {
+                    assert!(handle_accept_unlocked("ab12cd34", n, &lines, &file, None, None).is_ok());
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), page(&element(name)), "accept {n}, {what}, {in_variants}");
+                }
+            }
+        }
+        // A discard that could not be written says so.
+        let lines: Vec<String> = ["<!-- impeccable-variants-start ab12cd34 -->", "<div data-impeccable-variant=\"original\">", "<p>x</p>", "</div>", "<!-- impeccable-variants-end ab12cd34 -->"].map(String::from).to_vec();
+        assert!(handle_discard_unlocked("ab12cd34", &lines, &tmp.join("no-such-folder/page.html").to_string_lossy()).is_err());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#96: what is offered to be replaced is the wrapper and nothing beside it, or nothing.
+    #[test]
+    fn a_wrapper_is_replaced_only_where_it_is_clear() {
+        let page = |original: &str, variant: &str, after: &str| {
+            format!("<main>\n<div data-impeccable-variants=\"ab12cd34\" style={{{{ display: \"contents\" }}}}>\n{{/* impeccable-variants-start ab12cd34 */}}\n<div data-impeccable-variant=\"original\">\n{original}\n</div>\n{variant}\n{{/* impeccable-variants-end ab12cd34 */}}\n</div>\n{after}\n</main>")
+        };
+        let look = |text: &str| written_wrapper("ab12cd34", &text.split('\n').map(String::from).collect::<Vec<_>>(), "Page.jsx");
+        let veil = "<div className=\"veil\" onClick={() => close({ a: '}' })} />";
+        let variant = format!("<div data-impeccable-variant=\"1\">\n{veil}\n</div>");
+        for original in ["<h1>Hi</h1>".to_string(), format!("<section>{veil}</section>"), "<div title=\"a > b\">Hi</div>".to_string()] {
+            let w = look(&page(&original, &variant, "<p>the user's</p>")).unwrap();
+            assert_eq!((w.range.start_line, w.range.end_line, w.variants), (1, Some(10), 1), "{original}");
+            assert_eq!(w.original.unwrap(), [original]);
+        }
+        let marked = |text: &str| has_session_markers("ab12cd34", &text.split('\n').map(String::from).collect::<Vec<_>>());
+        assert!(!marked("<main>\n<h1>Hi</h1>\n</main>") && marked("{/* impeccable-variants-end ab12cd34 */}"));
+        let good = page("<h1>Hi</h1>", &variant, "");
+        for (what, text) in [
+            ("one marker", good.replace("{/* impeccable-variants-end ab12cd34 */}\n", "")),
+            ("markup after the marker", good.replace("impeccable-variants-end ab12cd34 */}", "impeccable-variants-end ab12cd34 */}\n<p>the user's</p>")),
+            ("a style of the user's", page("<h1>Hi</h1><style>h1 { top: 0 }</style>", &variant, "")),
+            ("no original", page("", &variant, "")),
+            ("an open tag", page("<div>Hi", &variant, "")),
+        ] {
+            assert!(look(&text).is_err(), "{what}: {text}");
+        }
+        // Outside JSX the markers are around the wrapper. The original ends where its own tag does.
+        for (file, veil) in [
+            ("Page.vue", r#"<div @click="n > 1 && go()" />"#),
+            ("Page.astro", "<div data-n={n > 1} />"),
+            ("Page.svelte", "<div onclick={() => close()} />"),
+        ] {
+            let text = format!("<main>\n<!-- impeccable-variants-start ab12cd34 -->\n<div data-impeccable-variants=\"ab12cd34\">\n<div data-impeccable-variant=\"original\">\n{veil}\n</div>\n<div data-impeccable-variant=\"1\">\n{veil}\n</div>\n</div>\n<!-- impeccable-variants-end ab12cd34 -->\n<p>the user's</p>\n</main>");
+            let w = written_wrapper("ab12cd34", &text.split('\n').map(String::from).collect::<Vec<_>>(), file).unwrap();
+            assert_eq!((w.range.start_line, w.range.end_line, w.variants), (1, Some(10), 1), "{file}");
+            assert_eq!(w.original.unwrap(), [veil], "{file}");
+            // An open tag in the original runs on into the variants.
+            let open = text.replacen(veil, "<div>Hi", 1);
+            assert!(written_wrapper("ab12cd34", &open.split('\n').map(String::from).collect::<Vec<_>>(), file).is_err(), "{file}: {open}");
+        }
+    }
+    use std::path::{Path, PathBuf};
 
     const SESSION: &str = "ab12cd34";
 
@@ -1833,6 +2022,12 @@ mod bake_tests {
         )
     }
 
+    /// The journals are signed with a key in the home folder: not the one of who runs the tests.
+    fn test_env() -> Env {
+        let home = std::env::temp_dir().join(format!("impeccable-accept-home-{}", std::process::id()));
+        std::env::vars().chain([("HOME".to_string(), home.to_string_lossy().into_owned())]).collect()
+    }
+
     /// A project whose session journal says the overlay saw the anchor
     /// `div.pricing-grid` match exactly one element.
     fn project(tag: &str) -> PathBuf {
@@ -1848,7 +2043,7 @@ mod bake_tests {
         std::fs::write(dir.join("src/styles.css"), ".pricing-grid { display: grid; gap: 20px; }\n.pricing-card { padding: 20px; }\n").unwrap();
         std::fs::write(dir.join("index.html"), "<html><body><div id=\"root\"></div></body></html>").unwrap();
         std::fs::write(dir.join("package.json"), "{\"name\":\"t\"}").unwrap();
-        let env: Env = std::env::vars().collect();
+        let env = test_env();
         let mut generate = json!({ "type": "generate", "id": SESSION, "count": 3, "pageUrl": "/", "action": "bolder" });
         if let Some(element) = element {
             generate["element"] = element;
@@ -1859,9 +2054,9 @@ mod bake_tests {
         dir
     }
 
-    fn accept(dir: &PathBuf, args: &[&str]) -> Value {
-        let env: Env = std::env::vars().collect();
-        let (mut io, captured) = Io::captured("", dir.clone(), env);
+    fn accept(dir: &Path, args: &[&str]) -> Value {
+        let env = test_env();
+        let (mut io, captured) = Io::captured("", dir.to_path_buf(), env);
         let argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let code = run(&argv, &mut io);
         drop(io);
@@ -1903,9 +2098,28 @@ mod bake_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// impeccable#45: the poll passes the page's url as one argument.
+    #[test]
+    fn a_page_url_in_one_argument_names_the_page_to_scrub() {
+        let env = test_env();
+        let dir = project("page-url");
+        let cwd = dir.to_string_lossy().into_owned();
+        let entries = ["/", "/other"]
+            .iter()
+            .map(|page| json!({ "id": page, "pageUrl": page, "ops": [{ "ref": "a", "originalText": "Starter", "newText": "Begin" }] }))
+            .collect();
+        crate::manual_edits::buffer::write_buffer(&cwd, &env, &crate::manual_edits::buffer::Buffer { entries }).unwrap();
+        let result = accept(&dir, &["--id", SESSION, "--variant", "2", "--page-url=/"]);
+        assert_eq!(result["handled"], json!(true), "{result}");
+        let left = crate::manual_edits::buffer::read_buffer(&cwd, &env).entries;
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0]["pageUrl"], json!("/other"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn no_session_bakes_without_the_flag_the_generate_lane_included() {
-        let env: Env = std::env::vars().collect();
+        let env = test_env();
         // Plain live: no origin, no flag -> the carbonize block, as before.
         let dir = project("origin");
         let plain = accept(&dir, &["--id", SESSION, "--variant", "2"]);

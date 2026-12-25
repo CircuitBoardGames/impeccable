@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { REPO_ROOT } from './lib.mjs';
+import { REPO_ROOT, homeOf } from './lib.mjs';
 
 export const LIVE_FILES = ['.impeccable/**', '.gitignore', '.gitfake/**', 'node_modules/.impeccable-live/**'];
 
@@ -27,6 +27,17 @@ export function write(ws, rel, content) {
   fs.writeFileSync(abs, content);
 }
 
+/**
+ * A record that counts as the live server's own: it names the file it is in (impeccable#126). Written twice: the second write
+ * keeps the file, and with it the number.
+ */
+export function writeServerRecord(ws, record) {
+  const rel = '.impeccable/live/server.json';
+  write(ws, rel, '');
+  const { ino, birthtimeNs } = fs.statSync(path.join(ws, rel), { bigint: true });
+  write(ws, rel, JSON.stringify({ ...record, file: `${ino}.${birthtimeNs}` }));
+}
+
 export function rm(ws, rel) {
   fs.rmSync(path.join(ws, rel), { recursive: true, force: true });
 }
@@ -37,11 +48,31 @@ export function linkSvelte(ws) {
   fs.symlinkSync(path.join(REPO_ROOT, 'node_modules', 'svelte'), path.join(ws, 'node_modules', 'svelte'), 'dir');
 }
 
+/**
+ * One journal line as the engine writes it: signed with the key in the case's own home (impeccable#95, journal_key.rs).
+ * An unsigned one is not read.
+ */
+export function signLine(ws, id, line) {
+  const file = path.join(homeOf(ws), '.impeccable', 'live-journal.key');
+  if (!fs.existsSync(file)) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '', { mode: 0o600 });
+    // The key counts only in the file whose number (its inode, and when it was made) stands beside it.
+    const { ino, birthtimeNs } = fs.statSync(file, { bigint: true });
+    const number = process.platform === 'win32' ? 0 : birthtimeNs > 0n ? `${ino}.${birthtimeNs}` : ino;
+    fs.writeFileSync(file, `${'ab'.repeat(32)} ${number}\n`);
+  }
+  const key = fs.readFileSync(file, 'utf8').split(' ')[0];
+  const text = ['impeccable-live-1', 'journal', fs.realpathSync(ws), id, line].join('\n');
+  const mac = crypto.createHmac('sha256', key).update(text).digest('hex');
+  return `${line.slice(0, -1)},"mac":"${mac}"}`;
+}
+
 /** Append fixed-timestamp journal entries for a session (session-store format). */
 export function writeJournal(ws, id, events) {
-  const lines = events.map((event, i) => JSON.stringify({
+  const lines = events.map((event, i) => signLine(ws, id, JSON.stringify({
     seq: i + 1, id, type: event.type, ts: `2026-08-01T10:0${i % 10}:00.000Z`, event: { id, ...event },
-  }));
+  })));
   write(ws, `.impeccable/live/sessions/${id}.jsonl`, lines.join('\n') + '\n');
 }
 

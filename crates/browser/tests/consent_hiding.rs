@@ -116,6 +116,7 @@ const KEEP: ScanOptions = ScanOptions {
     keep_overlays: false,
     unreported_rules: Vec::new(),
     ignored_linked_stylesheet: None,
+    scan_root: None,
 };
 
 #[test]

@@ -83,7 +83,7 @@ fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().map_or(false, num_truthy),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(num_truthy),
         Some(Value::String(s)) => !s.is_empty(),
         Some(_) => true,
     }
@@ -1759,6 +1759,7 @@ pub fn layer_under_text(dom: &dyn Dom, el: ElId) -> LayerUnder {
     layer_under_text_found(dom, el).0
 }
 
+#[allow(clippy::too_many_arguments)]
 /// [`layer_under_text`], with the box the climb found the paint on where the
 /// climb decided it (`None` for an ancestor's fill and for the hit-test
 /// answer).
@@ -4409,7 +4410,8 @@ pub fn finish_analysis(candidate: &Value, text_color: &Rgba, samples: &[Value], 
     // A point left to the pixels can hide a failure: the readable points may
     // fail the text without it, never pass it.
     let uncertain_pass = straddles && n > 0 && !(measured < threshold);
-    if n < math_min(3.0, points_len as f64) as usize || uncertain_pass {
+    // At least one, also where there are no points: the percentiles below need it (impeccable#55).
+    if n < points_len.clamp(1, 3) || uncertain_pass {
         let mut uniq: Vec<&str> = Vec::new();
         for r in &unresolved_reasons {
             if !r.is_empty() && !uniq.contains(&r.as_str()) {
@@ -4740,6 +4742,8 @@ mod tests {
         assert_eq!(out["status"], "fail");
         assert_eq!(out["confidence"], "medium");
         assert_eq!(out["finding"]["snippet"], "browser contrast 4.4:1 median 4.4:1 (need 4.5:1) via solid-background \"Hello\"");
+        let none = finish_analysis(&candidate, &tc, &[], 0);
+        assert_eq!((&none["status"], &none["reason"]), (&json!("unresolved"), &json!("not enough readable samples")));
         let out2 = finish_analysis(&candidate, &tc, &samples[..1], 3);
         assert_eq!(out2["status"], "unresolved");
         assert_eq!(out2["reason"], "not enough readable samples");

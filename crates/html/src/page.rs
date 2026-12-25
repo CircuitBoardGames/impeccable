@@ -25,7 +25,7 @@ use impeccable_core::js::{self, number_to_string, parse_float};
 use impeccable_core::js_ext_b::{slice_utf16_prefix, utf16_len};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 static WS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(&format!("{}+", js::WS)).expect("WS_RE"));
 
@@ -81,7 +81,7 @@ pub fn check_static_page_typography(doc: &StaticDocument) -> Vec<RuleHit> {
 /// `content-visibility` entry, so a declared `content-visibility: hidden`
 /// never reaches the static computed style.
 fn is_rendered_type_element(el: &StaticElement<'_>) -> bool {
-    let mut current = Some(el.clone());
+    let mut current = Some(*el);
     while let Some(node) = current {
         if node.get_attribute("hidden").is_some() {
             return false;
@@ -436,14 +436,20 @@ fn is_dialog_card(outer: &StaticElement<'_>) -> bool {
 pub fn check_page_layout(doc: &StaticDocument) -> Vec<RuleHit> {
     let mut findings = Vec::new();
     let all = doc.query_selector_all("*");
+    // Each element is asked once, not once for each one below it: a page can be nested thousands deep (impeccable#58).
+    let cards: HashSet<ego_tree::NodeId> = all.iter().filter(|el| is_card_like(el)).map(|el| el.id()).collect();
+    // The nearest card above each element that is in one. A parent comes before what is in it.
+    let mut card_above: HashMap<ego_tree::NodeId, StaticElement<'_>> = HashMap::new();
     let mut flagged: Vec<StaticElement<'_>> = Vec::new();
     // The panel each flagged card sits in, beside it.
     let mut outers: Vec<StaticElement<'_>> = Vec::new();
     for el in &all {
-        if !is_card_like(el) {
+        let above = el.parent_element().and_then(|p| if cards.contains(&p.id()) { Some(p) } else { card_above.get(&p.id()).copied() });
+        let Some(outer) = above else {
             continue;
-        }
-        if flagged.contains(el) {
+        };
+        card_above.insert(el.id(), outer);
+        if !cards.contains(&el.id()) {
             continue;
         }
         let tag = el.tag_lower();
@@ -461,15 +467,16 @@ pub fn check_page_layout(doc: &StaticDocument) -> Vec<RuleHit> {
         if OVERLAY_CLASS_RE.is_match(cls) {
             continue;
         }
+        if is_dialog_card(&outer) || frames_embedded_content(el, &outer) {
+            continue;
+        }
+        flagged.push(*el);
+        outers.push(outer);
+    }
+    let mut above_a_flagged: HashSet<ego_tree::NodeId> = HashSet::new();
+    for el in &flagged {
         let mut parent = el.parent_element();
-        while let Some(p) = parent {
-            if is_card_like(&p) {
-                if !is_dialog_card(&p) && !frames_embedded_content(el, &p) {
-                    flagged.push(*el);
-                    outers.push(p);
-                }
-                break;
-            }
+        while let Some(p) = parent.filter(|p| above_a_flagged.insert(p.id())) {
             parent = p.parent_element();
         }
     }
@@ -477,18 +484,19 @@ pub fn check_page_layout(doc: &StaticDocument) -> Vec<RuleHit> {
     // naming it and counting the rest (taste call r14-t5). A mockup's panel
     // and a page's panel never share a finding.
     let mut panels: Vec<(StaticElement<'_>, Option<String>, String, usize)> = Vec::new();
+    let mut panel_of: HashMap<(ego_tree::NodeId, bool), usize> = HashMap::new();
     for (el, outer) in flagged.iter().zip(&outers) {
-        let is_ancestor_of_flagged = flagged
-            .iter()
-            .any(|other| other != el && el.contains(other));
-        if !is_ancestor_of_flagged {
+        if !above_a_flagged.contains(&el.id()) {
             // A mockup's panels report as advisory
             // (decision r6-t3-nested-cards-mockups).
-            let severity = crate::decorative_text::box_in_mockup(el)
-                .then(|| impeccable_core::checks::rules::ADVISORY_SEVERITY.to_string());
-            match panels.iter_mut().find(|(o, s, _, _)| o == outer && *s == severity) {
-                Some(panel) => panel.3 += 1,
-                None => panels.push((*outer, severity, el.tag_lower(), 0)),
+            let in_mockup = crate::decorative_text::box_in_mockup(el);
+            let severity = in_mockup.then(|| impeccable_core::checks::rules::ADVISORY_SEVERITY.to_string());
+            match panel_of.get(&(outer.id(), in_mockup)) {
+                Some(&panel) => panels[panel].3 += 1,
+                None => {
+                    panel_of.insert((outer.id(), in_mockup), panels.len());
+                    panels.push((*outer, severity, el.tag_lower(), 0));
+                }
             }
         }
     }

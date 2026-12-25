@@ -2,20 +2,23 @@
 //! persist the roots manifest, check config, start/reuse the helper server,
 //! inject, scan for config drift, print the boot payload.
 
-use crate::config::{glob_to_regex, resolve_files, LiveConfig};
+use crate::config::{glob_to_regex, page_files, LiveConfig};
 use crate::instructions::boot_instructions;
 use crate::live_target::resolve_live_target;
 use crate::manifests::write_roots_manifest;
-use crate::paths::read_live_server_info;
-use crate::roots::{resolve_roots, RootsResult};
+use crate::paths::{read_live_server_info, unused_record};
+use crate::roots::{linked_state, linked_state_folder, resolve_roots, RootsResult, LINKED_STATE_HINT};
 use crate::server;
 use crate::util::{
     exists, is_dir, json_compact, json_pretty, jsp, pid_reachable, println, read_dir_raw, safe_read,
 };
 use impeccable_common::Io;
 use impeccable_context::context::resolve_target_selection;
+use impeccable_context::links::{links_message, refused_link, ContextLink};
 use impeccable_context::surface_briefs::resolve_surface_brief;
 use serde_json::{json, Map, Value};
+
+const GIT_IGNORE_NOTE: &str = "This project's .gitignore is a link that leads out of it, or to nothing, so nothing was written to it: git does not ignore live mode's own files here, server.json with its token among them. Tell the user to keep .impeccable/live/server.json out of every commit.";
 
 const HELP: &str = "Usage: impeccable live
 
@@ -112,6 +115,55 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         .map(Value::String)
         .unwrap_or(Value::Null);
 
+    // The repository's folder gets the pointer to this app. Before all that follows: `document` writes into that folder too.
+    let linked = linked_state(&roots.app_root, &env)
+        .or_else(|| linked_state_folder(&roots.repo_root).map(|rel| jsp::join(&[&roots.repo_root, &rel])));
+    if let Some(path) = linked {
+        let payload = json!({
+            "ok": false,
+            "error": "state_folder_not_real",
+            "path": path,
+            "hint": LINKED_STATE_HINT,
+        });
+        println(io, &json_pretty(&payload));
+        return 0;
+    }
+
+    let mut brief_roots: Vec<String> = Vec::new();
+    for dir in [
+        Some(roots.app_root.clone()),
+        roots.context_root.clone(),
+        Some(roots.repo_root.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !brief_roots
+            .iter()
+            .any(|d| jsp::resolve(d, &[]) == jsp::resolve(&dir, &[]))
+        {
+            brief_roots.push(dir);
+        }
+    }
+    let cwds = [active_cwd.as_str(), roots.repo_root.as_str(), live_target.original_cwd.as_str()];
+    let briefs: Vec<_> = brief_roots
+        .iter()
+        .map(|root| resolve_surface_brief(root, live_target.absolute_target_path.as_deref(), &cwds, &env))
+        .collect();
+    // impeccable#135. Before `context_missing`: `init` and `document` would write through such a link.
+    let links: Vec<ContextLink> = [&roots.product_path, &roots.design_path]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| refused_link(p, &cwds, &env))
+        .chain(briefs.iter().flat_map(|b| b.links.clone()))
+        .map(|l| ContextLink { path: jsp::relative("/", &live_target.original_cwd, &l.path), ..l })
+        .collect();
+    if !links.is_empty() {
+        let payload = json!({ "ok": false, "error": "context_is_a_link", "message": links_message(&links), "links": links });
+        println(io, &json_pretty(&payload));
+        return 0;
+    }
+
     let product = read_nonempty(roots.product_path.as_deref()).filter(|s| !s.is_empty());
     let design = read_nonempty(roots.design_path.as_deref()).filter(|s| !s.is_empty());
     let mut missing: Vec<&str> = Vec::new();
@@ -182,6 +234,11 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     let check_result = check_result.unwrap_or(Value::Null);
 
     // 2. Start (or reuse) the server.
+    let unused = unused_record(&active_cwd, &env);
+    if let Some(unused) = unused.as_ref().filter(|u| u.running) {
+        println(io, &json_compact(&json!({ "ok": false, "error": "server_record_not_ours", "path": unused.path, "hint": unused.note })));
+        return 0;
+    }
     let Some(server_info) = ensure_server_running(&active_cwd, io) else {
         println(
             io,
@@ -229,34 +286,32 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 1;
     }
 
-    // 4. Drift scan.
+    // 4. Drift scan. The answer of the check does not hold a config that is a link out of the project (impeccable#146).
+    let config_path = crate::paths::resolve_live_config_path(&active_cwd, &env);
     let config = LiveConfig {
-        raw: check_result.get("config").cloned().unwrap_or(Value::Null),
+        raw: impeccable_context::util::read_json(&config_path).unwrap_or(Value::Null),
     };
-    let resolved_files = resolve_files(&active_cwd, &config);
-    let drift = scan_for_drift(&active_cwd, &resolved_files, &config);
+    let (resolved_files, refused_files) = page_files(&active_cwd, &config);
+    let elsewhere = crate::live_inject::config_is_elsewhere(&config_path, &active_cwd, &env);
+    // A name that is not there is known from the config alone.
+    let (resolved_files, not_there): (Vec<String>, Vec<String>) =
+        resolved_files.into_iter().partition(|file| !elsewhere || exists(&jsp::resolve(&active_cwd, &[file])));
+    let refused_files = crate::live_inject::entries_to_show([refused_files, not_there].concat(), elsewhere);
+    // Its hint says to change the config.
+    let drift = if elsewhere { Value::Null } else { scan_for_drift(&active_cwd, &resolved_files, &config) };
+    // The inject refuses some of the pages for what they are (impeccable#121).
+    let unfit: Vec<&Value> = inject_result.iter().filter_map(|r| r["results"].as_array()).flatten().filter(|r| r["hint"].is_string()).collect();
+    let (unfit_files, resolved_files): (Vec<String>, Vec<String>) =
+        resolved_files.into_iter().partition(|file| unfit.iter().any(|r| r["file"] == file.as_str()));
+    let refused_files = [refused_files, unfit_files].concat();
+    let refused_notes: Vec<&Value> = unfit.iter().map(|r| &r["hint"]).collect();
+    let csp_notes: Vec<&Value> =
+        inject_result.iter().filter_map(|r| r["results"].as_array()).flatten().filter_map(|r| r.get("cspNote")).collect();
 
     // 5. Surface brief.
     let mut surface_brief: Option<String> = None;
     let mut surface_brief_path: Option<String> = None;
-    let mut brief_roots: Vec<String> = Vec::new();
-    for dir in [
-        Some(roots.app_root.clone()),
-        roots.context_root.clone(),
-        Some(roots.repo_root.clone()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !brief_roots
-            .iter()
-            .any(|d| jsp::resolve(d, &[]) == jsp::resolve(&dir, &[]))
-        {
-            brief_roots.push(dir);
-        }
-    }
-    for root in &brief_roots {
-        let resolved = resolve_surface_brief(root, live_target.absolute_target_path.as_deref());
+    for resolved in briefs {
         let Some(brief) = resolved.brief else {
             continue;
         };
@@ -326,7 +381,29 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         "surfaceBriefPath": surface_brief_path,
         "_instructions": boot_instructions(&self_cmd),
     });
+    let status = server_info.get("port").and_then(Value::as_i64).and_then(|p| server::fetch_status(p, &token_for_probe));
     if let Some(obj) = payload.as_object_mut() {
+        if let Some(warning) = status.as_ref().and_then(|s| s.get("sessionWarning")) {
+            obj.insert("sessionWarning".into(), warning.clone());
+        }
+        if let Some(unused) = unused {
+            obj.insert("serverNote".into(), json!(unused.note));
+        }
+        if inject_result.as_ref().is_some_and(|r| r.pointer("/gitIgnore/error").is_some()) {
+            obj.insert("gitIgnoreNote".into(), json!(GIT_IGNORE_NOTE));
+        }
+        if elsewhere {
+            obj.insert("liveConfigNote".into(), json!(LINKED_CONFIG_NOTE));
+        }
+        if !refused_files.is_empty() {
+            obj.insert("refusedFiles".into(), json!(refused_files));
+        }
+        if !refused_notes.is_empty() {
+            obj.insert("refusedNotes".into(), json!(refused_notes));
+        }
+        if !csp_notes.is_empty() {
+            obj.insert("cspNotes".into(), json!(csp_notes));
+        }
         if no_live_bar {
             obj.insert("liveBarHidden".into(), json!(live_bar_hidden));
         }
@@ -381,6 +458,8 @@ fn ensure_server_running(cwd: &str, io: &Io) -> Option<Value> {
     }
     server::spawn_detached(cwd, &io.env)
 }
+
+const LINKED_CONFIG_NOTE: &str = "The live config is reached through a link that leads out of the project. It is used, and not quoted. Do not open it or write to it, also where a reference says to change it: the change would go to where the link leads. Tell the user; they can replace the link by a copy.";
 
 /// JS: scanForDrift(rootDir, resolvedFiles, config)
 fn scan_for_drift(root_dir: &str, resolved_files: &[String], config: &LiveConfig) -> Value {
@@ -441,7 +520,7 @@ fn scan_for_drift(root_dir: &str, resolved_files: &[String], config: &LiveConfig
     }
     for root in SCAN_ROOTS {
         let abs = jsp::join(&[root_dir, root]);
-        if exists(&abs) && is_dir(&abs) {
+        if exists(&abs) && is_dir(&abs) && crate::source_search::may_search(&abs, root_dir) {
             walk(&abs, root, resolved_files, &excludes, &mut orphans);
         }
     }

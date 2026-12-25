@@ -6,7 +6,7 @@ use impeccable_common::Io;
 use impeccable_core::js;
 
 use crate::config::{
-    get_config_path, get_local_config_path, normalize_ignore_value, read_detection_config,
+    get_config_path, get_local_config_path, merge_detection_configs, normalize_ignore_value,
     read_raw_detection_config, synthetic_ignore_value, write_detection_config, DetectionConfig,
     IgnoreValueEntry,
 };
@@ -225,10 +225,17 @@ fn rel_or_abs(cwd: &str, target: &str) -> String {
     }
 }
 
-fn list(cwd: &str) -> String {
-    let merged = read_detection_config(cwd);
-    let shared = read_raw_detection_config(cwd, false);
-    let local = read_raw_detection_config(cwd, true);
+fn list(cwd: &str, is_linked: IsLinked) -> String {
+    let files = [get_config_path(cwd), get_local_config_path(cwd)];
+    let shown: Vec<String> = files.iter().filter(|file| !is_linked(file)).cloned().collect();
+    let scope = |label: &str, local: bool| {
+        if shown.contains(&files[usize::from(local)]) {
+            format_config(label, &read_raw_detection_config(cwd, local))
+        } else {
+            format!("{label}:\n  not shown: the config is reached through a link that leads out of the project, to a file that is not JSON, or to nothing. Settings that are there apply. Do not open it; tell the user.")
+        }
+    };
+    let merged = if shown.len() == files.len() { "Merged" } else { "Merged, without the config that is not shown" };
     [
         "Impeccable detector ignores".to_string(),
         format!("  shared file: {}", rel_or_abs(cwd, &get_config_path(cwd))),
@@ -237,11 +244,11 @@ fn list(cwd: &str) -> String {
             rel_or_abs(cwd, &get_local_config_path(cwd))
         ),
         String::new(),
-        format_config("Merged", &merged),
+        format_config(merged, &merge_detection_configs(&shown)),
         String::new(),
-        format_config("Shared", &shared),
+        scope("Shared", false),
         String::new(),
-        format_config("Local", &local),
+        scope("Local", true),
     ]
     .join("\n")
 }
@@ -522,8 +529,12 @@ fn clear(cwd: &str, args: &[String]) -> R<String> {
     ))
 }
 
+/// Whether a config is reached through a link that is neither shown nor written through (impeccable#146): the rule of the crate
+/// `context`, which this one does not know.
+pub type IsLinked<'a> = &'a dyn Fn(&str) -> bool;
+
 /// JS: ignores.mjs#run (with cli.js's error handling folded in).
-pub fn run(args: &[String], io: &mut Io) -> i32 {
+pub fn run(args: &[String], io: &mut Io, is_linked: IsLinked) -> i32 {
     let cwd = io.cwd.to_string_lossy().into_owned();
     let action_arg = args.first().map(String::as_str).unwrap_or("list");
     let action_arg = if action_arg.is_empty() {
@@ -542,8 +553,17 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 1;
     };
     let rest: Vec<String> = args.get(1..).unwrap_or(&[]).to_vec();
+    // An error in the options is for the action to tell.
+    let written = match parse_scope(&rest, true) {
+        Ok(scope) if scope.all => vec![get_config_path(&cwd), get_local_config_path(&cwd)],
+        Ok(scope) if scope.local => vec![get_local_config_path(&cwd)],
+        _ => vec![get_config_path(&cwd)],
+    };
     let out = match action {
-        "list" => Ok(list(&cwd)),
+        "list" => Ok(list(&cwd, is_linked)),
+        _ if written.iter().any(|file| is_linked(file)) => Err(
+            "Refusing to write the config: it is reached through a link that leads out of the project, to a file that is not JSON, or to nothing, and that file would change. Do not open it or write it in another way. Tell the user; they can replace the link by a copy.".to_string(),
+        ),
         "add-rule" => add_rule(&cwd, &rest),
         "add-file" => add_file(&cwd, &rest),
         "add-value" => add_value(&cwd, &rest),

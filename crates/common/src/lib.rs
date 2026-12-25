@@ -12,6 +12,7 @@ pub mod http;
 pub mod jsp;
 pub mod launcher;
 pub mod proc;
+pub mod scan_path;
 #[cfg(feature = "seed")]
 pub mod seed;
 

@@ -69,6 +69,10 @@ On Codex, open `/skills` or type `$impeccable` instead of the slash command.
 
 Live mode edits a local checkout only; don't inject it into a deployed site or weaken a production CSP to make it work. Applying copy edits runs your `package.json`'s optional `impeccable:manual-edit-validate` script with your permissions, so review it before using live mode in an unfamiliar repo.
 
+Live mode also loads two packages from the project's own `node_modules`, and their code runs with your user permissions: `@babel/parser`, to check an edited `.ts`, `.tsx` or `.jsx` file after an Apply, and `svelte/compiler`, when it wraps, checks or accepts a variant in a Svelte project. A checkout that ships its own copy of either one runs that copy.
+
+Do not use live mode on a machine that other people can log in to. The page carries the token of the local helper, and any user of that machine can read it from the page. With it they can read files of the project, and stage and apply edits to its source.
+
 Apply sends staged copy edits to your chat agent while a live session is polling. If none has polled in the last minute, it runs the `codex` CLI from your PATH instead (or `claude` when codex is missing), with approvals, permission checks, and sandboxing off (`--dangerously-bypass-approvals-and-sandbox` or `--permission-mode bypassPermissions`) and your environment inherited. Its prompt carries the staged edits, the edited elements' HTML and nearby text, the page URL, and candidate source paths. Set `IMPECCABLE_LIVE_COPY_AGENT=chat` in the environment that starts live mode to keep Apply in your chat session, or `off` to disable Apply. The server reads it once at startup.
 
 ## Three ways to run the detector

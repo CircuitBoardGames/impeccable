@@ -490,6 +490,8 @@ static HTML_STYLE_BLOCK_RE: Lazy<Regex> =
 /// many elements matched it), `source_after_unwrap` the source file with the
 /// variant unwrapped (to find its own `<style>` block when the file is
 /// HTML-like).
+// Positional parameters kept; an options struct would only rename the same inputs.
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     cwd: &str,
     target_file: &str,
@@ -544,6 +546,9 @@ pub fn appended_block(plan: &BakePlan, session_id: &str, variant_num: &str) -> S
     )
 }
 
+/// An append holds the lock for one read and one write.
+const CSS_LOCK_WAIT_MS: f64 = 5_000.0;
+
 /// Write the bake: the stylesheet (or the page's last own `<style>` block)
 /// gets the rules, the source file gets the unwrapped variant. The source
 /// is verified clean before anything is written.
@@ -553,6 +558,8 @@ pub fn apply(
     variant_num: &str,
     target_file: &str,
     source_after_unwrap: &str,
+    cwd: &str,
+    env: &crate::util::Env,
 ) -> Result<Value, String> {
     let block = appended_block(plan, session_id, variant_num);
     let source_text = match &plan.css_file {
@@ -577,22 +584,93 @@ pub fn apply(
             findings.iter().filter_map(|f| f.get("why").and_then(Value::as_str)).collect::<Vec<_>>().join("; ")
         ));
     }
+    let write_source = || crate::util::write_file_atomic(target_file, &source_text).map_err(|e| format!("could not write {}: {}", target_file, e));
     if let Some(css_file) = &plan.css_file {
-        let existing = crate::util::safe_read(css_file).unwrap_or_default();
-        let joined = if existing.ends_with('\n') || existing.is_empty() {
-            format!("{}{}", existing, block.trim_start_matches('\n'))
-        } else {
-            format!("{}\n{}", existing, block.trim_start_matches('\n'))
-        };
-        std::fs::write(css_file, joined).map_err(|e| format!("could not write {}: {}", css_file, e))?;
+        // The caller holds the lock of the source file, and accepts in two files can share a stylesheet: without a lock of its own,
+        // one's rules were lost (impeccable#59). Nobody waits for a source file's lock with a stylesheet's in hand.
+        crate::source_lock::with_source_lock(css_file, &format!("bake:{session_id}"), cwd, env, CSS_LOCK_WAIT_MS, || {
+            // One that cannot be read is not an empty one.
+            let existing = std::fs::read_to_string(css_file).map_err(|e| format!("could not read {}: {}", css_file, e))?;
+            // An accept that was killed between the two writes left its rules here, and is run again.
+            let block = block.trim_start_matches('\n');
+            let existing = existing.replacen(block, "", 1);
+            let joined = if existing.ends_with('\n') || existing.is_empty() {
+                format!("{}{}", existing, block)
+            } else {
+                format!("{}\n{}", existing, block)
+            };
+            crate::util::write_file_atomic(css_file, &joined).map_err(|e| format!("could not write {}: {}", css_file, e))?;
+            // Without the variant in the source its rules are to go too: the accept is then finished in another way, with its own.
+            write_source().map_err(|e| match crate::util::write_file_atomic(css_file, &existing) {
+                Ok(()) => e,
+                Err(back) => format!("{e}, and its rules could not be taken out of {css_file} again: {back}"),
+            })
+        })
+        .map_err(|e| format!("could not lock {}: {}", css_file, e.message))??;
+    } else {
+        write_source()?;
     }
-    std::fs::write(target_file, source_text).map_err(|e| format!("could not write {}: {}", target_file, e))?;
     Ok(json!({ "rules": plan.rules, "anchor": plan.anchor }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// impeccable#59: accepts in several files that share a stylesheet, at the same time.
+    #[test]
+    fn accepts_at_the_same_time_all_keep_their_rules() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-bake-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        let (cwd, env) = (tmp.to_string_lossy().into_owned(), crate::util::Env::new());
+        let css = tmp.join("styles.css");
+        let accept = &|n: usize| {
+            let plan = BakePlan { css_file: Some(css.to_string_lossy().into_owned()), css: format!(".rule-{n}- {{ color: red }}"), anchor: "p".into(), restored: vec![], rules: 1 };
+            let target = tmp.join(format!("page-{n}.html"));
+            apply(&plan, "ab12cd34", "1", &target.to_string_lossy(), "<p>x</p>\n", &cwd, &env)
+        };
+        std::fs::write(&css, "p { margin: 0 }\n").unwrap();
+        for round in 0..5 {
+            std::thread::scope(|s| {
+                for n in 0..6 {
+                    s.spawn(move || accept(round * 6 + n).unwrap());
+                }
+            });
+        }
+        let text = std::fs::read_to_string(&css).unwrap();
+        assert!(text.starts_with("p { margin: 0 }\n"), "{text}");
+        for n in 0..30 {
+            assert_eq!(text.matches(&format!(".rule-{n}- ")).count(), 1, "{n}: {text}");
+        }
+        // The rounds above can pass by luck without the lock. An accept waits while somebody else holds that of the stylesheet.
+        std::thread::scope(|s| {
+            let waiting = crate::source_lock::with_source_lock(&css.to_string_lossy(), "test", &cwd, &env, 0.0, || {
+                let waiting = s.spawn(move || accept(30).unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert_eq!(std::fs::read_to_string(&css).unwrap(), text);
+                waiting
+            });
+            waiting.unwrap().join().unwrap();
+        });
+        assert!(std::fs::read_to_string(&css).unwrap().contains(".rule-30- "));
+        std::fs::write(&css, &text).unwrap();
+        // Killed after the stylesheet was written, and run again: the rules are there once.
+        accept(0).unwrap();
+        let again = std::fs::read_to_string(&css).unwrap();
+        assert!(again.matches(".rule-0- ").count() == 1 && again.len() == text.len(), "{again}");
+        std::fs::write(&css, &text).unwrap();
+        // Without the source its rules are not left behind.
+        let plan = BakePlan { css_file: Some(css.to_string_lossy().into_owned()), css: ".alone { top: 0 }".into(), anchor: "p".into(), restored: vec![], rules: 1 };
+        let nowhere = tmp.join("no-such-folder/page.html");
+        assert!(apply(&plan, "ab12cd34", "1", &nowhere.to_string_lossy(), "<p>x</p>\n", &cwd, &env).unwrap_err().contains("page.html"));
+        assert_eq!(std::fs::read_to_string(&css).unwrap(), text);
+        // A stylesheet that cannot be read is left alone, and the accept says so.
+        std::fs::write(&css, b"p::after { content: '\xff' }\n").unwrap();
+        assert!(accept(99).unwrap_err().contains("could not read"));
+        assert_eq!(std::fs::read(&css).unwrap(), b"p::after { content: '\xff' }\n");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 
     #[test]
     fn scope_selectors_rewrite_onto_the_element() {

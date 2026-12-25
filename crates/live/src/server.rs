@@ -28,10 +28,11 @@ pub fn probe_status(port: u16, token: &str, timeout_ms: u64) -> bool {
 }
 
 /// JS: `fetch('http://localhost:PORT/status?token=TOKEN')` then `res.json()`;
-/// None on any failure or non-2xx.
+/// None on any failure or non-2xx, and from a server that does not answer in five seconds: a stopped one would hold the
+/// command for ever.
 pub fn fetch_status(port: i64, token: &str) -> Option<Value> {
     let url = format!("http://localhost:{}/status?token={}", port, token);
-    let res = ureq::get(&url).call().ok()?;
+    let res = ureq::get(&url).timeout(std::time::Duration::from_secs(5)).call().ok()?;
     if !(200..300).contains(&res.status()) {
         return None;
     }
@@ -50,6 +51,17 @@ pub fn post_poll(port: i64, body: &Value) -> Option<Value> {
         return None;
     }
     res.into_json::<Value>().ok()
+}
+
+/// The discard of the server that runs for this project: it also ends the applies (impeccable#132). None if there is no server, and
+/// Some(None) if it did not do it. It can wait 10 s for the list.
+pub fn post_discard(cwd: &str, env: &Env, page_url: Option<&str>) -> Option<Option<Value>> {
+    let (info, _) = read_live_server_info(cwd, env)?;
+    let encoded = crate::util::encode_uri_component;
+    let page = page_url.map(|url| format!("&pageUrl={}", encoded(url))).unwrap_or_default();
+    let url = format!("http://localhost:{}/manual-edit-discard?token={}{page}", info.port?, encoded(&info.token.unwrap_or_default()));
+    let answer = ureq::post(&url).timeout(Duration::from_secs(15)).send_string("").ok();
+    Some(answer.and_then(|answer| answer.into_json::<Value>().ok()))
 }
 
 /// JS: `runScript('live-server.mjs', ['--background'])` from live.mjs: spawn

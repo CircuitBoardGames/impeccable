@@ -420,6 +420,8 @@ pub struct Selector {
 
 impl Selector {
     /// Parse a selector list; `Err(())` where Chrome would throw `SyntaxError`.
+    // Public API: `Err(())` is JS `SyntaxError`, which carries no detail the callers use.
+    #[allow(clippy::result_unit_err)]
     pub fn parse(text: &str) -> Result<Selector, ()> {
         let mut input = cssparser::ParserInput::new(text);
         let mut p = CssParser::new(&mut input);
@@ -431,7 +433,7 @@ impl Selector {
     /// Whether `el` matches any selector in the list. `scope` is the
     /// element `:scope` refers to (the `el.querySelectorAll` root), if any;
     /// with `None`, `:scope` is the document root.
-    pub fn matches(&self, snap: &Snapshot, el: u32, scope: Option<u32>) -> bool {
+    pub(crate) fn matches(&self, snap: &Snapshot, el: u32, scope: Option<u32>) -> bool {
         let mut caches = SelectorCaches::default();
         let quirks = if snap.quirks {
             QuirksMode::Quirks
@@ -564,17 +566,15 @@ impl<'a> SnapEl<'a> {
         }
     }
     fn lang(&self) -> Option<String> {
-        let mut cur = Some(*self);
-        while let Some(el) = cur {
-            if let Some(v) = el.snap.attr(el.id, "lang") {
+        for id in self.snap.ancestors_inclusive(self.id) {
+            if let Some(v) = self.snap.attr(id, "lang") {
                 return Some(v);
             }
-            if el.is_html() {
-                if let Some(v) = el.snap.attr(el.id, "xml:lang") {
+            if self.snap.ns_uri(id) == NS_XHTML {
+                if let Some(v) = self.snap.attr(id, "xml:lang") {
                     return Some(v);
                 }
             }
-            cur = el.parent_element();
         }
         None
     }
@@ -728,7 +728,7 @@ impl<'a> Element for SnapEl<'a> {
     fn has_class(&self, name: &Atom, case_sensitivity: CaseSensitivity) -> bool {
         match self.snap.attr(self.id, "class") {
             Some(v) => v
-                .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r'))
+                .split([' ', '\t', '\n', '\x0C', '\r'])
                 .any(|c| !c.is_empty() && case_sensitivity.eq(name.0.as_bytes(), c.as_bytes())),
             None => false,
         }

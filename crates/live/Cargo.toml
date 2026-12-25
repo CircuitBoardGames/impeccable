@@ -19,3 +19,7 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 sha1 = "0.10"
 getrandom = "0.2"
 markup5ever = "0.39"
+
+# The deferred-accepts file is opened O_NOFOLLOW and owner-checked (impeccable#46).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

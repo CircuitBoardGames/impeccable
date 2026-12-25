@@ -4,10 +4,11 @@
 
 use crate::inject::resolve_source_traits;
 use crate::roots::enter_live_root;
-use crate::source_search::is_generated_file;
+use crate::source_search::{is_generated_file, skipped_folders_hint};
 use crate::svelte_component::{
+    file_leaves_project,
     build_svelte_component_css_authoring, scaffold_svelte_component_insert_session,
-    should_use_svelte_component_injection,
+    session_dir_inside, should_use_svelte_component_injection,
 };
 use crate::util::{eprintln, json_compact, jsp, println};
 use crate::wrap_common::*;
@@ -94,21 +95,26 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
     let cwd = io.cwd.to_string_lossy().into_owned();
     let env = io.env.clone();
 
-    let id = nonempty(arg_val(args, "--id"));
-    let count = parse_count(arg_val(args, "--count").as_deref());
-    let position = nonempty(arg_val(args, "--position"));
-    let element_id = nonempty(arg_val(args, "--element-id"));
-    let classes = nonempty(arg_val(args, "--classes"));
-    let tag = nonempty(arg_val(args, "--tag"));
-    let query = nonempty(arg_val(args, "--query"));
-    let file_path = nonempty(arg_val(args, "--file"));
-    let text = nonempty(arg_val(args, "--text"));
+    let id = nonempty(arg_val_eq(args, "--id"));
+    let count = parse_count(arg_val_eq(args, "--count").as_deref());
+    let position = nonempty(arg_val_eq(args, "--position"));
+    let element_id = nonempty(arg_val_eq(args, "--element-id"));
+    let classes = nonempty(arg_val_eq(args, "--classes"));
+    let tag = nonempty(arg_val_eq(args, "--tag"));
+    let query = nonempty(arg_val_eq(args, "--query"));
+    let file_path = nonempty(arg_val_eq(args, "--file"));
+    let text = nonempty(arg_val_eq(args, "--text"));
     let defer_source_write = args.iter().any(|a| a == "--defer-source-write");
 
     let Some(id) = id else {
         eprintln(io, "Missing --id");
         return 1;
     };
+    // impeccable#46: the id names the session's directory, so an unsafe one is refused here, as `live accept` does.
+    if crate::paths::safe_session_id(&id).is_err() {
+        eprintln(io, "Invalid --id");
+        return 1;
+    }
     let Some(position) = position else {
         eprintln(io, "Missing --position (before | after)");
         return 1;
@@ -129,6 +135,13 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
         query.as_deref(),
     );
     let resolved = if let Some(fp) = &file_path {
+        if source_is_refused(args, fp, &cwd, io) {
+            return SOURCE_OUTSIDE_EXIT;
+        }
+        if file_leaves_project(fp, &cwd) {
+            eprintln(io, &file_outside_project(fp));
+            return 1;
+        }
         if is_generated_file(fp, &cwd) {
             eprintln(
                 io,
@@ -141,7 +154,7 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
             return 1;
         }
         match SourceFile::read(&cwd, fp) {
-            Some(file) => resolve_in_file(file, &queries, tag.as_deref(), text.as_deref()),
+            Some(file) => resolve_in_file(&id, file, &queries, tag.as_deref(), text.as_deref()),
             None => {
                 eprintln(
                     io,
@@ -151,9 +164,21 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
             }
         }
     } else {
-        resolve_in_project(&queries, &cwd, tag.as_deref(), text.as_deref())
+        resolve_in_project(&id, &queries, &cwd, tag.as_deref(), text.as_deref())
     };
+    if resolved.files().into_iter().any(|file| source_is_refused(args, file, &cwd, io)) {
+        return SOURCE_OUTSIDE_EXIT;
+    }
+    let mut written = None;
     let (file, m) = match resolved {
+        Resolution::Wrapped(file) => match crate::live_accept::wrapper_to_replace(&id, &file, true, defer_source_write, io) {
+            Ok(w) => {
+                let range = w.range;
+                written = Some(w);
+                (file, range)
+            }
+            Err(code) => return code,
+        },
         Resolution::Match(file, m) => (file, m),
         // Insert anchors on the first candidate when the text is in none.
         Resolution::TextNotInFile(file, candidates) => (file, candidates[0]),
@@ -196,12 +221,15 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
                     break;
                 }
             }
+            if generated_hit.as_ref().is_some_and(|hit| source_is_refused(args, hit, &cwd, io)) {
+                return SOURCE_OUTSIDE_EXIT;
+            }
             eprintln(
                 io,
                 &json_compact(&json!({
                     "error": if generated_hit.is_some() { "element_not_in_source" } else { "element_not_found" },
                     "fallback": "agent-driven",
-                    "hint": "See \"Handle fallback\" in live.md.",
+                    "hint": format!("See \"Handle fallback\" in live.md.{}", skipped_folders_hint(&cwd)),
                 })),
             );
             return 1;
@@ -212,7 +240,11 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
     let lines = file.lines;
 
     let start_line = m.start_line;
-    let svelte_component = should_use_svelte_component_injection(&target_file, &env);
+    // impeccable#85: a session root that resolves outside the project is not written to; the insert falls back to
+    // the in-source wrapper, as with IMPECCABLE_LIVE_SVELTE_COMPONENT=0. Its session directory too (#87).
+    let svelte_component = written.is_none()
+        && should_use_svelte_component_injection(&target_file, &env)
+        && session_dir_inside(&cwd, &id);
     let end_line = match m.end_line {
         Some(end) => end,
         // Inserting before a source anchor needs only its start line.
@@ -229,7 +261,7 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
     let comment_syntax = detect_comment_syntax(&target_file);
     let traits = resolve_source_traits(&target_file);
     let is_jsx = comment_syntax.0 == "{/*";
-    let splice_index = if position == "before" {
+    let splice_index = if position == "before" || written.is_some() {
         start_line
     } else {
         end_line + 1
@@ -291,7 +323,7 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
 
     let mut deferred: Option<(String, usize, usize)> = None;
     if defer_source_write {
-        deferred = Some((wrapper_lines.join("\n"), splice_index + 1, splice_index));
+        deferred = Some((wrapper_lines.join("\n"), splice_index + 1, if written.is_some() { end_line + 1 } else { splice_index }));
     } else {
         let mut new_lines: Vec<String> = Vec::new();
         new_lines.extend_from_slice(&lines[..splice_index.min(lines.len())]);
@@ -310,6 +342,10 @@ fn insert_cli(args: &[String], io: &mut Io) -> i32 {
         out.insert("wrapperBlock".into(), Value::String(block.clone()));
         out.insert("replaceStartLine".into(), json!(rs));
         out.insert("replaceEndLine".into(), json!(re));
+        if let Some(w) = &written {
+            out.insert("replacesWrapper".into(), Value::Bool(true));
+            out.insert("variantsWritten".into(), json!(w.variants));
+        }
     }
     out.insert("insertLine".into(), json!(insert_line + 1));
     out.insert("commentSyntax".into(), comment_syntax_value(comment_syntax));
