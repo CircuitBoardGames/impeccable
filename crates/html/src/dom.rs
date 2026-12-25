@@ -70,7 +70,7 @@ pub struct StaticDocument {
     /// How often the page's CSS still asks for each selector, and whether the pairs for that are paid.
     uses: RefCell<HashMap<String, (usize, bool)>>,
     /// The elements by their names, for the selectors of the page, and all of them; both in document order.
-    by_name: OnceCell<(ByName, Vec<NodeId>)>,
+    by_name: OnceCell<(ByName, Elements)>,
     pub(crate) given_up: RefCell<HashSet<String>>,
     /// What the slow ones match. A selector comes again in other rules, and has to be there for all of them or for none.
     answers: RefCell<HashMap<String, Vec<NodeId>>>,
@@ -118,7 +118,9 @@ fn parse_html_within_budget(source: &str) -> (Html, bool) {
     (html, cut)
 }
 
-type ByName = HashMap<String, Vec<NodeId>>;
+/// Some elements, and how many pairs it takes to ask each of them once: one, and one more for eight classes.
+type Elements = (Vec<NodeId>, usize);
+type ByName = HashMap<String, Elements>;
 
 /// The pairs of a selector of the page and an element that are looked at, a long selector for some: some seconds. And this many more for each byte of the page.
 const MAX_PAIRS: usize = 60_000_000;
@@ -348,20 +350,25 @@ impl StaticDocument {
             return Vec::new();
         };
         let (by_name, all) = self.by_name.get_or_init(|| {
-            let (mut by_name, mut all) = (HashMap::<_, Vec<_>>::new(), Vec::new());
+            let (mut by_name, mut all) = (ByName::new(), Elements::default());
             for node in self.root().descendants() {
                 let Some(element) = node.value().as_element() else { continue };
-                all.push(node.id());
+                let put = |(ids, pairs): &mut Elements| {
+                    ids.push(node.id());
+                    *pairs += 1 + element.classes().count() / 8;
+                };
+                put(&mut all);
                 for name in names(element) {
-                    by_name.entry(name).or_default().push(node.id());
+                    put(by_name.entry(name).or_default());
                 }
             }
             (by_name, all)
         });
         let before = self.work.get();
         // Most rules of a long style sheet are for some elements and not for the others (impeccable#160).
-        let elements = compiled.name().map_or(&all[..], |name| by_name.get(&name).map_or(&[], Vec::as_slice));
-        if !pay(elements.len().saturating_mul(compiled.looks()).saturating_mul(uses)) {
+        let none = Elements::default();
+        let (elements, pairs) = compiled.name().map_or(all, |name| by_name.get(&name).unwrap_or(&none));
+        if !pay(pairs.saturating_mul(compiled.looks()).saturating_mul(uses)) {
             return Vec::new();
         }
         // One that was asked before and is not kept takes few steps, so there is no limit for it: or it would be there for one rule alone.
@@ -780,6 +787,11 @@ mod tests {
         doc.pairs.set(7);
         assert!(doc.query_page_selector("*").is_empty() && doc.given_up.borrow().contains("*"));
         assert_eq!((doc.query_page_selector("p").len(), doc.pairs.get()), (3, 4));
+        // Many classes take more.
+        let wide = StaticDocument::parse("<body><p class='a b c d e f g h'><p class='a b c d e f g'>");
+        let start = wide.pairs.get();
+        assert_eq!((wide.query_page_selector(".a").len(), start - wide.pairs.get()), (2, 3));
+        assert_eq!((wide.query_page_selector("*").len(), start - wide.pairs.get()), (3, 7));
         // The first one pays for all that are expected, and what comes after them pays again. An answer that is kept has its price too.
         doc.expect_page_selectors(["p", ".b", ".b", ".b"].map(String::from).into_iter());
         doc.pairs.set(100);
