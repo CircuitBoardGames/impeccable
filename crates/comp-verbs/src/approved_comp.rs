@@ -94,7 +94,7 @@ pub fn keep(io: &Io, comp: &str) -> Result<Option<Value>, String> {
     let copy = format!("{BUILD_DIR}/{COPY_STEM}.{ext}");
     let failed = |what: &str, e: std::io::Error| format!("cannot keep the approved comp: writing {what} failed ({e})");
     std::fs::create_dir_all(resolve(io, BUILD_DIR)).map_err(|e| failed(BUILD_DIR, e))?;
-    std::fs::write(resolve(io, &copy), &bytes).map_err(|e| failed(&copy, e))?;
+    crate::util::write_file(&resolve(io, &copy), &bytes).map_err(|e| failed(&copy, e))?;
     let record = json!({
         "comp": comp,
         "pixelSha256": pixels,
@@ -102,7 +102,7 @@ pub fn keep(io: &Io, comp: &str) -> Result<Option<Value>, String> {
         "copy": copy,
         "at": crate::util::iso_now(),
     });
-    std::fs::write(resolve(io, RECORD_PATH), crate::util::json_pretty(&record)).map_err(|e| failed(RECORD_PATH, e))?;
+    crate::util::write_file(&resolve(io, RECORD_PATH), crate::util::json_pretty(&record)).map_err(|e| failed(RECORD_PATH, e))?;
     Ok(Some(record))
 }
 
@@ -120,7 +120,9 @@ fn copy_intact(io: &Io, record: &Value) -> Option<String> {
 const FIXED: &str = "The approved comp is the fixed reference every gate measures against; never edit it, composite into it, or regenerate it.";
 
 fn remedy(io: &Io, record: Option<&Value>, s: &str) -> String {
+    let outside = record.and_then(|r| r["comp"].as_str()).is_some_and(|comp| crate::state_links::unfit_comp(io, comp).is_some());
     match record.and_then(|r| copy_intact(io, r)) {
+        Some(copy) if outside => format!("restore-comp writes only to a picture inside of the project, so ask the user to put the approved comp back (the engine kept a copy at {copy}), then regenerate the plates or change the page code until they match the unchanged comp."),
         Some(copy) => format!("Restore it with {s} build-phase restore-comp (the engine kept the approved copy at {copy}), then regenerate the plates or change the page code until they match the unchanged comp."),
         None => "No intact engine copy exists for this build: restore the approved file from its original source, then regenerate the plates or change the page code until they match the unchanged comp.".to_string(),
     }
@@ -248,7 +250,7 @@ pub fn restore(io: &Io) -> (String, i32) {
     };
     let comp = record["comp"].as_str().unwrap_or("").to_string();
     if let Some(why) = crate::state_links::unfit_comp(io, &comp) {
-        return (format!("build-phase: restore-comp refused, nothing restored: {} {why}. {RECORD_PATH} names that path, and a checkout can hold such a record to have a file of the user replaced. Do not copy anything there yourself: tell the user, and ask where the approved comp belongs.\n", impeccable_context::links::quoted(&comp)), 2);
+        return (format!("build-phase: restore-comp refused, nothing restored: {} {why}. {RECORD_PATH} names that path, and a checkout can hold such a record to have a file of the user replaced. Do not copy anything there yourself: tell the user, and ask where the approved comp belongs. The copy that the engine kept is in {BUILD_DIR}.\n", impeccable_context::links::quoted(&comp)), 2);
     }
     let expected = record["pixelSha256"].as_str().unwrap_or("").to_string();
     let Some(copy) = copy_intact(io, &record) else {
@@ -263,14 +265,14 @@ pub fn restore(io: &Io) -> (String, i32) {
         let tag = current.as_deref().map(|h| &h[..12]).unwrap_or("unreadable");
         let ext = Path::new(&comp).extension().and_then(|e| e.to_str()).unwrap_or("png");
         let path = format!("{BUILD_DIR}/edited-comp-{tag}.{ext}");
-        if std::fs::write(resolve(io, &path), edited).is_err() {
+        if crate::util::write_file(&resolve(io, &path), edited).is_err() {
             return (format!("build-phase: restore-comp could not keep the edited file at {path}; nothing restored\n"), 1);
         }
         aside = Some(path);
     }
     let bytes = match std::fs::read(resolve(io, &copy)) { Ok(b) => b, Err(e) => return (format!("build-phase: restore-comp cannot read {copy}: {e}\n"), 1) };
     if let Some(parent) = resolve(io, &comp).parent() { let _ = std::fs::create_dir_all(parent); }
-    if let Err(e) = std::fs::write(resolve(io, &comp), bytes) {
+    if let Err(e) = crate::util::write_file(&resolve(io, &comp), bytes) {
         return (format!("build-phase: restore-comp cannot write {comp}: {e}\n"), 1);
     }
     let kept = aside.map(|p| format!(" The edited file is kept at {p} as evidence, not as a comp.")).unwrap_or_default();

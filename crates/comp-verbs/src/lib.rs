@@ -27,9 +27,14 @@ mod util;
 
 use impeccable_common::Io;
 
+/// The usage and the schema are the engine's own words, whatever the checkout holds.
+fn asks_for_text(argv: &[String]) -> bool {
+    argv.is_empty() || util::flag(argv, "help") || util::flag(argv, "schema")
+}
+
 /// `impeccable comp-spec ...`
 pub fn run_comp_spec(argv: &[String], io: &mut Io) -> i32 {
-    if let Some(why) = state_links::refusal(io, "comp-spec") {
+    if let Some(why) = state_links::refusal(io, "comp-spec").filter(|_| !asks_for_text(argv)) {
         io.err(&why);
         return 2;
     }
@@ -38,7 +43,7 @@ pub fn run_comp_spec(argv: &[String], io: &mut Io) -> i32 {
 
 /// `impeccable comp-diff ...`
 pub fn run_comp_diff(argv: &[String], io: &mut Io) -> i32 {
-    if let Some(why) = state_links::refusal(io, "comp-diff") {
+    if let Some(why) = state_links::refusal(io, "comp-diff").filter(|_| !asks_for_text(argv)) {
         io.err(&why);
         return 2;
     }
@@ -49,7 +54,7 @@ pub fn run_comp_diff(argv: &[String], io: &mut Io) -> i32 {
 /// specimen rendering; pass [`font_match::NoRenderer`] where no browser is
 /// available (the catalog/shortlist path owns the ranking then).
 pub fn run_font_match(argv: &[String], io: &mut Io, renderer: &mut dyn font_match::FontRenderer) -> i32 {
-    if let Some(why) = state_links::refusal(io, "font-match") {
+    if let Some(why) = state_links::refusal(io, "font-match").filter(|_| !asks_for_text(argv)) {
         io.err(&why);
         return 2;
     }

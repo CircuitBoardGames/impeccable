@@ -168,6 +168,9 @@ pub fn write(project: &Path, out: &str) -> Result<Value, String> {
     let rel = relative(out)?;
     let packet = build(project)?;
     let full = project.canonicalize().map_err(|e| e.to_string())?.join(rel);
+    if impeccable_common::git::through_a_link(&full) {
+        return Err(format!("{out} is a link or lies behind one, and nothing is written through one; tell the user which link it is"));
+    }
     super::store::write(&full, &packet)?;
     Ok(packet)
 }

@@ -179,3 +179,19 @@ mod tests {
         }
     }
 }
+
+/// `std::fs::write` for a file that the engine names itself or puts beside others: never through a link, which a checkout can hold
+/// in its place (impeccable#171).
+pub(crate) fn write_file(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "it is a link, and nothing is written through one"));
+    }
+    std::fs::write(path, bytes)
+}
+
+/// Whether a region id can name a file: the spec comes with the checkout, and `../../logo` leaves the output folder.
+pub(crate) fn names_a_file(id: &str) -> Result<(), String> {
+    let is_plain = !id.is_empty() && id.len() <= 200 && id != "." && id != ".." && !id.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control());
+    if is_plain { return Ok(()); }
+    Err(format!("region id {} cannot name a file: an id is not empty, `.` or `..`, has at most 200 bytes, and holds no slash, backslash, colon or control character. Correct it in the regions file and re-run comp-spec --regions", impeccable_context::links::quoted(id)))
+}

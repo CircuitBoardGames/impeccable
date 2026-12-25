@@ -2,25 +2,36 @@
 //! file of the user, or a record that names one. The engine itself makes no link in its folders.
 
 use crate::approved_comp::resolve;
-use impeccable_common::{git::through_a_link, scan_path::project_of, Io};
+use impeccable_common::{git::through_a_link, scan_path::{follow, project_of, Way}, Io};
 use impeccable_context::links::{is_git_name, quoted};
+use std::io::ErrorKind;
 use std::path::{Component, Path};
 
 /// The folders that the comp verbs write to under names of their own.
 const OURS: [&str; 2] = [".impeccable/build", ".impeccable/review"];
 
-/// The first link in the place of one of these folders, or anywhere in it.
+/// The first link in the place of one of these folders, or anywhere in it that leads out of it or to nothing. `latest.png ->
+/// hero.png` is harmless: what is written through it stays in the folder. A folder that cannot be listed counts as a link.
 pub(crate) fn linked(io: &Io) -> Option<String> {
     OURS.iter().find_map(|root| {
         if through_a_link(&io.cwd.join(root)) {
             return Some(root.to_string());
         }
+        let real = std::fs::canonicalize(io.cwd.join(root)).ok();
+        let leaves = |link: &Path| !std::fs::canonicalize(link).is_ok_and(|to| real.as_ref().is_some_and(|real| to.starts_with(real)));
         let mut open = vec![root.to_string()];
         while let Some(rel) = open.pop() {
-            for entry in std::fs::read_dir(io.cwd.join(&rel)).into_iter().flatten().flatten() {
+            let entries = match std::fs::read_dir(io.cwd.join(&rel)) {
+                Ok(entries) => entries,
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
+                Err(_) => return Some(rel),
+            };
+            for entry in entries.flatten() {
                 let child = format!("{rel}/{}", entry.file_name().to_string_lossy());
                 match entry.file_type() {
-                    Ok(kind) if kind.is_symlink() => return Some(child),
+                    Ok(kind) if kind.is_symlink() => {
+                        if leaves(&entry.path()) { return Some(child); }
+                    }
                     Ok(kind) if kind.is_dir() => open.push(child),
                     _ => {}
                 }
@@ -33,9 +44,22 @@ pub(crate) fn linked(io: &Io) -> Option<String> {
 /// The refusal owed before `verb` reads or writes any build state.
 pub(crate) fn refusal(io: &Io, verb: &str) -> Option<String> {
     linked(io).map(|link| format!(
-        "{verb}: refused: {} is a link or lies behind one. A checkout can hold such a link to any file of the user, and what is written there goes to where it leads. Nothing was read or written. Do not write at that path yourself. Tell the user which link it is; if it is not theirs, they can remove it: only the link itself, and nothing that it leads to.\n",
+        "{verb}: refused: {} is a link that leads out of its folder, lies behind one, or cannot be looked at. A checkout can hold such a link to any file of the user, and what is written there goes to where it leads. Nothing was read or written. Do not write at that path yourself. Tell the user which one it is. If it is not theirs, they can remove it: only the link itself, and nothing that it leads to. If it is theirs, a real folder or file in its place is what the build needs.\n",
         quoted(&link)
     ))
+}
+
+/// Why nothing is written to `out`, a file or folder that an argument or the name of another file gives: a link on the way to it
+/// that a checkout holds leads out of the project, or it is itself a link in the place of a file. A path outside of the project is the user's to name.
+pub(crate) fn steered(io: &Io, out: &str) -> Option<String> {
+    let named = resolve(io, out);
+    let there = named.ancestors().find(|d| std::fs::symlink_metadata(d).is_ok())?;
+    let is_link = there == named && std::fs::symlink_metadata(&named).is_ok_and(|m| m.is_symlink()) && !named.is_dir();
+    let home = io.home();
+    if !is_link && follow(there, &io.cwd, home.as_deref()) == Way::Inside {
+        return None;
+    }
+    Some(format!("refused, nothing written: {} is a link, or lies behind one that leads out of the project. Do not write there yourself; name another output, or tell the user which link it is", quoted(out)))
 }
 
 /// Why the kept comp must not be written to `comp`, a path that the record in the checkout names.
@@ -58,7 +82,8 @@ pub(crate) fn unfit_comp(io: &Io, comp: &str) -> Option<&'static str> {
         let near = named.parent()?.ancestors().find(|d| is_there(d))?;
         let climbs = named.strip_prefix(near).ok()?.components().any(|c| c == Component::ParentDir);
         let real = std::fs::canonicalize(near).ok()?;
-        Some(!climbs && real.starts_with(project) && !real.components().any(|c| is_git_name(c.as_os_str())))
+        let below = real.strip_prefix(project).ok()?;
+        Some(!climbs && !below.components().any(|c| is_git_name(c.as_os_str())))
     };
     (is_inside() != Some(true)).then_some("is outside of the project")
 }
@@ -83,6 +108,11 @@ mod tests {
         impeccable_comp::png_io::encode_png(&impeccable_comp::raster::create_image(64, 64, color), &[]).unwrap()
     }
 
+    fn regions(id: &str) -> String {
+        serde_json::json!({"regions": [{"id": id, "kind": "image", "medium": "raster", "note": "a photograph of a room",
+            "box": {"x": 0, "y": 0, "w": 1, "h": 1}, "px": {"x": 0, "y": 0, "w": 64, "h": 64}}], "comp": "comp.png"}).to_string()
+    }
+
     fn place(name: &str) -> Place {
         let home = std::env::temp_dir().join(format!("impeccable-state-links-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -90,7 +120,10 @@ mod tests {
         for dir in [".git", ".impeccable/build", ".impeccable/review", ".impeccable/mocks"] {
             std::fs::create_dir_all(project.join(dir)).unwrap();
         }
+        std::fs::create_dir_all(home.join("elsewhere")).unwrap();
         std::fs::write(project.join("comp.png"), png([10, 20, 30, 255])).unwrap();
+        std::fs::write(project.join("regions.json"), regions("title")).unwrap();
+        std::fs::write(project.join("good.json"), regions("title")).unwrap();
         for victim in ["victim", "victim.png"] { std::fs::write(home.join(victim), USERS).unwrap(); }
         Place { home, project }
     }
@@ -111,7 +144,10 @@ mod tests {
             (code, text(&seen.stdout), text(&seen.stderr))
         }
         fn is_untouched(&self) -> bool {
-            ["victim", "victim.png"].iter().all(|v| std::fs::read_to_string(self.home.join(v)).unwrap() == USERS)
+            let mut names: Vec<_> = std::fs::read_dir(&self.home).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names == ["elsewhere", "project", "victim", "victim.png"] && std::fs::read_dir(self.home.join("elsewhere")).unwrap().count() == 0
+                && ["victim", "victim.png"].iter().all(|v| std::fs::read_to_string(self.home.join(v)).unwrap() == USERS)
         }
         fn record(&self, comp: &str) {
             let at = self.project.join(".impeccable/build/approved-comp.json");
@@ -130,8 +166,10 @@ mod tests {
             ("build/approved-comp.png", "../../../victim.png", start),
             ("build/approved-comp.json", "../../../victim", start),
             ("build/comp-grid.png", "../../../victim.png", "comp-spec --comp comp.png --grid"),
-            ("build/deep/regions", "../../../../../home", "font-match --measure title"),
-            ("review/hero.json", "../../../victim", "comp-diff --comp comp.png --build comp.png --out-dir .impeccable/review --label hero"),
+            ("build/spec.json", "../../../victim", "comp-spec --comp comp.png --regions regions.json"),
+            ("review/diff/report.json", "../../../../victim", "comp-diff --comp comp.png --build comp.png --out-dir .impeccable/review/diff"),
+            ("review/diff/regions", "../../../../elsewhere", "comp-diff --comp comp.png --build comp.png --spec good.json --out-dir .impeccable/review/diff"),
+            ("build/font-match", "../../../elsewhere", "font-match --measure title"),
         ] {
             let p = place("write");
             let at = p.project.join(".impeccable").join(link);
@@ -139,7 +177,6 @@ mod tests {
             symlink(to, &at).unwrap();
             let (code, _, err) = p.run(line);
             assert!(p.is_untouched(), "{line} wrote through {link}");
-            assert!(!p.home.join("new-file").exists(), "{line} made a file through {link}");
             assert!(code == 2 && err.contains(link) && err.contains("Nothing was read or written"), "{link}: {code} {err}");
         }
     }
@@ -147,11 +184,10 @@ mod tests {
     #[test]
     fn a_folder_that_is_a_link_is_refused_and_one_of_the_projects_own_choice_is_not() {
         let p = place("folder");
-        std::fs::create_dir_all(p.home.join("elsewhere")).unwrap();
         std::fs::remove_dir(p.project.join(".impeccable/build")).unwrap();
         symlink("../../elsewhere", p.project.join(".impeccable/build")).unwrap();
         assert_eq!(p.run("build-phase start --direction none").0, 2);
-        assert_eq!(std::fs::read_dir(p.home.join("elsewhere")).unwrap().count(), 0);
+        assert!(p.is_untouched());
 
         std::fs::remove_dir_all(p.project.join(".impeccable")).unwrap();
         std::fs::create_dir_all(p.project.join("config/impeccable")).unwrap();
@@ -159,6 +195,106 @@ mod tests {
         let (code, _, err) = p.run("build-phase start --direction none");
         assert_eq!(code, 0, "{err}");
         assert!(p.project.join("config/impeccable/build/state.json").is_file());
+    }
+
+    #[test]
+    fn a_region_id_that_is_a_path_writes_nothing() {
+        let absolute = std::env::temp_dir().join(format!("impeccable-state-links-absolute-{}", std::process::id()));
+        let absolute = absolute.to_string_lossy().into_owned();
+        for id in ["../../../../../../logo", "../../../../../pic", "..\\\\logo", "C:logo", "..", "a/b", absolute.as_str()] {
+            let p = place("id");
+            symlink("../victim", p.project.join("pic.png")).unwrap();
+            std::fs::write(p.project.join("regions.json"), regions(id)).unwrap();
+            std::fs::write(p.project.join("bad.json"), regions(id)).unwrap();
+            let is_clean = || p.is_untouched() && !p.project.join("logo.png").exists() && !Path::new(&format!("{absolute}.png")).exists();
+            let (code, _, err) = p.run("comp-diff --comp comp.png --build comp.png --spec bad.json --out-dir .impeccable/review/diff/final");
+            assert!(is_clean() && code == 1 && err.contains("cannot name a file"), "comp-diff {id}: {code} {err}");
+            let (code, _, err) = p.run("comp-spec --comp comp.png --regions regions.json");
+            assert!(is_clean() && code == 1 && err.contains("cannot name a file"), "comp-spec {id}: {code} {err}");
+            assert!(!p.project.join(".impeccable/build/spec.json").exists());
+            for line in [format!("comp-spec --spec bad.json --raw --crop {id}"), format!("font-match --spec bad.json --rank {id}")] {
+                let (code, _, err) = p.run(&line);
+                assert!(is_clean() && code == 2 && err.contains("cannot name a file"), "{line}: {code} {err}");
+            }
+        }
+        let p = place("id");
+        for id in ["title", "Hero title 2", "figur-ä", "v1.2"] {
+            std::fs::write(p.project.join("regions.json"), regions(id)).unwrap();
+            let (code, _, err) = p.run("comp-spec --comp comp.png --regions regions.json");
+            assert_eq!(code, 0, "{id}: {err}");
+        }
+    }
+
+    #[test]
+    fn no_other_output_goes_through_a_link_of_the_checkout() {
+        let diff = "comp-diff --comp comp.png --build shots/comp.png";
+        for (link, to, line) in [
+            ("shots/diff/report.json", "../../../victim", diff),
+            ("shots/diff/heatmap.png", "../../../victim.png", diff),
+            ("shots/diff/regions", "../../../elsewhere", diff),
+            ("shots/diff", "../../elsewhere", diff),
+            ("out", "../elsewhere", "comp-diff --comp comp.png --build comp.png --out-dir out/new"),
+            ("measured.json", "../victim", "comp-spec --comp comp.png --regions regions.json --spec measured.json"),
+            ("measured.json", "../new-file", "comp-spec --comp comp.png --regions regions.json --spec measured.json"),
+            ("crop.png", "../victim.png", "comp-spec --spec good.json --raw --crop title --out crop.png"),
+            ("out", "../elsewhere", "comp-spec --comp comp.png --auto --out out/draft.json"),
+            ("out", "../elsewhere", "comp-spec --comp comp.png --regions regions.json --inspect-map --out-dir out/map"),
+            ("out", "../elsewhere", "font-match --spec out/spec.json --measure title"),
+        ] {
+            let p = place("output");
+            let at = p.project.join(link);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(p.project.join("shots")).unwrap();
+            std::fs::copy(p.project.join("comp.png"), p.project.join("shots/comp.png")).unwrap();
+            symlink(to, &at).unwrap();
+            let (code, _, err) = p.run(line);
+            assert!(p.is_untouched(), "{line} wrote through {link}");
+            assert!(code != 0 && err.contains(" is a link"), "{link}, {line}: {code} {err}");
+        }
+        // The user's own choice: a folder outside of the project, named as such, also through a link that is no checkout's.
+        let p = place("output");
+        symlink("elsewhere", p.home.join("mine")).unwrap();
+        for out in [p.home.join("elsewhere/a"), p.home.join("mine/b")] {
+            let (code, _, err) = p.run(&format!("comp-diff --comp comp.png --build comp.png --out-dir {}", out.display()));
+            assert!(code == 0 && out.join("report.json").is_file(), "{code} {err}");
+        }
+    }
+
+    #[test]
+    fn a_harmless_link_and_a_question_for_the_usage_are_not_refused() {
+        let p = place("harmless");
+        std::fs::write(p.project.join(".impeccable/review/hero-3.png"), png([1, 2, 3, 255])).unwrap();
+        symlink("hero-3.png", p.project.join(".impeccable/review/latest.png")).unwrap();
+        assert_eq!(p.run("build-phase start --comp comp.png").0, 0);
+        symlink("../../../victim", p.project.join(".impeccable/build/x.json")).unwrap();
+        assert_eq!(p.run("build-phase status").0, 2);
+        assert_eq!((p.run("comp-spec --schema").0, p.run("comp-spec --help").0), (0, 0));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = place("closed");
+        let closed = p.project.join(".impeccable/build");
+        let mode = |m| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o311);
+        let can_list = std::fs::read_dir(&closed).is_ok();
+        let code = p.run("build-phase start --direction none").0;
+        mode(0o755);
+        // Root lists every folder, and then there is nothing to refuse.
+        assert_eq!(code, if can_list { 0 } else { 2 });
+    }
+
+    #[test]
+    fn a_changed_comp_outside_of_the_project_is_not_sent_to_restore_comp() {
+        let p = place("remedy");
+        let comp = p.home.join("victim.png");
+        std::fs::write(&comp, png([10, 20, 30, 255])).unwrap();
+        let start = format!("build-phase start --reset --comp {}", comp.display());
+        assert_eq!(p.run(&start).0, 0);
+        std::fs::write(&comp, png([200, 0, 0, 255])).unwrap();
+        let (code, _, err) = p.run(&start);
+        assert!(code == 2 && err.contains("ask the user to put the approved comp back") && !err.contains("build-phase restore-comp"), "{code} {err}");
     }
 
     #[test]
@@ -183,8 +319,9 @@ mod tests {
         for comp in ["../victim", "../victim.png", "../new.png", absolute.as_str(), "link.png", "up/victim.png", ".env", ".git/x.png", "gone/../../new.png"] {
             p.record(comp);
             let (code, _, err) = p.run("build-phase restore-comp");
-            assert!(p.is_untouched() && !p.home.join("new.png").exists(), "wrote to {comp}");
-            assert!(code == 2 && err.contains("nothing restored"), "{comp}: {code} {err}");
+            assert!(p.is_untouched(), "wrote to {comp}");
+            let why = match comp { "../victim" | ".env" => "is not named as a picture", "link.png" => "is a link", _ => "is outside of the project" };
+            assert!(code == 2 && err.contains("nothing restored") && err.contains(why), "{comp}: {code} {err}");
         }
         assert_eq!(std::fs::read_to_string(p.project.join(".env")).unwrap(), USERS);
         assert!(!p.project.join(".git/x.png").exists());
@@ -206,5 +343,15 @@ mod tests {
         let (code, _, err) = p.run_in("sub", "build-phase restore-comp");
         assert_eq!(code, 0, "{err}");
         assert_eq!(std::fs::read(p.project.join("comp.png")).unwrap(), approved);
+        // A worktree that lies in a `.git` folder is a project like any other.
+        let p = place("restore-worktree");
+        let tree = p.project.join(".git/trees/one");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join(".git"), "gitdir: ../../worktrees/one").unwrap();
+        std::fs::write(tree.join("comp.png"), &approved).unwrap();
+        assert_eq!(p.run_in(".git/trees/one", "build-phase start --comp comp.png").0, 0);
+        std::fs::write(tree.join("comp.png"), png([200, 0, 0, 255])).unwrap();
+        let (code, _, err) = p.run_in(".git/trees/one", "build-phase restore-comp");
+        assert_eq!(code, 0, "{err}");
     }
 }

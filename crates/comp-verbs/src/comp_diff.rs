@@ -552,12 +552,17 @@ fn write_png(path: &Path, img: &Image) -> Result<(), String> {
         let _ = std::fs::create_dir_all(parent);
     }
     let bytes = png_io::encode_png(img, &[])?;
-    std::fs::write(path, bytes).map_err(|e| e.to_string())
+    util::write_file(path, bytes).map_err(|e| e.to_string())
 }
 
 /// JS: writeArtifacts(result, comp, outDir).
 pub fn write_artifacts(result: &CompareResult, comp: &Image, out_dir: &Path) -> Result<Value, String> {
-    std::fs::create_dir_all(out_dir.join("regions")).map_err(|e| e.to_string())?;
+    result.regions.iter().try_for_each(|rg| util::names_a_file(&rg.id))?;
+    let regions = out_dir.join("regions");
+    if std::fs::symlink_metadata(&regions).is_ok_and(|m| m.is_symlink()) {
+        return Err(format!("{} is a link, and nothing is written through one", regions.display()));
+    }
+    std::fs::create_dir_all(&regions).map_err(|e| e.to_string())?;
     let side = render_side_by_side(comp, &result.aligned, &result.label, &result.whole);
     let side_path = out_dir.join("side-by-side.png");
     write_png(&side_path, &side)?;
@@ -575,6 +580,7 @@ pub fn write_artifacts(result: &CompareResult, comp: &Image, out_dir: &Path) -> 
 pub fn write_region_artifacts(result: &CompareResult, out_dir: &Path, gate_regions: Option<&[Value]>) -> Result<Vec<Value>, String> {
     let mut region_files: Vec<Value> = Vec::new();
     for rg in &result.regions {
+        util::names_a_file(&rg.id)?;
         let file = out_dir.join("regions").join(format!("{}.png", rg.id));
         let gate_region = gate_regions.and_then(|regions| regions.iter().find(|r| r.get("id").and_then(Value::as_str) == Some(rg.id.as_str())));
         write_png(&file, &render_region_pair(&rg.a, &rg.b, &rg.id, &rg.score, &rg.verdict, gate_region))
@@ -759,6 +765,10 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         d.join("diff").to_string_lossy().replace('\\', "/")
     };
     let out_dir = arg_or(argv, "out-dir", &default_out).to_string();
+    if let Some(why) = crate::state_links::steered(io, &out_dir).filter(|_| !flag(argv, "no-files")) {
+        io.err(&format!("comp-diff: {why}\n"));
+        return 2;
+    }
     let default_label = Path::new(build_path)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -786,7 +796,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
     let report = build_report(&result, files.as_ref(), &meta);
     if files.is_some() {
         let rp = resolve(io, &out_dir).join("report.json");
-        if let Err(e) = std::fs::write(&rp, util::json_pretty(&report)) {
+        if let Err(e) = util::write_file(&rp, util::json_pretty(&report)) {
             io.err(&format!("comp-diff: cannot persist report: {e}\n")); return 1;
         }
     }

@@ -604,6 +604,7 @@ pub fn measure_regions(comp: &Image, regions_input: &Value, comp_path: &str) -> 
         let Some(id) = id.filter(|s| !s.is_empty()) else {
             return Err("every region needs an id".into());
         };
+        util::names_a_file(id)?;
         let id = id.to_string();
         if seen.contains(&id) {
             return Err(format!("duplicate region id {id}"));
@@ -1215,6 +1216,11 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         }
         let default_out = join_path(&join_path(BUILD_DIR, "crops"), &format!("{id}.png"));
         let out = arg_or(argv, "out", &default_out).to_string();
+        let bad_id = util::names_a_file(id).err().filter(|_| out == default_out);
+        if let Some(why) = bad_id.or_else(|| crate::state_links::steered(io, &out)) {
+            io.err(&format!("comp-spec: {why}\n"));
+            return 2;
+        }
         let out_path = resolve(io, &out);
         if let Some(parent) = out_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1225,7 +1231,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         }
         match png_io::encode_png(&c, &text) {
             Ok(bytes) => {
-                let _ = std::fs::write(&out_path, bytes);
+                let _ = util::write_file(&out_path, bytes);
             }
             Err(e) => {
                 io.err(&format!("comp-spec: {e}\n"));
@@ -1260,7 +1266,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         }
         match png_io::encode_png(&render_grid(&comp), &[]) {
             Ok(bytes) => {
-                let _ = std::fs::write(&grid_out, bytes);
+                let _ = util::write_file(&grid_out, bytes);
             }
             Err(e) => {
                 io.err(&format!("comp-spec: {e}\n"));
@@ -1301,6 +1307,10 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         if dest == resolve(io,SPEC_PATH) {
             io.err("comp-spec: an automatic draft cannot replace the measured spec\n");
             return 1;
+        }
+        if let Some(why) = crate::state_links::steered(io, draft_path) {
+            io.err(&format!("comp-spec: {why}\n"));
+            return 2;
         }
         let mut draft = auto_regions(&comp);
         draft["draft"] = json!(true);
@@ -1354,6 +1364,10 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             return 1;
         }
     };
+    if let Some(why) = crate::state_links::steered(io, &spec_path) {
+        io.err(&format!("comp-spec: {why}\n"));
+        return 2;
+    }
     let spec_out = resolve(io, &spec_path);
     // Bind cached font evidence to the decoded reference, including dimensions.
     // Legacy specs without this identity are deliberately remeasured once.
@@ -1373,7 +1387,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
     if let Some(parent) = spec_out.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&spec_out, util::json_pretty(&spec));
+    let _ = util::write_file(&spec_out, util::json_pretty(&spec));
     io.out(&format!("WROTE {spec_path}\n"));
     io.out(&format!("{}\n", print_spec(&spec)));
     let _ = r4f(0.0); // silence unused if optimized away

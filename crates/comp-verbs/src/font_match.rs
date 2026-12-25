@@ -414,7 +414,7 @@ fn write_spec(io: &Io, spec_path: &str, spec: &Value) {
     if let Some(parent) = out.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(out, util::json_pretty(spec));
+    let _ = util::write_file(&out, util::json_pretty(spec));
 }
 
 // ---- CLI -------------------------------------------------------------------
@@ -430,6 +430,10 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
         io.err("usage: font-match.mjs --measure <text-region-id> | --rank <text-region-id> [--candidates \"Family:700,Family2:400,...\"] [--text \"...\"] [--transform uppercase] [--category sans,serif,display,handwriting,mono]\n");
         return 1;
     };
+    if let Some(why) = util::names_a_file(id).err().or_else(|| crate::state_links::steered(io, &spec_path)) {
+        io.err(&format!("font-match: {why}\n"));
+        return 2;
+    }
     let Some(spec_val) = spec.as_mut() else {
         io.err(&format!("font-match: no spec at {spec_path}; run comp-spec.mjs first\n"));
         return 1;
@@ -655,7 +659,7 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
         if let Some(parent) = abs.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::write(&abs, sheet).is_ok() {
+        if util::write_file(&abs, sheet).is_ok() {
             io.out(&format!(
                 "PROOF {} (comp crop, then the top {} candidates at the comp's cap height; open it before choosing)\n",
                 out.to_string_lossy().replace('\\', "/"),

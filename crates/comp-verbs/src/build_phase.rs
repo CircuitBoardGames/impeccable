@@ -160,7 +160,7 @@ fn save_state(io: &Io, state: &Value) {
         impeccable_common::git::ensure_dir_ignored(&parent.to_string_lossy(), &["state.json"]);
     }
     impeccable_common::git::ignore_runtime_output(&io.cwd.to_string_lossy());
-    let _ = std::fs::write(p, util::json_pretty(state));
+    let _ = util::write_file(&p, util::json_pretty(state));
 }
 
 /// The seed reference the state records for `--direction`: a reference
@@ -1115,7 +1115,7 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
     css_lines.push(String::new());
     let css = css_lines.join("\n");
     let css_path = format!("{dir}/layout.css");
-    let _ = std::fs::write(abs(io, &css_path), &css);
+    let _ = util::write_file(&abs(io, &css_path), &css);
     let link = if !font_links.is_empty() {
         let fams = font_links
             .iter()
@@ -1138,7 +1138,7 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
         body_parts.join("\n")
     );
     let html_path = format!("{dir}/hero-reference.html");
-    let _ = std::fs::write(abs(io, &html_path), &html);
+    let _ = util::write_file(&abs(io, &html_path), &html);
     Scaffold { dir, css: css_path, html: html_path }
 }
 
@@ -1355,13 +1355,13 @@ fn prepare_native_capture(
     );
     let save = (|| -> Result<(), String> {
         std::fs::create_dir_all(abs(io, &directory)).map_err(|e| e.to_string())?;
-        if let Some(approved)=capture.approved_reference(){std::fs::write(abs(io,&format!("{directory}/human-approved.png")),&approved.png).map_err(|e|e.to_string())?;}
+        if let Some(approved)=capture.approved_reference(){util::write_file(&abs(io,&format!("{directory}/human-approved.png")),&approved.png).map_err(|e|e.to_string())?;}
         for frame in &capture.evidence().frames {
             if !matches!(frame.name.as_str(), "hero" | "desktop" | "mobile") {
                 return Err("unknown native capture frame".into());
             }
-            std::fs::write(
-                abs(io, &format!("{directory}/{}.png", frame.name)),
+            util::write_file(
+                &abs(io, &format!("{directory}/{}.png", frame.name)),
                 &frame.png,
             )
             .map_err(|e| e.to_string())?;

@@ -454,6 +454,7 @@ pub fn run(argv: &[String], io: &mut Io, comp: &Image, comp_path: &str) -> i32 {
             std::process::id()
         );
         let output = arg(argv, "out-dir").unwrap_or(&default);
+        if let Some(why) = crate::state_links::steered(io, output) { return Err(why); }
         write_report(&io.cwd.join(output), comp, &mut report)?;
         report["outputDir"] = json!(output);
         Ok(report)
@@ -621,7 +622,7 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let image = create_image(100, 100, [240, 240, 240, 255]);
-        let input = json!({"regions":[{"id":"</script><script>alert(1)</script>","kind":"image","note":"room photograph","pixelBox":{"x":10,"y":10,"w":20,"h":20}}]});
+        let input = json!({"regions":[{"id":"room","kind":"image","note":"room photograph</script><script>alert(1)</script>","pixelBox":{"x":10,"y":10,"w":20,"h":20}}]});
         std::fs::write(root.join("regions.json"), input.to_string()).unwrap();
         std::fs::create_dir_all(root.join(".impeccable/build")).unwrap();
         std::fs::write(root.join(".impeccable/build/spec.json"), "existing spec").unwrap();
