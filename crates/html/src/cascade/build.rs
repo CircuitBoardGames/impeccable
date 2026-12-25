@@ -548,6 +548,9 @@ impl StyleBudget {
 
     /// Sets `longhands` on each of `nodes`, or on none if there is no room for all of it.
     fn apply(&mut self, store: &mut SpecifiedStore<NodeId>, nodes: &[NodeId], longhands: &Longhands, meta: &DeclMeta) -> bool {
+        if longhands.all.is_empty() {
+            return true;
+        }
         let sets = nodes.len().saturating_mul(longhands.all.len() + longhands.bytes / 1_000);
         if sets > self.sets {
             return false;
@@ -572,6 +575,15 @@ impl StyleBudget {
         }
         true
     }
+}
+
+/// The selector by which a rule finds its elements: without `:hover`, or without the `::before` or the placeholder that it is for.
+fn host_selector(rule: &super::CssRule) -> Option<String> {
+    if rule.is_hover {
+        return rule.match_selector.clone();
+    }
+    let before = || PSEUDO_RULE_RE.captures(&rule.selector).map(|pm| pm.get(1).map_or("", |m| m.as_str()).to_string());
+    placeholder_host_selector(&rule.selector).or_else(before).or_else(|| Some(rule.selector.clone()))
 }
 
 /// What is made of the declarations of a rule, for the next selector of its list.
@@ -612,6 +624,7 @@ fn build_within(
             // The selectors of a list share the declarations of their rule.
             let mut expanded: OfRule<Expanded> = None;
             let mut paint: OfRule<PseudoPaint> = None;
+            doc.expect_page_selectors(rules.iter().filter_map(host_selector));
             for rule in &rules {
                 let placeholder_host = if rule.is_hover {
                     None
@@ -828,9 +841,9 @@ fn compute_styles(
                 if values.get(prop).map(|s| s.as_str()) == Some(next.as_str()) || !keeps(&next, own) {
                     continue;
                 }
-                // Its colors are what is read of it. A long value would be there once more for each element, so it is left out.
-                let short = || values.iter().filter(|(_, value)| value.len() <= 1_000).map(|(prop, value)| (prop.clone(), value.clone())).collect();
-                let hv = hover_values.get_or_insert_with(short);
+                // Its colors are what is read of it, and all that is kept: the whole style once more would take twice the memory.
+                let colors = || values.iter().filter(|(prop, _)| matches!(prop.as_str(), "color" | "backgroundColor")).map(|(prop, value)| (prop.clone(), value.clone())).collect();
+                let hv = hover_values.get_or_insert_with(colors);
                 hv.insert(prop.to_string(), next);
             }
             if let Some(hv) = hover_values {
@@ -926,6 +939,24 @@ mod budget_tests {
             let width = doc.query_selector_all("a")[0].style()["width"].clone();
             assert_eq!(width == is, !is.is_empty(), "{start} {body} {bytes} {sets}: {:?}", width.chars().take(20).collect::<String>());
         }
+    }
+
+    #[test]
+    fn a_hover_state_keeps_its_colors_alone() {
+        let mut doc = StaticDocument::parse("<html><body><a>x</a><b>y</b></body></html>");
+        build_static_style_map(&mut doc, "a{background-color:#000000;margin:3px}a:hover{color:#ffffff;margin:4px}b:hover{margin:4px}", None, "x.html");
+        let hover = |tag: &str| {
+            let style = doc.get_hover_style(doc.query_selector_all(tag)[0].id())?;
+            Some((style.iter().count(), ["color", "backgroundColor"].map(|prop| parse_any_color(Some(style[prop].as_str())).map(|color| color.r))))
+        };
+        assert_eq!((hover("a"), hover("b")), (Some((2, [Some(255.0), Some(0.0)])), None));
+    }
+
+    #[test]
+    fn the_selectors_of_a_list_share_their_declarations() {
+        let rules = collect_static_css_rules("a,b::before,i:hover{color:red}u{color:red}");
+        let same = |i: usize| Rc::ptr_eq(&rules[0].declarations, &rules[i].declarations);
+        assert_eq!((rules.len(), same(1), same(2), same(3)), (4, true, true, false));
     }
 
     #[test]

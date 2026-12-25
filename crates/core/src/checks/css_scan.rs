@@ -1294,8 +1294,9 @@ pub fn scan_css_text_for_pulsing_dot(content: &str, markup: Option<&str>) -> Vec
                 // The size of a dot, or its animation, is short. So many long ones would take gigabytes.
                 let long = if value.len() > 200 { value.len() } else { 0 };
                 copied += long;
-                let too_long = long > 0 && copied > 50_000_000;
-                acc.set(prop, if too_long { String::new() } else { value.to_string() });
+                if long == 0 || copied <= 50_000_000 {
+                    acc.set(prop, value.to_string());
+                }
             }
         }
     }

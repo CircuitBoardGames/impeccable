@@ -65,6 +65,8 @@ pub struct StaticDocument {
     work: Cell<u64>,
     /// The pairs of a selector and an element that the page's CSS has left: each costs something, also if it is no match.
     pairs: Cell<usize>,
+    /// How often the page's CSS still asks for each selector, and whether the pairs for that are paid.
+    uses: RefCell<HashMap<String, (usize, bool)>>,
     /// The elements by their names, for the selectors of the page, and all of them; both in document order.
     by_name: OnceCell<(ByName, Vec<NodeId>)>,
     pub(crate) given_up: RefCell<HashSet<String>>,
@@ -235,6 +237,7 @@ impl StaticDocument {
             unsupported_selectors: RefCell::new(Vec::new()),
             work: Cell::new(MAX_WORK),
             pairs: Cell::new(MAX_PAIRS),
+            uses: RefCell::default(),
             by_name: OnceCell::new(),
             given_up: RefCell::default(),
             answers: RefCell::default(),
@@ -302,6 +305,15 @@ impl StaticDocument {
         Some(found.into_iter().map(|el| self.wrap(el.0)).collect())
     }
 
+    /// The selectors that the rules of the page will ask for, one for each rule. The first of a kind pays for all of its kind: of two rules
+    /// for the same elements, one without the other can give a color that the page has nowhere.
+    pub(crate) fn expect_page_selectors(&self, selectors: impl Iterator<Item = String>) {
+        let mut uses = self.uses.borrow_mut();
+        for selector in selectors {
+            uses.entry(selector).or_default().0 += 1;
+        }
+    }
+
     /// What a selector of the page's own CSS matches: none if it takes too long, and it is not tried again. For the selectors of the
     /// program there is no such limit, and what the page does to its own changes nothing for them. A rule pack has to ask this one too
     /// for a selector that it has from the page.
@@ -309,7 +321,24 @@ impl StaticDocument {
         if self.given_up.borrow().contains(selector) {
             return Vec::new();
         }
+        let (uses, paid) = self.uses.borrow_mut().get_mut(selector).filter(|(left, _)| *left > 0).map_or((1, false), |(left, paid)| {
+            *left -= 1;
+            (*left + 1, std::mem::replace(paid, true))
+        });
+        // An answer that is kept is copied, and each element of it gets what the rule sets.
+        let pay = |pairs: usize| {
+            let enough = paid || pairs <= self.pairs.get();
+            if !enough {
+                self.given_up.borrow_mut().insert(selector.to_string());
+            } else if !paid {
+                self.pairs.set(self.pairs.get() - pairs);
+            }
+            enough
+        };
         if let Some(answer) = self.answers.borrow().get(selector) {
+            if !pay(answer.len().saturating_mul(uses)) {
+                return Vec::new();
+            }
             return answer.iter().filter_map(|id| self.html.tree.get(*id)).map(|node| self.wrap(node)).collect();
         }
         let Ok(compiled) = self.compile(selector) else {
@@ -329,12 +358,12 @@ impl StaticDocument {
         let before = self.work.get();
         // Most rules of a long style sheet are for some elements and not for the others (impeccable#160).
         let elements = compiled.name().map_or(&all[..], |name| by_name.get(&name).map_or(&[], Vec::as_slice));
-        let pairs = elements.len().saturating_mul(compiled.looks());
-        let found = (pairs <= self.pairs.get()).then(|| {
-            self.pairs.set(self.pairs.get() - pairs);
-            compiled.query(elements.iter().filter_map(|id| self.html.tree.get(*id)).map(El), false, Some(&self.work))
-        });
-        let Some(found) = found.flatten() else {
+        if !pay(elements.len().saturating_mul(compiled.looks()).saturating_mul(uses)) {
+            return Vec::new();
+        }
+        // One that was asked before and is not kept takes few steps, so there is no limit for it: or it would be there for one rule alone.
+        let work = (!paid).then_some(&self.work);
+        let Some(found) = compiled.query(elements.iter().filter_map(|id| self.html.tree.get(*id)).map(El), false, work) else {
             self.given_up.borrow_mut().insert(selector.to_string());
             return Vec::new();
         };
@@ -748,6 +777,35 @@ mod tests {
         doc.pairs.set(7);
         assert!(doc.query_page_selector("*").is_empty() && doc.given_up.borrow().contains("*"));
         assert_eq!((doc.query_page_selector("p").len(), doc.pairs.get()), (3, 4));
+        // The first one pays for all that are expected, and what comes after them pays again. An answer that is kept has its price too.
+        doc.expect_page_selectors(["p", ".b", ".b", ".b"].map(String::from).into_iter());
+        doc.pairs.set(100);
+        let left = |selector: &str| (doc.query_page_selector(selector).len(), doc.pairs.get());
+        assert_eq!([left(".b"), left("p"), left(".b"), left(".b"), left(".b")], [(2, 94), (3, 91), (2, 91), (2, 91), (2, 89)]);
+        let kept = doc.query_page_selector("[id]").iter().map(|el| el.id()).collect();
+        doc.answers.borrow_mut().insert("[id]".into(), kept);
+        doc.pairs.set(3);
+        assert_eq!([left("[id]"), left("[id]")], [(2, 1), (0, 1)]);
+    }
+
+    /// Of two rules for the same elements both count or none, also where others between them take all that is left.
+    #[test]
+    fn the_rules_of_one_selector_stay_together() {
+        for (pairs, colors) in [(6, ["rgb(255, 255, 255)", "rgb(0, 0, 0)"]), (5, ["", ""])] {
+            let mut doc = StaticDocument::parse("<body><p>a<p>b<p>c");
+            doc.pairs.set(pairs);
+            let css = format!("p{{color:#ffffff}}{}p{{background-color:#000000}}", "*{color:red}".repeat(10));
+            crate::cascade::build_static_style_map(&mut doc, &css, None, "x.html");
+            let style = doc.query_selector_all("p")[0].style().clone();
+            let plain = StaticDocument::parse("<p>").query_selector_all("p")[0].style().clone();
+            let is = |prop: &str, color: &str| if color.is_empty() { style[prop] == plain[prop] } else { css_color(&style[prop]) == css_color(color) };
+            assert!(is("color", colors[0]) && is("backgroundColor", colors[1]), "{pairs}: {} on {}", style["color"], style["backgroundColor"]);
+            assert_eq!((doc.given_up.borrow().contains("*"), doc.given_up.borrow().contains("p")), (true, pairs == 5));
+        }
+    }
+
+    fn css_color(text: &str) -> Option<(f64, f64, f64)> {
+        impeccable_core::color::parse_any_color(Some(text)).map(|color| (color.r, color.g, color.b))
     }
 
     /// impeccable#159: a page cannot take a selector from the program by spending the budget.
