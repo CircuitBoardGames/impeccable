@@ -190,7 +190,8 @@ pub(crate) fn write_file(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std
 }
 
 /// Whether a region id can name a file: the spec comes with the checkout, and `../../logo` leaves the output folder. The engine
-/// also prints ids in commands that it tells the agent to run, so what a shell gives a meaning to is refused too.
+/// also prints ids in commands for the agent, so what a shell gives a meaning to is refused too. The gates of build-phase do not
+/// ask this before they print an id of a committed spec (impeccable#171).
 pub(crate) fn names_a_file(id: &str) -> Result<(), String> {
     let is_plain = !id.is_empty() && id.len() <= 200 && id != "." && id != ".." && !id.chars().any(|c| "/\\:;|&$`<>\"'()*?".contains(c) || c.is_control());
     if is_plain { return Ok(()); }
