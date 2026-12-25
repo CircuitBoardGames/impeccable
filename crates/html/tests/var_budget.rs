@@ -54,6 +54,7 @@ fn a_page_cannot_ask_for_any_amount_of_text() {
             p(9_000),
         ),
         ("by its keyword", format!("body{{background-image:{long}}} p{{background-image:inherit}}"), p(4_000)),
+        ("a long color, beside another one of the hover state", color.clone() + "p:hover{background-color:red}", p(4_000)),
         ("by its keyword, in a hover rule", color.clone() + "p{color:red} p:hover{color:inherit}", p(4_000)),
         ("by its keyword, in a placeholder", color + "input::placeholder{color:inherit}", format!("<html><body>{}", "<input>".repeat(4_000))),
     ] {

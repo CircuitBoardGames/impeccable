@@ -310,8 +310,9 @@ impl StaticDocument {
         Some(found.into_iter().map(|el| self.wrap(el.0)).collect())
     }
 
-    /// The selectors that the rules of the page will ask for, one for each rule. The first of a kind pays for all of its kind: of two rules
-    /// for the same elements, one without the other can give a color that the page has nowhere.
+    /// The selectors that the rules of the page will ask for, one for each rule. The first of a kind pays the pairs for all of its kind: of
+    /// two rules for the same elements, one without the other can give a color that the page has nowhere. What they set has a budget of
+    /// its own, in the cascade, which looks at each rule alone.
     pub(crate) fn expect_page_selectors(&self, selectors: impl Iterator<Item = String>) {
         let mut uses = self.uses.borrow_mut();
         for selector in selectors {
@@ -330,20 +331,7 @@ impl StaticDocument {
             *left -= 1;
             (*left + 1, std::mem::replace(paid, true))
         });
-        // An answer that is kept is copied, and each element of it gets what the rule sets.
-        let pay = |pairs: usize| {
-            let enough = paid || pairs <= self.pairs.get();
-            if !enough {
-                self.given_up.borrow_mut().insert(selector.to_string());
-            } else if !paid {
-                self.pairs.set(self.pairs.get() - pairs);
-            }
-            enough
-        };
         if let Some(answer) = self.answers.borrow().get(selector) {
-            if !pay(answer.len().saturating_mul(uses)) {
-                return Vec::new();
-            }
             return answer.iter().filter_map(|id| self.html.tree.get(*id)).map(|node| self.wrap(node)).collect();
         }
         let Ok(compiled) = self.compile(selector) else {
@@ -368,8 +356,13 @@ impl StaticDocument {
         // Most rules of a long style sheet are for some elements and not for the others (impeccable#160).
         let none = Elements::default();
         let (elements, pairs) = compiled.name().map_or(all, |name| by_name.get(&name).unwrap_or(&none));
-        if !pay(pairs.saturating_mul(compiled.looks()).saturating_mul(uses)) {
-            return Vec::new();
+        if !paid {
+            let pairs = pairs.saturating_mul(compiled.looks()).saturating_mul(uses);
+            if pairs > self.pairs.get() {
+                self.given_up.borrow_mut().insert(selector.to_string());
+                return Vec::new();
+            }
+            self.pairs.set(self.pairs.get() - pairs);
         }
         // One that was asked before and is not kept takes few steps, so there is no limit for it: or it would be there for one rule alone.
         let work = (!paid).then_some(&self.work);
@@ -792,15 +785,36 @@ mod tests {
         let start = wide.pairs.get();
         assert_eq!((wide.query_page_selector(".a").len(), start - wide.pairs.get()), (2, 3));
         assert_eq!((wide.query_page_selector("*").len(), start - wide.pairs.get()), (3, 7));
-        // The first one pays for all that are expected, and what comes after them pays again. An answer that is kept has its price too.
+        // The first one pays for all that are expected, and what comes after them pays again.
         doc.expect_page_selectors(["p", ".b", ".b", ".b"].map(String::from).into_iter());
         doc.pairs.set(100);
         let left = |selector: &str| (doc.query_page_selector(selector).len(), doc.pairs.get());
         assert_eq!([left(".b"), left("p"), left(".b"), left(".b"), left(".b")], [(2, 94), (3, 91), (2, 91), (2, 91), (2, 89)]);
-        let kept = doc.query_page_selector("[id]").iter().map(|el| el.id()).collect();
-        doc.answers.borrow_mut().insert("[id]".into(), kept);
-        doc.pairs.set(3);
-        assert_eq!([left("[id]"), left("[id]")], [(2, 1), (0, 1)]);
+    }
+
+    /// The second rule of a selector counts as the first did, also where the steps are used up between them.
+    #[test]
+    fn a_second_rule_of_a_selector_needs_no_steps() {
+        let doc = StaticDocument::parse(&format!("<nav>{}{}", "<div>".repeat(5), "<b></b>".repeat(100)));
+        doc.expect_page_selectors(["nav b", "nav b"].map(String::from).into_iter());
+        let all = doc.work.get();
+        assert_eq!(doc.query_page_selector("nav b").len(), 100);
+        assert!(doc.work.get() < all && !doc.answers.borrow().contains_key("nav b"), "some steps, and too few to be kept");
+        doc.work.set(0);
+        assert_eq!(doc.query_page_selector("nav b").len(), 100);
+    }
+
+    #[test]
+    fn each_kind_of_rule_pays_with_its_host() {
+        for other in ["p:hover{color:#000000}", "p::placeholder{color:#000000}", "p::before{width:40px;height:3px;background:red}"] {
+            for (pairs, given_up) in [(6, false), (5, true)] {
+                let mut doc = StaticDocument::parse("<body><p>a<p>b<p>c");
+                doc.pairs.set(pairs);
+                crate::cascade::build_static_style_map(&mut doc, &format!("p{{color:#ffffff}}{other}"), None, "x.html");
+                let white = css_color(&doc.query_selector_all("p")[0].style()["color"]) == css_color("#ffffff");
+                assert_eq!((doc.given_up.borrow().contains("p"), white), (given_up, !given_up), "{other} {pairs}");
+            }
+        }
     }
 
     /// Of two rules for the same elements both count or none, also where others between them take all that is left.
@@ -809,7 +823,7 @@ mod tests {
         for (pairs, colors) in [(6, ["rgb(255, 255, 255)", "rgb(0, 0, 0)"]), (5, ["", ""])] {
             let mut doc = StaticDocument::parse("<body><p>a<p>b<p>c");
             doc.pairs.set(pairs);
-            let css = format!("p{{color:#ffffff}}{}p{{background-color:#000000}}", "*{color:red}".repeat(10));
+            let css = format!("p{{color:#ffffff}}{}p{{background-color:#000000}}", "body{margin:1px}".repeat(3) + &"*{color:red}".repeat(10));
             crate::cascade::build_static_style_map(&mut doc, &css, None, "x.html");
             let style = doc.query_selector_all("p")[0].style().clone();
             let plain = StaticDocument::parse("<p>").query_selector_all("p")[0].style().clone();

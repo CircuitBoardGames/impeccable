@@ -510,7 +510,8 @@ fn pseudo_paint(
 /// square of the page (impeccable#160). A rule or a `style` attribute that does not fit is skipped as a whole, with a warning.
 struct StyleBudget {
     /// Of memory: a gigabyte, room for some more values on each element, and 150 bytes for each of the source. A table cell of a page with
-    /// Tailwind has 90 of them, and takes 20,000; a page that is one `<p>` after the other has three.
+    /// Tailwind has 90 of them, and takes 20,000; a page that is one `<p>` after the other has three. A table of `<td>1</td>` with
+    /// Tailwind has room for some 120,000 of them.
     bytes: i64,
     /// Of values that are set, also in the place of another, where a thousand bytes count as one more: some seconds.
     sets: usize,
@@ -543,6 +544,10 @@ struct Expanded {
 }
 
 impl StyleBudget {
+    fn of(doc: &StaticDocument) -> Self {
+        Self::new(doc.all_elements().len(), doc.bytes)
+    }
+
     fn new(elements: usize, source: usize) -> Self {
         StyleBudget { bytes: 1_000_000_000 + 4_000 * elements as i64 + 150 * source as i64, sets: 20_000_000 + 100 * elements }
     }
@@ -597,7 +602,7 @@ pub fn build_static_style_map(
     profile: Option<&dyn ProfileSink>,
     file_path: &str,
 ) {
-    let budget = StyleBudget::new(doc.all_elements().len(), doc.bytes);
+    let budget = StyleBudget::of(doc);
     build_within(doc, css_text, profile, file_path, budget);
 }
 
@@ -842,8 +847,9 @@ fn compute_styles(
                 if values.get(prop).map(|s| s.as_str()) == Some(next.as_str()) || !keeps(&next, own) {
                     continue;
                 }
-                // Its colors are what is read of it, and all that is kept: the whole style once more would take twice the memory.
-                let colors = || values.iter().filter(|(prop, _)| matches!(prop.as_str(), "color" | "backgroundColor")).map(|(prop, value)| (prop.clone(), value.clone())).collect();
+                // Its colors are what is read of it, and all that is kept: the whole style once more would take twice the memory. A long
+                // value is no color, and no budget has this copy in it.
+                let colors = || values.iter().filter(|(prop, value)| matches!(prop.as_str(), "color" | "backgroundColor") && value.len() <= 1_000).map(|(prop, value)| (prop.clone(), value.clone())).collect();
                 let hv = hover_values.get_or_insert_with(colors);
                 hv.insert(prop.to_string(), next);
             }
@@ -947,7 +953,8 @@ mod budget_tests {
         // A table of 200,000 cells with their Tailwind classes fits. A page of 300,000 `<p>`, 50 values for each, does not.
         assert!(StyleBudget::new(200_000, 200_000 * 90).bytes > 200_000 * 20_500);
         assert!(StyleBudget::new(300_000, 300_000 * 3).bytes < 300_000 * 50 * value_cost("--x", "1") as i64);
-        assert_eq!(StaticDocument::parse("<p>é").bytes, 5);
+        // The `<p>` is all that is in it: 4,000 for the element, and 150 for each of the five bytes.
+        assert_eq!(StyleBudget::of(&StaticDocument::parse("<p>é")).bytes, 1_000_004_750);
     }
 
     #[test]
