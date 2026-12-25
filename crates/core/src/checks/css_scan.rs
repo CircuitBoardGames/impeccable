@@ -1635,6 +1635,19 @@ mod tests {
     }
 
     #[test]
+    fn a_dot_is_found_by_each_way_to_write_it() {
+        for dot in [
+            "width:8px;height:8px;animation:pulse 1s infinite",
+            "inline-size:8px;block-size:8px;animation:pulse 1s infinite",
+            "width:8px;height:8px;animation-name:pulse;animation-iteration-count:infinite",
+        ] {
+            let found = |css: String| scan_css_text_for_pulsing_dot(&css, None).len();
+            assert_eq!(found(format!(".a,.b{{border-radius:50%;{dot}}}")), 2, "{dot}");
+            assert_eq!(found(format!(".a,.b{{{dot}}}")), 0, "{dot} is no circle");
+        }
+    }
+
+    #[test]
     fn var_refs_match_node() {
         let cp = collect_css_custom_props(":root{--a: var(--b); --b: #123; --c: var(--c)}");
         assert_eq!(resolve_var_refs("var(--a)", &cp), "#123");
