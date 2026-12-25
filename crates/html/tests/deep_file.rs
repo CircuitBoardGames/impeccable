@@ -184,3 +184,37 @@ fn a_slow_selector_of_many_rules_counts_in_all_of_them() {
     };
     assert_eq!((scan(""), scan(".a~li{color:#000000;background-color:#ffffff}")), ((1, 0), (0, 0)));
 }
+
+/// impeccable#160: the selectors of a rule share its declarations, and what they set together is bounded. The rule after them still counts.
+#[test]
+fn a_long_list_with_many_declarations_ends_soon() {
+    const LOW: &str = "{color:#777777;background-color:#888888}";
+    // How many texts have a low contrast, and the numbers of the warnings: rules and `style` attributes.
+    let scan = |css: &str, body: &str| {
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let warn = |m: &str| warnings.borrow_mut().push(m.to_string());
+        let options = DetectHtmlOptions { warn: Some(&warn), ..Default::default() };
+        let html = format!("<!doctype html><html><head><style>{css} p{LOW}</style></head><body>{body}<p>some text that is long enough</p></body></html>");
+        let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &options);
+        let numbers: Vec<usize> = warnings.into_inner().iter().flat_map(|m| m.split(' ')).filter_map(|word| word.parse().ok()).collect();
+        (found.iter().filter(|finding| finding.antipattern == "low-contrast").count(), numbers)
+    };
+    let list = |one: &str, n: usize| vec![one; n].join(",");
+    let link = "<a>some other text of enough length</a>";
+    assert_eq!(scan(&format!("{}{{{}}}", list("a", 5_000), "margin-top:1px;".repeat(5_000)), link), (1, vec![]));
+    assert_eq!(scan(&format!("{}{{{}}}", list("a::before", 5_000), "margin-top:1px;".repeat(5_000)), link), (1, vec![]));
+    // What a rule paints before an element is read once, not for each selector.
+    assert_eq!(scan(&format!("{}{{position:absolute;inset:{}}}", list("a::before", 5_000), "0 ".repeat(20_000)), link), (1, vec![]));
+    // The rules that do not fit are counted, and a small one for the same element is still read.
+    let many = format!("{}{{{}}}", list("a", 5_000), (0..5_000).map(|i| format!("--a{i}:1;")).collect::<String>());
+    let (low, numbers) = scan(&format!("{many} a{LOW}"), link);
+    assert!(low == 2 && numbers.len() == 2 && (1..5_000).contains(&numbers[0]) && numbers[1] == 0, "{low} {numbers:?}");
+    // What the rules leave is less than one selector takes, and these `style` attributes ask for more together, not each.
+    let styled = format!("<b style='{}'>x</b>", (0..100).map(|i| format!("--b{i}:1;")).collect::<String>()).repeat(60);
+    let (_, numbers) = scan(&many, &format!("{link}{styled}"));
+    assert!(numbers.len() == 2 && numbers[0] > 0 && (1..60).contains(&numbers[1]), "{numbers:?}");
+    assert_eq!(scan("", &styled), (1, vec![]));
+    // A long value counts with its length.
+    let long = |n: usize| scan(&format!("{}{{--a:{}}}", list("a", n), "x".repeat(200_000)), link).1;
+    assert!(long(8_000)[0] > 0 && long(800).is_empty());
+}

@@ -10,9 +10,9 @@
 
 use super::csstree::tokenizer::{nesting, MAX_NESTING};
 use super::{
-    apply_static_declaration, collect_static_css_rules, compare_static_priority,
+    apply_longhand, apply_static_declaration, collect_static_css_rules, compare_static_priority, expand_rule,
     is_static_inherited_prop, make_default_style, normalize_resolved_css_value,
-    parse_static_style_attribute, static_default_style, CssRule, DeclMeta, SpecifiedDecl,
+    parse_static_style_attribute, static_default_style, DeclMeta, RuleDecl, SpecifiedDecl,
     SpecifiedStore, StyleValues, STATIC_DEFAULT_STYLE,
 };
 use crate::dom::StaticDocument;
@@ -20,7 +20,7 @@ use crate::profile::{self, Meta, ProfileSink};
 use ego_tree::NodeId;
 use impeccable_core::checks::css_scan::{collect_css_custom_props, css_length_to_px};
 use impeccable_core::checks::measures::{resolve_var_refs_within, Budget, Resolved, VarValue};
-use impeccable_core::color::parse_any_color;
+use impeccable_core::color::{parse_any_color, Rgba};
 use impeccable_common::jsp;
 use impeccable_common::scan_path::project_of;
 use impeccable_core::js;
@@ -413,19 +413,35 @@ fn resolve_root(raw: &str, root: &impeccable_core::checks::css_scan::CustomProps
     root.resolve(raw)
 }
 
+/// What a `::before` / `::after` rule paints, the same for each selector of its list.
+struct PseudoPaint {
+    dash: bool,
+    surface: Option<Rgba>,
+}
+
 /// The `::before` / `::after` rule pre-pass: mark base-selector matches whose
 /// pseudo paints a short chromatic dash (`setAccentDashPseudo`) or a
 /// full-cover opaque surface (`setPseudoSurface`).
-fn mark_pseudo_rule(
-    doc: &mut StaticDocument,
-    rule: &CssRule,
-    base_selector: &str,
-    root_custom_props: &impeccable_core::checks::css_scan::CustomProps,
-) {
-    let mut decls: IndexMap<String, String> = IndexMap::new();
-    for d in &rule.declarations {
-        decls.insert(js::to_lower_case(&d.prop), d.value.clone());
+fn mark_pseudo_rule(doc: &mut StaticDocument, paint: &PseudoPaint, base_selector: &str) {
+    if !paint.dash && paint.surface.is_none() {
+        return;
     }
+    let ids: Vec<NodeId> = doc.query_page_selector(base_selector).iter().map(|e| e.id()).collect();
+    for id in ids {
+        if paint.dash {
+            doc.set_accent_dash_pseudo(id);
+        }
+        if let Some(surface) = paint.surface {
+            doc.set_pseudo_surface(id, surface);
+        }
+    }
+}
+
+fn pseudo_paint(
+    decls: &IndexMap<String, String>,
+    root_custom_props: &impeccable_core::checks::css_scan::CustomProps,
+) -> PseudoPaint {
+    let mut paint = PseudoPaint { dash: false, surface: None };
     let get = |k: &str| decls.get(k).map(|s| s.as_str());
     let first_of = |a: &str, b: &str| -> String {
         match get(a) {
@@ -453,14 +469,7 @@ fn mark_pseudo_rule(
                 let mx = js::math_max3(c.r, c.g, c.b);
                 let mn = js::math_min3(c.r, c.g, c.b);
                 if c.alpha_or_one() >= 0.1 && mx - mn >= 30.0 {
-                    let ids: Vec<NodeId> = doc
-                        .query_page_selector(base_selector)
-                        .iter()
-                        .map(|e| e.id())
-                        .collect();
-                    for id in ids {
-                        doc.set_accent_dash_pseudo(id);
-                    }
+                    paint.dash = true;
                 }
             }
         }
@@ -489,19 +498,28 @@ fn mark_pseudo_rule(
             let surf = parse_any_color(Some(token.as_deref().unwrap_or(&surf_raw)));
             if let Some(surf) = surf {
                 if surf.alpha_or_one() >= 0.9 && !GRADIENT_RE.is_match(&surf_raw) {
-                    let ids: Vec<NodeId> = doc
-                        .query_page_selector(base_selector)
-                        .iter()
-                        .map(|e| e.id())
-                        .collect();
-                    for id in ids {
-                        doc.set_pseudo_surface(id, surf);
-                    }
+                    paint.surface = Some(surf);
                 }
             }
         }
     }
+    paint
 }
+
+/// The bytes that the styles of a page may set, each value for one element: some seconds, and twice as much memory. A list of selectors
+/// with many properties could else set the square of its size (impeccable#160). What does not fit is skipped, with a warning.
+const MAX_STYLE_BYTES: usize = 400_000_000;
+
+/// And this many more for each byte of the page, so that a long page may have as many rules as a short one.
+const STYLE_BYTES_A_BYTE: usize = 600;
+
+/// Next to its text, a value takes its place in the map of its element.
+fn value_cost(prop: &str, value: &str) -> usize {
+    200 + prop.len() + value.len()
+}
+
+/// What is made of the declarations of a rule, for the next selector of its list.
+type OfRule<T> = Option<(Rc<[RuleDecl]>, T)>;
 
 /// JS: css-cascade.mjs#buildStaticStyleMap(root, staticDoc, cssText, modules, profile, filePath)
 pub fn build_static_style_map(
@@ -524,6 +542,10 @@ pub fn build_static_style_map(
         profile,
         Meta::new("selector-match", "css-selectors", file_path),
         || {
+            // The selectors of a list share the declarations of their rule.
+            let mut longhands: OfRule<Vec<(String, String, bool)>> = None;
+            let mut paint: OfRule<PseudoPaint> = None;
+            let mut bytes_left = MAX_STYLE_BYTES + STYLE_BYTES_A_BYTE * doc.source_len;
             for rule in &rules {
                 let placeholder_host = if rule.is_hover {
                     None
@@ -533,7 +555,13 @@ pub fn build_static_style_map(
                 if !rule.is_hover && placeholder_host.is_none() {
                     if let Some(pm) = PSEUDO_RULE_RE.captures(&rule.selector) {
                         let base = pm.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
-                        mark_pseudo_rule(doc, rule, &base, &root_custom_props);
+                        if !paint.as_ref().is_some_and(|(of, _)| Rc::ptr_eq(of, &rule.declarations)) {
+                            let decls = rule.declarations.iter().map(|d| (js::to_lower_case(&d.prop), d.value.clone())).collect();
+                            paint = Some((rule.declarations.clone(), pseudo_paint(&decls, &root_custom_props)));
+                        }
+                        if let Some((_, paint)) = &paint {
+                            mark_pseudo_rule(doc, paint, &base);
+                        }
                         continue;
                     }
                 }
@@ -569,20 +597,33 @@ pub fn build_static_style_map(
                 } else {
                     &mut specified
                 };
+                if matched.is_empty() {
+                    continue;
+                }
+                if !longhands.as_ref().is_some_and(|(of, _)| Rc::ptr_eq(of, &rule.declarations)) {
+                    longhands = Some((rule.declarations.clone(), expand_rule(&rule.declarations)));
+                }
+                let longhands = longhands.as_ref().map_or(&[][..], |(_, longhands)| longhands);
+                let one: usize = longhands.iter().map(|(prop, value, _)| value_cost(prop, value)).sum();
+                let bytes = matched.len().saturating_mul(one);
+                if bytes > bytes_left {
+                    doc.skipped_rules += 1;
+                    continue;
+                }
+                bytes_left -= bytes;
                 for node in matched {
-                    for decl in &rule.declarations {
-                        if placeholder_host.is_some()
-                            && js::to_lower_case(&decl.prop) != "color"
-                        {
+                    let map = store.of(node);
+                    for (prop, value, important) in longhands {
+                        if placeholder_host.is_some() && prop != "color" {
                             continue;
                         }
                         let meta = DeclMeta {
-                            important: decl.important,
+                            important: *important,
                             specificity: rule.specificity,
                             order: rule.order,
                             inline: false,
                         };
-                        apply_static_declaration(store, node, &decl.prop, &decl.value, &meta);
+                        apply_longhand(map, prop, value, &meta);
                     }
                 }
             }
@@ -598,7 +639,14 @@ pub fn build_static_style_map(
                 })
                 .collect();
             for (node, style_text) in inline_nodes {
-                for decl in parse_static_style_attribute(&style_text, inline_order) {
+                let decls = parse_static_style_attribute(&style_text, inline_order);
+                let bytes: usize = decls.iter().map(|decl| value_cost(&decl.prop, &decl.value)).sum();
+                if bytes > bytes_left {
+                    doc.skipped_styles += 1;
+                    continue;
+                }
+                bytes_left -= bytes;
+                for decl in decls {
                     let meta = DeclMeta {
                         important: decl.important,
                         specificity: [1, 0, 0],

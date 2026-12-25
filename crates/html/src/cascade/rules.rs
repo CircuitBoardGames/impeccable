@@ -72,6 +72,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::rc::Rc;
 
 /// The cascade metadata carried by a specified declaration
 /// (`{ important, specificity, order, inline }`).
@@ -163,6 +164,10 @@ impl<K: Hash + Eq> SpecifiedStore<K> {
     pub fn get_mut(&mut self, node: &K) -> Option<&mut IndexMap<String, SpecifiedDecl>> {
         self.map.get_mut(node)
     }
+    /// The map of `node`, made if there is none.
+    pub(crate) fn of(&mut self, node: K) -> &mut IndexMap<String, SpecifiedDecl> {
+        self.map.entry(node).or_default()
+    }
     pub fn contains(&self, node: &K) -> bool {
         self.map.contains_key(node)
     }
@@ -177,6 +182,20 @@ impl<K: Hash + Eq> SpecifiedStore<K> {
     }
 }
 
+/// What the declarations of a rule come to, each longhand once with the value that wins in the rule.
+pub(crate) fn expand_rule(declarations: &[RuleDecl]) -> Vec<(String, String, bool)> {
+    let mut winners: IndexMap<String, (String, bool)> = IndexMap::new();
+    for decl in declarations {
+        for (prop, value) in expand_static_declaration(&decl.prop, &decl.value) {
+            match winners.get(&prop) {
+                Some((_, true)) if !decl.important => {}
+                _ => { winners.insert(prop, (value, decl.important)); }
+            }
+        }
+    }
+    winners.into_iter().map(|(prop, (value, important))| (prop, value, important)).collect()
+}
+
 /// JS: css-cascade.mjs#applyStaticDeclaration(specified, node, prop, value, meta)
 pub fn apply_static_declaration<K: Hash + Eq>(
     specified: &mut SpecifiedStore<K>,
@@ -187,15 +206,13 @@ pub fn apply_static_declaration<K: Hash + Eq>(
 ) {
     let map = specified.map.entry(node).or_default();
     for (expanded_prop, expanded_value) in expand_static_declaration(prop, value) {
-        let existing = map.get(&expanded_prop).map(|d| &d.meta);
-        if compare_static_priority(existing, meta) {
-            let next = SpecifiedDecl {
-                meta: meta.clone(),
-                prop: expanded_prop.clone(),
-                value: expanded_value,
-            };
-            map.insert(expanded_prop, next);
-        }
+        apply_longhand(map, &expanded_prop, &expanded_value, meta);
+    }
+}
+
+pub(crate) fn apply_longhand(map: &mut IndexMap<String, SpecifiedDecl>, prop: &str, value: &str, meta: &DeclMeta) {
+    if compare_static_priority(map.get(prop).map(|d| &d.meta), meta) {
+        map.insert(prop.to_string(), SpecifiedDecl { meta: meta.clone(), prop: prop.to_string(), value: value.to_string() });
     }
 }
 
@@ -252,7 +269,8 @@ pub struct RuleDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssRule {
     pub selector: String,
-    pub declarations: Vec<RuleDecl>,
+    /// One for all selectors of a rule: a list of them could else take the square of the file (impeccable#160).
+    pub declarations: Rc<[RuleDecl]>,
     pub specificity: [u32; 3],
     pub order: i64,
     pub is_hover: bool,
@@ -355,6 +373,7 @@ fn walk_list(list: &[Node], at_rule_stack: &[String], rules: &mut Vec<CssRule>, 
                         }
                     }
                 }
+                let declarations: Rc<[RuleDecl]> = declarations.into();
                 for selector in super::values::split_css_list(selector_text) {
                     if selector.is_empty() {
                         continue;

@@ -393,6 +393,22 @@ impl Selector {
             .ok_or_else(|| SelectorError(text.to_string()))
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.list.slice().len()
+    }
+
+    /// The name that an element must have to match, as [`names`] gives it: the id, a class or the tag. None for a list, or without one.
+    pub(crate) fn name(&self) -> Option<String> {
+        let [one] = self.list.slice() else { return None };
+        let last = one.iter_raw_match_order().take_while(|component| !component.is_combinator());
+        last.filter_map(|component| match component {
+            Component::ID(id) => Some(format!("#{}", id.0)),
+            Component::Class(class) => Some(format!(".{}", class.0)),
+            Component::LocalName(tag) => Some(tag.lower_name.0.to_ascii_lowercase().to_string()),
+            _ => None,
+        }).min()
+    }
+
     /// Whether `el` matches any selector in the group.
     pub fn matches(&self, el: &El<'_>) -> bool {
         let mut caches = matching::SelectorCaches::default();
@@ -471,6 +487,13 @@ fn with_alias<R>(name: &'static str, f: impl FnOnce(Option<&Selector>) -> R) -> 
         drop(cache);
         f(sel.as_ref())
     })
+}
+
+/// The names by which a selector can ask for an element.
+pub(crate) fn names(element: &scraper::node::Element) -> impl Iterator<Item = String> + '_ {
+    let id = element.id().map(|id| format!("#{id}"));
+    let classes = element.classes().map(|class| format!(".{class}"));
+    id.into_iter().chain(classes).chain([element.name().to_ascii_lowercase()])
 }
 
 /// An element handle for selector matching: any element node of the tree.

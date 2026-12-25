@@ -1257,6 +1257,10 @@ re!(
     format!(r"{B}(?:w|h|size)-(?:1|1\.5|2|2\.5|3|3\.5|4){B}")
 );
 
+/// What the check reads of a rule, itself and in `infinite_animation_names`.
+const PULSING_DOT_PROPS: [&str; 8] =
+    ["animation", "animation-name", "animation-iteration-count", "width", "inline-size", "height", "block-size", "border-radius"];
+
 /// JS: checks.mjs#scanCssTextForPulsingDot. `markup` defaults to `content`.
 pub fn scan_css_text_for_pulsing_dot(content: &str, markup: Option<&str>) -> Vec<PatternFinding> {
     let markup = markup.unwrap_or(content);
@@ -1269,11 +1273,14 @@ pub fn scan_css_text_for_pulsing_dot(content: &str, markup: Option<&str>) -> Vec
     let stripped = strip_reduced_motion_blocks(content);
     let scan_text = COMMENT_RE.replace_all(&stripped, " ").into_owned();
     let mut merged: JsMap<DeclMap> = JsMap::new();
+    let mut copied = 0usize;
     for m in CSS_RULE_BLOCK_RE.captures_iter(&scan_text) {
         let decls = parse_css_decl_block(&m[2]);
         if decls.is_empty() {
             continue;
         }
+        // Each selector of the list gets a copy, so only what is read below (impeccable#160).
+        let read: Vec<_> = PULSING_DOT_PROPS.iter().filter_map(|prop| Some((prop, decls.get(prop)?))).collect();
         for raw_selector in m[1].split(',') {
             let selector = js::trim(raw_selector);
             if selector.is_empty() || selector.starts_with('@') {
@@ -1283,8 +1290,12 @@ pub fn scan_css_text_for_pulsing_dot(content: &str, markup: Option<&str>) -> Vec
                 merged.set(selector, JsMap::new());
             }
             let acc = merged.get_mut(selector).unwrap();
-            for (prop, value) in decls.iter() {
-                acc.set(prop, value.clone());
+            for (prop, value) in &read {
+                // The size of a dot, or its animation, is short. So many long ones would take gigabytes.
+                let long = if value.len() > 200 { value.len() } else { 0 };
+                copied += long;
+                let too_long = long > 0 && copied > 50_000_000;
+                acc.set(prop, if too_long { String::new() } else { value.to_string() });
             }
         }
     }

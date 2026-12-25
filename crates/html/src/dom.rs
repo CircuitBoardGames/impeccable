@@ -35,7 +35,7 @@
 //!   ASCII case-insensitive on both sides so selectors agree, but
 //!   `tagName` reads lowercase as htmlparser2 (`lowerCaseTags`) reports it.
 
-use crate::select::{El, Selector, SelectorError, MAX_WORK, WORK_A_BYTE};
+use crate::select::{names, El, Selector, SelectorError, MAX_WORK, WORK_A_BYTE};
 use ego_tree::{NodeId, NodeRef};
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::ParseOpts;
@@ -44,7 +44,7 @@ use impeccable_core::js;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use scraper::{Html, Node};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use crate::cascade::StyleValues;
@@ -63,9 +63,18 @@ pub struct StaticDocument {
     unsupported_selectors: RefCell<Vec<String>>,
     /// The steps that the page's selectors have left, and those that were given up for want of them (impeccable#159).
     work: Cell<u64>,
+    /// The pairs of a selector and an element that the page's CSS has left: each costs something, also if it is no match.
+    pairs: Cell<usize>,
+    /// The elements by their names, for the selectors of the page, and all of them; both in document order.
+    by_name: OnceCell<(ByName, Vec<NodeId>)>,
+    /// The bytes of the page, by which some limits grow.
+    pub(crate) source_len: usize,
     pub(crate) given_up: RefCell<HashSet<String>>,
     /// What the slow ones match. A selector comes again in other rules, and has to be there for all of them or for none.
     answers: RefCell<HashMap<String, Vec<NodeId>>>,
+    /// The rules, each for one selector, and the `style` attributes that set too much.
+    pub(crate) skipped_rules: usize,
+    pub(crate) skipped_styles: usize,
     pub(crate) from_above: RefCell<crate::background::FromAbove>,
     /// What `closest` found, by selector: each element asks for the same few (impeccable#58).
     closest: RefCell<HashMap<String, HashMap<NodeId, Option<NodeId>>>>,
@@ -106,6 +115,12 @@ fn parse_html_within_budget(source: &str) -> (Html, bool) {
     limit_depth(&mut html);
     (html, cut)
 }
+
+type ByName = HashMap<String, Vec<NodeId>>;
+
+/// The pairs of a selector of the page and an element that are looked at: some seconds. And this many more for each byte of the page.
+const MAX_PAIRS: usize = 60_000_000;
+const PAIRS_A_BYTE: usize = 30;
 
 /// The deepest level that an element can be on, where `<html>` is on level 1. It is the one of Chrome's HTML parser: 512 below `<html>`
 /// (`kMaximumHTMLParserDOMTreeDepth`), measured in Chromium 156.
@@ -221,8 +236,13 @@ impl StaticDocument {
             selector_cache: RefCell::new(HashMap::new()),
             unsupported_selectors: RefCell::new(Vec::new()),
             work: Cell::new(MAX_WORK),
+            pairs: Cell::new(MAX_PAIRS),
+            by_name: OnceCell::new(),
+            source_len: 0,
             given_up: RefCell::default(),
             answers: RefCell::default(),
+            skipped_rules: 0,
+            skipped_styles: 0,
             from_above: RefCell::default(),
             closest: RefCell::default(),
         }
@@ -231,7 +251,7 @@ impl StaticDocument {
     /// Parse and wrap.
     pub fn parse(source: &str) -> Self {
         let (html, cut) = parse_html_within_budget(source);
-        StaticDocument { cut, work: Cell::new(MAX_WORK + WORK_A_BYTE * source.len() as u64), ..Self::new(html) }
+        StaticDocument { cut, work: Cell::new(MAX_WORK + WORK_A_BYTE * source.len() as u64), pairs: Cell::new(MAX_PAIRS + PAIRS_A_BYTE * source.len()), source_len: source.len(), ..Self::new(html) }
     }
 
     fn root(&self) -> NodeRef<'_, Node> {
@@ -295,17 +315,38 @@ impl StaticDocument {
         if let Some(answer) = self.answers.borrow().get(selector) {
             return answer.iter().filter_map(|id| self.html.tree.get(*id)).map(|node| self.wrap(node)).collect();
         }
+        let Ok(compiled) = self.compile(selector) else {
+            return Vec::new();
+        };
+        let (by_name, all) = self.by_name.get_or_init(|| {
+            let (mut by_name, mut all) = (HashMap::<_, Vec<_>>::new(), Vec::new());
+            for node in self.root().descendants() {
+                let Some(element) = node.value().as_element() else { continue };
+                all.push(node.id());
+                for name in names(element) {
+                    by_name.entry(name).or_default().push(node.id());
+                }
+            }
+            (by_name, all)
+        });
         let before = self.work.get();
-        let Some(found) = self.select_in(selector, self.root().children(), false, Some(&self.work)) else {
+        // Most rules of a long style sheet are for some elements and not for the others (impeccable#160).
+        let elements = compiled.name().map_or(&all[..], |name| by_name.get(&name).map_or(&[], Vec::as_slice));
+        let pairs = elements.len().saturating_mul(compiled.len());
+        let found = (pairs <= self.pairs.get()).then(|| {
+            self.pairs.set(self.pairs.get() - pairs);
+            compiled.query(elements.iter().filter_map(|id| self.html.tree.get(*id)).map(El), false, Some(&self.work))
+        });
+        let Some(found) = found.flatten() else {
             self.given_up.borrow_mut().insert(selector.to_string());
             return Vec::new();
         };
         // One that took few steps for what it found is cheap to ask again, and to keep them all could take gigabytes.
         let paid = before - self.work.get();
         if paid > 0 && paid >= 8 * found.len() as u64 {
-            self.answers.borrow_mut().insert(selector.to_string(), found.iter().map(|el| el.id()).collect());
+            self.answers.borrow_mut().insert(selector.to_string(), found.iter().map(|el| el.0.id()).collect());
         }
-        found
+        found.into_iter().map(|el| self.wrap(el.0)).collect()
     }
 
     /// JS `document.querySelectorAll(selector)`: `[]` for an unsupported selector.
@@ -690,6 +731,26 @@ mod tests {
         assert_eq!(doc.query_selector_all("*").len(), 3 * max + 6);
         assert_eq!(doc.query_selector_all("*").iter().map(level).max(), Some(max));
         assert_eq!(doc.body().unwrap().text_content(), "beforeafteronetwothreefour");
+    }
+
+    /// impeccable#160: a selector of the page is asked only for the elements that have its name, and finds the same ones.
+    #[test]
+    fn a_selector_is_asked_for_the_elements_of_its_name() {
+        let doc = StaticDocument::parse("<body><P class='a b a' id=x>1<svg><linearGradient class=B></svg><i class=b></i><p id=X class='c'><b></b><p>");
+        let start = doc.pairs.get();
+        for (selector, pairs) in [
+            (".a", 1), (".b", 2), (".B", 1), ("#x", 1), ("#X", 1), ("p", 3), ("P", 3), ("LINEARGRADIENT", 1), ("p.b", 2), ("p#x.b:not(.c)", 1), ("body > .b", 2),
+            ("p b", 1), (":is(p) b", 1), (".none", 0), ("none", 0), ("*", 8), (":not(p)", 8), ("[id]", 8), (":is(.a)", 8), ("p, .b", 16), ("|p", 3), ("p:has(b)", 3),
+        ] {
+            let before = doc.pairs.get();
+            let ids = |found: Vec<StaticElement>| found.iter().map(|el| el.id()).collect::<Vec<_>>();
+            assert_eq!(ids(doc.query_page_selector(selector)), ids(doc.query_selector_all(selector)), "{selector}");
+            assert_eq!(before - doc.pairs.get(), pairs, "{selector}");
+        }
+        assert!(start > MAX_PAIRS + 2_000 && doc.given_up.borrow().is_empty());
+        doc.pairs.set(7);
+        assert!(doc.query_page_selector("*").is_empty() && doc.given_up.borrow().contains("*"));
+        assert_eq!((doc.query_page_selector("p").len(), doc.pairs.get()), (3, 4));
     }
 
     /// impeccable#159: a page cannot take a selector from the program by spending the budget.

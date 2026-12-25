@@ -212,7 +212,7 @@ pub fn detect_html_source(
         || StaticDocument::parse(html),
     );
     if let Some(warn) = options.warn.filter(|_| doc.cut) {
-        warn(&format!("impeccable detect: the elements of {fp} are nested so deep that only the start of the file was parsed; the checks of elements and styles saw nothing after it\n"));
+        warn(&format!("impeccable detect: the elements of {fp} are nested so deep, are so many, or have so many attributes that only the start of the file was parsed; the checks of elements and styles saw nothing after it\n"));
     }
     let refusals_before = measures::refusals();
     let css_text = collect_static_css_text(&doc, &file_dir, options.scan_root, profile, fp, options.warn);
@@ -391,6 +391,11 @@ pub fn detect_html_source(
     let given_up = doc.given_up.borrow().len();
     if let Some(warn) = options.warn.filter(|_| given_up > 0) {
         warn(&format!("impeccable detect: {given_up} CSS selector(s) of {fp} take too long to match and were skipped with their rules, so a finding there can be missing or wrong\n"));
+    }
+
+    let (rules, styles) = (doc.skipped_rules, doc.skipped_styles);
+    if let Some(warn) = options.warn.filter(|_| rules + styles > 0) {
+        warn(&format!("impeccable detect: {rules} CSS rule(s) and {styles} style attribute(s) of {fp} set more than the scan can keep and were skipped, so a finding there can be missing or wrong\n"));
     }
 
     if options.inline_ignores_disabled {
