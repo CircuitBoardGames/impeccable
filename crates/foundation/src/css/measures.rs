@@ -216,13 +216,9 @@ impl Expansion<'_, '_> {
     }
 
     fn text(&mut self, raw: &str, depth: u32) -> bool {
-        re!(
-            VAR_RE,
-            format!(
-                r"var\({ws}*(--[a-zA-Z0-9_-]+){ws}*(?:,{ws}*([^)]+))?\)",
-                ws = WS
-            )
-        );
+        // The spaces after the comma belong to the fallback, and are trimmed from it below: a pattern for them alone could match in two
+        // ways, and then the regex crate takes a slower engine for the captures.
+        re!(VAR_RE, format!(r"var\({ws}*(--[a-zA-Z0-9_-]+){ws}*(?:,([^)]+))?\)", ws = WS));
         if depth > 8 || !raw.contains("var(") {
             self.out.push_str(raw);
             return true;
