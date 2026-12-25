@@ -210,10 +210,25 @@ pub fn apply_static_declaration<K: Hash + Eq>(
     }
 }
 
-pub(crate) fn apply_longhand(map: &mut IndexMap<String, SpecifiedDecl>, prop: &str, value: &str, meta: &DeclMeta) {
-    if compare_static_priority(map.get(prop).map(|d| &d.meta), meta) {
+/// What a value takes: its place in the two maps of its element, `specified` and the computed or the custom ones, and its text in both.
+pub(crate) fn value_cost(prop: &str, value: &str) -> usize {
+    500 + 2 * (prop.len() + value.len())
+}
+
+/// The bytes by which `map` grows with this value, or `None` if another one wins.
+pub(crate) fn growth(map: Option<&IndexMap<String, SpecifiedDecl>>, prop: &str, value: &str, meta: &DeclMeta) -> Option<i64> {
+    let there = map.and_then(|map| map.get(prop));
+    let old = there.map_or(0, |decl| value_cost(prop, &decl.value));
+    compare_static_priority(there.map(|decl| &decl.meta), meta).then(|| value_cost(prop, value) as i64 - old as i64)
+}
+
+/// Sets the value if it wins, and returns the bytes by which `map` has grown.
+pub(crate) fn apply_longhand(map: &mut IndexMap<String, SpecifiedDecl>, prop: &str, value: &str, meta: &DeclMeta) -> i64 {
+    let grown = growth(Some(map), prop, value, meta);
+    if grown.is_some() {
         map.insert(prop.to_string(), SpecifiedDecl { meta: meta.clone(), prop: prop.to_string(), value: value.to_string() });
     }
+    grown.unwrap_or(0)
 }
 
 /// One declaration from a `style=""` attribute.

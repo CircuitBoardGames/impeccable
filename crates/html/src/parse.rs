@@ -59,11 +59,15 @@ struct Counted {
 }
 
 impl Counted {
+    fn parent(&self, node: &NodeId) -> Option<NodeId> {
+        self.sink.0.borrow().tree.get(*node)?.parent().map(|parent| parent.id())
+    }
+
     /// html5ever compared `child` with each formatting tag in its list, if it is one: the attributes of both were copied and sorted for it.
     /// Of one kind it keeps three in the list, however many are open.
-    fn count_open(&self, parent: &NodeId, child: &NodeOrText<NodeId>) {
+    fn count_open(&self, parent: Option<NodeId>, child: &NodeOrText<NodeId>) {
         let NodeOrText::AppendNode(child) = child else { return };
-        let above = self.open.borrow().get(parent).copied().unwrap_or_default();
+        let above = parent.and_then(|parent| self.open.borrow().get(&parent).copied()).unwrap_or_default();
         let html = self.sink.0.borrow();
         let tag = html.tree.get(*child).and_then(|node| node.value().as_element()).filter(|element| {
             matches!(element.name(), "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u")
@@ -106,6 +110,10 @@ enum Tag {
     Other,
     /// In a comment, after this many `-`. It ends with `-->`, also with `--!>`.
     Comment(u8),
+    /// At the start of a comment, after this many more `-`: a `>` ends it here too.
+    CommentStart(u8),
+    /// In a comment, after `--!`.
+    CommentBang,
     /// In the name of the tag.
     Opening,
     /// Where the next attribute begins, with any character: `=` too.
@@ -174,10 +182,16 @@ impl Attributes {
                 (Tag::Start, b'?') => Tag::Other,
                 (Tag::Start, _) => Tag::Outside,
                 (Tag::Bang, b'-') => Tag::Dash,
-                // `<!-->` is all of a comment.
-                (Tag::Dash, b'-') => Tag::Comment(2),
+                (Tag::Dash, b'-') => Tag::CommentStart(0),
+                (Tag::CommentStart(0), b'-') => Tag::CommentStart(1),
+                (Tag::CommentStart(1), b'-') => Tag::Comment(2),
+                (Tag::CommentStart(_), b'>') => Tag::Outside,
+                (Tag::CommentStart(_), _) => Tag::Comment(0),
                 (Tag::Comment(dashes), b'-') => Tag::Comment(2.min(dashes + 1)),
-                (Tag::Comment(2), b'!') => Tag::Comment(2),
+                (Tag::Comment(2), b'!') => Tag::CommentBang,
+                (Tag::CommentBang, b'>') => Tag::Outside,
+                (Tag::CommentBang, b'-') => Tag::Comment(1),
+                (Tag::CommentBang, _) => Tag::Comment(0),
                 (Tag::Comment(2), b'>') => Tag::Outside,
                 (Tag::Comment(_), _) => Tag::Comment(0),
                 (Tag::Quoted(quote), _) if byte == quote => Tag::Between,
@@ -284,15 +298,18 @@ impl TreeSink for Counted {
     }
     fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
         self.calls.set(self.calls.get() + 1);
-        self.count_open(parent, &child);
+        self.count_open(Some(*parent), &child);
         self.sink.append(parent, child)
     }
     fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
         self.calls.set(self.calls.get() + 1);
+        self.count_open(self.parent(sibling), &new_node);
         self.sink.append_before_sibling(sibling, new_node)
     }
     fn append_based_on_parent_node(&self, element: &NodeId, prev_element: &NodeId, child: NodeOrText<NodeId>) {
         self.calls.set(self.calls.get() + 1);
+        // What is in a `<table>` and not in a cell of it goes before it.
+        self.count_open(self.parent(element).or(Some(*prev_element)), &child);
         self.sink.append_based_on_parent_node(element, prev_element, child)
     }
     fn remove_from_parent(&self, target: &NodeId) {
@@ -388,6 +405,9 @@ mod tests {
         // One that is new is compared with each that is open.
         let (html, cut) = read(&bold(20_000), 1_000_000);
         assert!(cut && (500..1_500).contains(&count(&html)), "{}", count(&html));
+        // In a table too, where each goes before it: some 2,000 of them fit.
+        let (html, cut) = read(&format!("{}<table>{}", bold(200), "<b></b>".repeat(20_000)), 0);
+        assert!(cut && count(&html) < 5_000, "{}", count(&html));
         // Another tag is compared with none of them.
         assert!(!read(&(bold(100) + &"<p>some text here</p>".repeat(10_000)), 0).1);
     }
@@ -414,8 +434,8 @@ mod tests {
         }
         // Words that are no attributes cost nothing.
         let words = "a<b c d ".repeat(50_000);
-        for text in [format!("<!-- a -> {words}-->"), format!("<!-- {words}-->"), format!("<script>{words}</script>"), format!("<p a='{words}'>"), format!("<style>{words}</style>"), words.clone()] {
-            assert!(!read(&(text.clone() + "<q>"), 0).1 || text == words, "{}", &text[..10]);
+        for text in [format!("<!--!><p {words}-->"), format!("<!-- a --!-><p {words}-->"), format!("<!-- a -> {words}-->"), format!("<!-- {words}-->"), format!("<script>{words}</script>"), format!("<p a='{words}'>"), format!("<style>{words}</style>"), words.clone()] {
+            assert_eq!(read(&(text.clone() + "<q>"), 0).1, text == words, "{}", &text[..10]);
         }
     }
 }

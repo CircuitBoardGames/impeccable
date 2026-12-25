@@ -205,16 +205,7 @@ fn a_long_list_with_many_declarations_ends_soon() {
     assert_eq!(scan(&format!("{}{{{}}}", list("a::before", 5_000), "margin-top:1px;".repeat(5_000)), link), (1, vec![]));
     // What a rule paints before an element is read once, not for each selector.
     assert_eq!(scan(&format!("{}{{position:absolute;inset:{}}}", list("a::before", 5_000), "0 ".repeat(20_000)), link), (1, vec![]));
-    // The rules that do not fit are counted, and a small one for the same element is still read.
-    let many = format!("{}{{{}}}", list("a", 5_000), (0..5_000).map(|i| format!("--a{i}:1;")).collect::<String>());
-    let (low, numbers) = scan(&format!("{many} a{LOW}"), link);
-    assert!(low == 2 && numbers.len() == 2 && (1..5_000).contains(&numbers[0]) && numbers[1] == 0, "{low} {numbers:?}");
-    // What the rules leave is less than one selector takes, and these `style` attributes ask for more together, not each.
-    let styled = format!("<b style='{}'>x</b>", (0..100).map(|i| format!("--b{i}:1;")).collect::<String>()).repeat(60);
-    let (_, numbers) = scan(&many, &format!("{link}{styled}"));
-    assert!(numbers.len() == 2 && numbers[0] > 0 && (1..60).contains(&numbers[1]), "{numbers:?}");
-    assert_eq!(scan("", &styled), (1, vec![]));
-    // A long value counts with its length.
-    let long = |n: usize| scan(&format!("{}{{--a:{}}}", list("a", n), "x".repeat(200_000)), link).1;
-    assert!(long(8_000)[0] > 0 && long(800).is_empty());
+    // One that does not fit is counted, and a small one for the same element is still read.
+    let long = |elements: usize| scan(&format!("*{{--a:{}}} a{LOW}", "x".repeat(200_000)), &format!("{link}{}", "<i></i>".repeat(elements)));
+    assert_eq!((long(3_000), long(50)), ((2, vec![1, 0]), (2, vec![])));
 }

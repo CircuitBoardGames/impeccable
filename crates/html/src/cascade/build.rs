@@ -10,7 +10,7 @@
 
 use super::csstree::tokenizer::{nesting, MAX_NESTING};
 use super::{
-    apply_longhand, apply_static_declaration, collect_static_css_rules, compare_static_priority, expand_rule,
+    apply_longhand, collect_static_css_rules, compare_static_priority, expand_rule, growth, value_cost,
     is_static_inherited_prop, make_default_style, normalize_resolved_css_value,
     parse_static_style_attribute, static_default_style, DeclMeta, RuleDecl, SpecifiedDecl,
     SpecifiedStore, StyleValues, STATIC_DEFAULT_STYLE,
@@ -506,16 +506,72 @@ fn pseudo_paint(
     paint
 }
 
-/// The bytes that the styles of a page may set, each value for one element: some seconds, and twice as much memory. A list of selectors
-/// with many properties could else set the square of its size (impeccable#160). What does not fit is skipped, with a warning.
-const MAX_STYLE_BYTES: usize = 400_000_000;
+/// What the styles of a page may take. A list of selectors with many properties, or a long value for many elements, could else take the
+/// square of the page (impeccable#160). A rule or a `style` attribute that does not fit is skipped as a whole, with a warning.
+struct StyleBudget {
+    /// Of memory: a gigabyte, and room for some more values on each element.
+    bytes: i64,
+    /// Of values that are set, also in the place of another, where a thousand bytes count as one more: some seconds.
+    sets: usize,
+}
 
-/// And this many more for each byte of the page, so that a long page may have as many rules as a short one.
-const STYLE_BYTES_A_BYTE: usize = 600;
+type Longhand = (String, String, bool);
 
-/// Next to its text, a value takes its place in the map of its element.
-fn value_cost(prop: &str, value: &str) -> usize {
-    200 + prop.len() + value.len()
+/// Longhands of a rule, with what they cost on one element.
+struct Longhands {
+    all: Vec<Longhand>,
+    bytes: usize,
+}
+
+impl Longhands {
+    fn new(all: Vec<Longhand>) -> Self {
+        let bytes = all.iter().map(|(prop, value, _)| value_cost(prop, value)).sum();
+        Longhands { all, bytes }
+    }
+
+    fn only(&self, props: &[&str]) -> Self {
+        Longhands::new(self.all.iter().filter(|(prop, ..)| props.contains(&prop.as_str())).cloned().collect())
+    }
+}
+
+/// What is read of a rule: for an element all of it, for its hover state and its placeholder only their colors.
+struct Expanded {
+    own: Longhands,
+    hover: Longhands,
+    placeholder: Longhands,
+}
+
+impl StyleBudget {
+    fn new(elements: usize) -> Self {
+        StyleBudget { bytes: 1_000_000_000 + 4_000 * elements as i64, sets: 20_000_000 + 100 * elements }
+    }
+
+    /// Sets `longhands` on each of `nodes`, or on none if there is no room for all of it.
+    fn apply(&mut self, store: &mut SpecifiedStore<NodeId>, nodes: &[NodeId], longhands: &Longhands, meta: &DeclMeta) -> bool {
+        let sets = nodes.len().saturating_mul(longhands.all.len() + longhands.bytes / 1_000);
+        if sets > self.sets {
+            return false;
+        }
+        self.sets -= sets;
+        let of = |important: bool| DeclMeta { important, ..meta.clone() };
+        // Most often there is room even if none of it is there yet. Else it is counted before anything is set.
+        if nodes.len().saturating_mul(longhands.bytes) as i64 > self.bytes {
+            let mut grown = 0;
+            for map in nodes.iter().map(|node| store.get(node)) {
+                grown += longhands.all.iter().filter_map(|(prop, value, important)| growth(map, prop, value, &of(*important))).sum::<i64>();
+            }
+            if grown > self.bytes {
+                return false;
+            }
+        }
+        for node in nodes {
+            let map = store.of(*node);
+            for (prop, value, important) in &longhands.all {
+                self.bytes -= apply_longhand(map, prop, value, &of(*important));
+            }
+        }
+        true
+    }
 }
 
 /// What is made of the declarations of a rule, for the next selector of its list.
@@ -527,6 +583,17 @@ pub fn build_static_style_map(
     css_text: &str,
     profile: Option<&dyn ProfileSink>,
     file_path: &str,
+) {
+    let budget = StyleBudget::new(doc.all_elements().len());
+    build_within(doc, css_text, profile, file_path, budget);
+}
+
+fn build_within(
+    doc: &mut StaticDocument,
+    css_text: &str,
+    profile: Option<&dyn ProfileSink>,
+    file_path: &str,
+    mut budget: StyleBudget,
 ) {
     let mut specified: SpecifiedStore<NodeId> = SpecifiedStore::new();
     let mut hover_specified: SpecifiedStore<NodeId> = SpecifiedStore::new();
@@ -543,9 +610,8 @@ pub fn build_static_style_map(
         Meta::new("selector-match", "css-selectors", file_path),
         || {
             // The selectors of a list share the declarations of their rule.
-            let mut longhands: OfRule<Vec<(String, String, bool)>> = None;
+            let mut expanded: OfRule<Expanded> = None;
             let mut paint: OfRule<PseudoPaint> = None;
-            let mut bytes_left = MAX_STYLE_BYTES + STYLE_BYTES_A_BYTE * doc.source_len;
             for rule in &rules {
                 let placeholder_host = if rule.is_hover {
                     None
@@ -590,41 +656,25 @@ pub fn build_static_style_map(
                         continue;
                     }
                 };
-                let store = if rule.is_hover {
-                    &mut hover_specified
-                } else if placeholder_host.is_some() {
-                    &mut placeholder_specified
-                } else {
-                    &mut specified
-                };
                 if matched.is_empty() {
                     continue;
                 }
-                if !longhands.as_ref().is_some_and(|(of, _)| Rc::ptr_eq(of, &rule.declarations)) {
-                    longhands = Some((rule.declarations.clone(), expand_rule(&rule.declarations)));
+                if !expanded.as_ref().is_some_and(|(of, _)| Rc::ptr_eq(of, &rule.declarations)) {
+                    let own = Longhands::new(expand_rule(&rule.declarations));
+                    let (hover, placeholder) = (own.only(&["color", "backgroundColor"]), own.only(&["color"]));
+                    expanded = Some((rule.declarations.clone(), Expanded { own, hover, placeholder }));
                 }
-                let longhands = longhands.as_ref().map_or(&[][..], |(_, longhands)| longhands);
-                let one: usize = longhands.iter().map(|(prop, value, _)| value_cost(prop, value)).sum();
-                let bytes = matched.len().saturating_mul(one);
-                if bytes > bytes_left {
+                let Some((_, of_rule)) = &expanded else { continue };
+                let (store, longhands) = if rule.is_hover {
+                    (&mut hover_specified, &of_rule.hover)
+                } else if placeholder_host.is_some() {
+                    (&mut placeholder_specified, &of_rule.placeholder)
+                } else {
+                    (&mut specified, &of_rule.own)
+                };
+                let meta = DeclMeta { important: false, specificity: rule.specificity, order: rule.order, inline: false };
+                if !budget.apply(store, &matched, longhands, &meta) {
                     doc.skipped_rules += 1;
-                    continue;
-                }
-                bytes_left -= bytes;
-                for node in matched {
-                    let map = store.of(node);
-                    for (prop, value, important) in longhands {
-                        if placeholder_host.is_some() && prop != "color" {
-                            continue;
-                        }
-                        let meta = DeclMeta {
-                            important: *important,
-                            specificity: rule.specificity,
-                            order: rule.order,
-                            inline: false,
-                        };
-                        apply_longhand(map, prop, value, &meta);
-                    }
                 }
             }
 
@@ -639,21 +689,11 @@ pub fn build_static_style_map(
                 })
                 .collect();
             for (node, style_text) in inline_nodes {
-                let decls = parse_static_style_attribute(&style_text, inline_order);
-                let bytes: usize = decls.iter().map(|decl| value_cost(&decl.prop, &decl.value)).sum();
-                if bytes > bytes_left {
+                let decls = parse_static_style_attribute(&style_text, inline_order).into_iter();
+                let decls: Vec<RuleDecl> = decls.map(|decl| RuleDecl { prop: decl.prop, value: decl.value, important: decl.important }).collect();
+                let meta = DeclMeta { important: false, specificity: [1, 0, 0], order: inline_order, inline: true };
+                if !budget.apply(&mut specified, &[node], &Longhands::new(expand_rule(&decls)), &meta) {
                     doc.skipped_styles += 1;
-                    continue;
-                }
-                bytes_left -= bytes;
-                for decl in decls {
-                    let meta = DeclMeta {
-                        important: decl.important,
-                        specificity: [1, 0, 0],
-                        order: decl.order,
-                        inline: true,
-                    };
-                    apply_static_declaration(&mut specified, node, &decl.prop, &decl.value, &meta);
                 }
                 inline_order += 1000;
             }
@@ -788,7 +828,9 @@ fn compute_styles(
                 if values.get(prop).map(|s| s.as_str()) == Some(next.as_str()) || !keeps(&next, own) {
                     continue;
                 }
-                let hv = hover_values.get_or_insert_with(|| values.clone());
+                // Its colors are what is read of it. A long value would be there once more for each element, so it is left out.
+                let short = || values.iter().filter(|(_, value)| value.len() <= 1_000).map(|(prop, value)| (prop.clone(), value.clone())).collect();
+                let hv = hover_values.get_or_insert_with(short);
                 hv.insert(prop.to_string(), next);
             }
             if let Some(hv) = hover_values {
@@ -837,6 +879,49 @@ fn compute_styles(
 /// `STATIC_DEFAULT_STYLE[prop]` lookup re-exported for the adapters.
 pub fn default_value(prop: &str) -> Option<&'static str> {
     static_default_style(prop)
+}
+
+/// impeccable#160: what a rule or a `style` attribute may still take, with limits that are small enough to see.
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_style_is_set_as_a_whole_or_not_at_all() {
+        let ten: String = (0..10).map(|i| format!("--x{i}:1;")).collect();
+        let long = "y".repeat(2_000);
+        // Each of the ten takes 510 bytes, all of them 5,100, and 15 of the values that may be set.
+        for (css, body, bytes, sets, skipped, is) in [
+            (format!("a{{{ten}}}"), "<a>x</a>", 5_100, 15, (0, 0), "1"),
+            (format!("a{{{ten}}}"), "<a>x</a>", 5_099, 15, (1, 0), ""),
+            (format!("a{{{ten}}}"), "<a>x</a>", 5_100, 14, (1, 0), ""),
+            (format!("a{{{ten}}}"), "<a>x</a><a>y</a>", 10_199, 30, (1, 0), ""),
+            // Again for the same element they take time, and no room.
+            (format!("a,a,a{{{ten}}}"), "<a>x</a>", 5_100, 45, (0, 0), "1"),
+            (format!("a,a,a{{{ten}}}"), "<a>x</a>", 5_100, 44, (1, 0), "1"),
+            // A longer value in the place of another needs room, one that does not win needs none, and a small rule after it still fits.
+            (format!("a{{--x9:1}}a{{--x9:{long}}}"), "<a>x</a>", 4_000, 99, (1, 0), "1"),
+            (format!("a{{--x9:1}}a{{--x9:{long}}}"), "<a>x</a>", 5_000, 99, (0, 0), long.as_str()),
+            (format!("#i{{--x9:1}}a{{--x9:{long}}}"), "<a id=i>x</a>", 600, 99, (0, 0), "1"),
+            (format!("a{{--x9:{long}}}a{{--x9:1}}"), "<a>x</a>", 600, 99, (1, 0), "1"),
+            // Of a hover state and of a placeholder only colors are kept.
+            ("a:hover{margin:0;opacity:1}::placeholder{opacity:1}".into(), "<a>x</a>", 0, 0, (0, 0), ""),
+            ("a:hover{color:red}::placeholder{color:red}".into(), "<a>x</a>", 0, 99, (2, 0), ""),
+            // A `style` attribute costs what it comes to.
+            (String::new(), "<a style='border:1px solid red;--x9:1'>x</a>", 2_000, 99, (0, 1), ""),
+            (String::new(), "<a style='border:1px solid red;--x9:1'>x</a>", 20_000, 99, (0, 0), "1"),
+            (format!("a{{{ten}}}"), "<a style='--x9:1'>x</a><b style='--x9:1'>y</b>", 5_100, 99, (0, 1), "1"),
+        ] {
+            let mut doc = StaticDocument::parse(&format!("<html><head></head><body>{body}</body></html>"));
+            // The width shows which value it is. This rule is the first, and takes 528 bytes on each `<a>`.
+            let (css, links) = (format!("a{{width:var(--x9)}}{css}"), body.matches("<a").count());
+            build_within(&mut doc, &css, None, "x.html", StyleBudget { bytes: bytes + 528 * links as i64, sets: sets + links });
+            let start: String = css.chars().skip(19).take(40).collect();
+            assert_eq!((doc.skipped_rules, doc.skipped_styles), skipped, "{start} {body} {bytes} {sets}");
+            let width = doc.query_selector_all("a")[0].style()["width"].clone();
+            assert_eq!(width == is, !is.is_empty(), "{start} {body} {bytes} {sets}: {:?}", width.chars().take(20).collect::<String>());
+        }
+    }
 }
 
 #[cfg(test)]

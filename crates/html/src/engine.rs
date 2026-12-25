@@ -395,7 +395,7 @@ pub fn detect_html_source(
 
     let (rules, styles) = (doc.skipped_rules, doc.skipped_styles);
     if let Some(warn) = options.warn.filter(|_| rules + styles > 0) {
-        warn(&format!("impeccable detect: {rules} CSS rule(s) and {styles} style attribute(s) of {fp} set more than the scan can keep and were skipped, so a finding there can be missing or wrong\n"));
+        warn(&format!("impeccable detect: {rules} CSS selector(s) with their rules and {styles} style attribute(s) of {fp} set more than the scan can keep and were skipped, so a finding there can be missing or wrong\n"));
     }
 
     if options.inline_ignores_disabled {

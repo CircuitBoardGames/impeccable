@@ -67,8 +67,6 @@ pub struct StaticDocument {
     pairs: Cell<usize>,
     /// The elements by their names, for the selectors of the page, and all of them; both in document order.
     by_name: OnceCell<(ByName, Vec<NodeId>)>,
-    /// The bytes of the page, by which some limits grow.
-    pub(crate) source_len: usize,
     pub(crate) given_up: RefCell<HashSet<String>>,
     /// What the slow ones match. A selector comes again in other rules, and has to be there for all of them or for none.
     answers: RefCell<HashMap<String, Vec<NodeId>>>,
@@ -238,7 +236,6 @@ impl StaticDocument {
             work: Cell::new(MAX_WORK),
             pairs: Cell::new(MAX_PAIRS),
             by_name: OnceCell::new(),
-            source_len: 0,
             given_up: RefCell::default(),
             answers: RefCell::default(),
             skipped_rules: 0,
@@ -251,7 +248,7 @@ impl StaticDocument {
     /// Parse and wrap.
     pub fn parse(source: &str) -> Self {
         let (html, cut) = parse_html_within_budget(source);
-        StaticDocument { cut, work: Cell::new(MAX_WORK + WORK_A_BYTE * source.len() as u64), pairs: Cell::new(MAX_PAIRS + PAIRS_A_BYTE * source.len()), source_len: source.len(), ..Self::new(html) }
+        StaticDocument { cut, work: Cell::new(MAX_WORK + WORK_A_BYTE * source.len() as u64), pairs: Cell::new(MAX_PAIRS + PAIRS_A_BYTE * source.len()), ..Self::new(html) }
     }
 
     fn root(&self) -> NodeRef<'_, Node> {
