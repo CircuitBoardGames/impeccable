@@ -509,7 +509,8 @@ fn pseudo_paint(
 /// What the styles of a page may take. A list of selectors with many properties, or a long value for many elements, could else take the
 /// square of the page (impeccable#160). A rule or a `style` attribute that does not fit is skipped as a whole, with a warning.
 struct StyleBudget {
-    /// Of memory: a gigabyte, and room for some more values on each element.
+    /// Of memory: a gigabyte, room for some more values on each element, and 150 bytes for each of the source. A table cell of a page with
+    /// Tailwind has 90 of them, and takes 20,000; a page that is one `<p>` after the other has three.
     bytes: i64,
     /// Of values that are set, also in the place of another, where a thousand bytes count as one more: some seconds.
     sets: usize,
@@ -542,8 +543,8 @@ struct Expanded {
 }
 
 impl StyleBudget {
-    fn new(elements: usize) -> Self {
-        StyleBudget { bytes: 1_000_000_000 + 4_000 * elements as i64, sets: 20_000_000 + 100 * elements }
+    fn new(elements: usize, source: usize) -> Self {
+        StyleBudget { bytes: 1_000_000_000 + 4_000 * elements as i64 + 150 * source as i64, sets: 20_000_000 + 100 * elements }
     }
 
     /// Sets `longhands` on each of `nodes`, or on none if there is no room for all of it.
@@ -596,7 +597,7 @@ pub fn build_static_style_map(
     profile: Option<&dyn ProfileSink>,
     file_path: &str,
 ) {
-    let budget = StyleBudget::new(doc.all_elements().len());
+    let budget = StyleBudget::new(doc.all_elements().len(), doc.bytes);
     build_within(doc, css_text, profile, file_path, budget);
 }
 
@@ -939,6 +940,14 @@ mod budget_tests {
             let width = doc.query_selector_all("a")[0].style()["width"].clone();
             assert_eq!(width == is, !is.is_empty(), "{start} {body} {bytes} {sets}: {:?}", width.chars().take(20).collect::<String>());
         }
+    }
+
+    #[test]
+    fn a_long_page_has_room_for_its_styles() {
+        // A table of 200,000 cells with their Tailwind classes fits. A page of 300,000 `<p>`, 50 values for each, does not.
+        assert!(StyleBudget::new(200_000, 200_000 * 90).bytes > 200_000 * 20_500);
+        assert!(StyleBudget::new(300_000, 300_000 * 3).bytes < 300_000 * 50 * value_cost("--x", "1") as i64);
+        assert_eq!(StaticDocument::parse("<p>é").bytes, 5);
     }
 
     #[test]

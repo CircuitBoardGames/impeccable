@@ -65,6 +65,8 @@ pub struct StaticDocument {
     work: Cell<u64>,
     /// The pairs of a selector and an element that the page's CSS has left: each costs something, also if it is no match.
     pairs: Cell<usize>,
+    /// How long the source is.
+    pub(crate) bytes: usize,
     /// How often the page's CSS still asks for each selector, and whether the pairs for that are paid.
     uses: RefCell<HashMap<String, (usize, bool)>>,
     /// The elements by their names, for the selectors of the page, and all of them; both in document order.
@@ -237,6 +239,7 @@ impl StaticDocument {
             unsupported_selectors: RefCell::new(Vec::new()),
             work: Cell::new(MAX_WORK),
             pairs: Cell::new(MAX_PAIRS),
+            bytes: 0,
             uses: RefCell::default(),
             by_name: OnceCell::new(),
             given_up: RefCell::default(),
@@ -251,7 +254,7 @@ impl StaticDocument {
     /// Parse and wrap.
     pub fn parse(source: &str) -> Self {
         let (html, cut) = parse_html_within_budget(source);
-        StaticDocument { cut, work: Cell::new(MAX_WORK + WORK_A_BYTE * source.len() as u64), pairs: Cell::new(MAX_PAIRS + PAIRS_A_BYTE * source.len()), ..Self::new(html) }
+        StaticDocument { cut, work: Cell::new(MAX_WORK + WORK_A_BYTE * source.len() as u64), pairs: Cell::new(MAX_PAIRS + PAIRS_A_BYTE * source.len()), bytes: source.len(), ..Self::new(html) }
     }
 
     fn root(&self) -> NodeRef<'_, Node> {
