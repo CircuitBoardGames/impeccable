@@ -1075,6 +1075,21 @@ fn plan_refuses_listing_every_missing_plate_then_orders_roles_from_the_spec() {
     assert_eq!(packet["codeRegions"][0], json!({"id":"headline","name":"Headline","kind":"text","box":{"x":0.05,"y":0.2,"w":0.4,"h":0.2},"note":"A little closer"}));
 }
 
+#[cfg(unix)]
+#[test]
+fn plan_writes_nothing_through_a_linked_review_folder() {
+    let f = Fixture::new();
+    f.plan_project();
+    f.plates();
+    let elsewhere = f.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let _ = fs::remove_dir_all(f.project.join(".impeccable/review"));
+    std::os::unix::fs::symlink(&elsewhere, f.project.join(".impeccable/review")).unwrap();
+    let (code, _, err) = f.cli(&["plan"]);
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    assert!(code == 1 && err.contains("nothing is written through one"), "{code} {err}");
+}
+
 #[test]
 fn plan_capture_needs_no_browser_and_approval_verifies_against_the_pinned_spec() {
     let f = Fixture::new();

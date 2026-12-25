@@ -10,15 +10,17 @@ use std::path::{Component, Path};
 /// The folders that the comp verbs write to under names of their own.
 const OURS: [&str; 2] = [".impeccable/build", ".impeccable/review"];
 
-/// The first link in the place of one of these folders, or anywhere in it that leads out of it or to nothing. `latest.png ->
-/// hero.png` is harmless: what is written through it stays in the folder. A folder that cannot be listed counts as a link.
+/// The first link in the place of one of these folders, or anywhere in it. In the review folder, which holds pictures of the
+/// user too, `latest.png -> hero.png` is fine: a link that stays there. In the build folder it is not, as the engine writes no
+/// file through a link and `state.json -> old.json` would hold the build at the old state. A folder that cannot be listed
+/// counts as a link.
 pub(crate) fn linked(io: &Io) -> Option<String> {
     OURS.iter().find_map(|root| {
         if through_a_link(&io.cwd.join(root)) {
             return Some(root.to_string());
         }
         let real = std::fs::canonicalize(io.cwd.join(root)).ok();
-        let leaves = |link: &Path| !std::fs::canonicalize(link).is_ok_and(|to| real.as_ref().is_some_and(|real| to.starts_with(real)));
+        let leaves = |link: &Path| *root == OURS[0] || !std::fs::canonicalize(link).is_ok_and(|to| real.as_ref().is_some_and(|real| to.starts_with(real)));
         let mut open = vec![root.to_string()];
         while let Some(rel) = open.pop() {
             let entries = match std::fs::read_dir(io.cwd.join(&rel)) {
@@ -44,7 +46,7 @@ pub(crate) fn linked(io: &Io) -> Option<String> {
 /// The refusal owed before `verb` reads or writes any build state.
 pub(crate) fn refusal(io: &Io, verb: &str) -> Option<String> {
     linked(io).map(|link| format!(
-        "{verb}: refused: {} is a link that leads out of its folder, lies behind one, or cannot be looked at. A checkout can hold such a link to any file of the user, and what is written there goes to where it leads. Nothing was read or written. Do not write at that path yourself. Tell the user which one it is. If it is not theirs, they can remove it: only the link itself, and nothing that it leads to. If it is theirs, a real folder or file in its place is what the build needs.\n",
+        "{verb}: refused: {} is a link that the build state must not hold, lies behind one, or cannot be looked at. A checkout can hold such a link to any file of the user, and what is written there goes to where it leads. Nothing was read or written. Do not write at that path yourself. Tell the user which one it is. If it is not theirs, they can remove it: only the link itself, and nothing that it leads to. If it is theirs, a real folder or file in its place is what the build needs.\n",
         quoted(&link)
     ))
 }
@@ -56,10 +58,12 @@ pub(crate) fn steered(io: &Io, out: &str) -> Option<String> {
     let there = named.ancestors().find(|d| std::fs::symlink_metadata(d).is_ok())?;
     let is_link = there == named && std::fs::symlink_metadata(&named).is_ok_and(|m| m.is_symlink()) && !named.is_dir();
     let home = io.home();
-    if !is_link && follow(there, &io.cwd, home.as_deref()) == Way::Inside {
+    // `gone/../out/new`: once `gone` is made, `out` is on the way.
+    let climbs = named.strip_prefix(there).is_ok_and(|rest| rest.components().any(|c| c == Component::ParentDir));
+    if !is_link && !climbs && follow(there, &io.cwd, home.as_deref()) == Way::Inside {
         return None;
     }
-    Some(format!("refused, nothing written: {} is a link, or lies behind one that leads out of the project. Do not write there yourself; name another output, or tell the user which link it is", quoted(out)))
+    Some(format!("refused, nothing written: {} is a link, lies behind one that leads out of the project, or climbs out of a folder that is not there. Do not write there yourself; name another output, or tell the user which link it is", quoted(out)))
 }
 
 /// Why the kept comp must not be written to `comp`, a path that the record in the checkout names.
@@ -170,10 +174,14 @@ mod tests {
             ("review/diff/report.json", "../../../../victim", "comp-diff --comp comp.png --build comp.png --out-dir .impeccable/review/diff"),
             ("review/diff/regions", "../../../../elsewhere", "comp-diff --comp comp.png --build comp.png --spec good.json --out-dir .impeccable/review/diff"),
             ("build/font-match", "../../../elsewhere", "font-match --measure title"),
+            ("build/state.json", "old.json", start),
+            ("build/comp-grid.png", "old.json", "comp-spec --comp comp.png --grid"),
         ] {
             let p = place("write");
             let at = p.project.join(".impeccable").join(link);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            // What `old.json` leads to is there: a link to nothing is refused by another rule.
+            std::fs::write(p.project.join(".impeccable/build/old.json"), "{}").unwrap();
             symlink(to, &at).unwrap();
             let (code, _, err) = p.run(line);
             assert!(p.is_untouched(), "{line} wrote through {link}");
@@ -201,7 +209,7 @@ mod tests {
     fn a_region_id_that_is_a_path_writes_nothing() {
         let absolute = std::env::temp_dir().join(format!("impeccable-state-links-absolute-{}", std::process::id()));
         let absolute = absolute.to_string_lossy().into_owned();
-        for id in ["../../../../../../logo", "../../../../../pic", "..\\\\logo", "C:logo", "..", "a/b", absolute.as_str()] {
+        for id in ["../../../../../../logo", "../../../../../pic", "..\\\\logo", "C:logo", "..", "a/b", "x;id|sh", "$(id)", absolute.as_str()] {
             let p = place("id");
             symlink("../victim", p.project.join("pic.png")).unwrap();
             std::fs::write(p.project.join("regions.json"), regions(id)).unwrap();
@@ -236,10 +244,15 @@ mod tests {
             ("out", "../elsewhere", "comp-diff --comp comp.png --build comp.png --out-dir out/new"),
             ("measured.json", "../victim", "comp-spec --comp comp.png --regions regions.json --spec measured.json"),
             ("measured.json", "../new-file", "comp-spec --comp comp.png --regions regions.json --spec measured.json"),
+            // Inside of the project too: the write itself refuses a link, and nobody would hear of it.
+            ("measured.json", "good.json", "comp-spec --comp comp.png --regions regions.json --spec measured.json"),
+            ("crop.png", "good.json", "comp-spec --spec good.json --raw --crop title --out crop.png"),
             ("crop.png", "../victim.png", "comp-spec --spec good.json --raw --crop title --out crop.png"),
             ("out", "../elsewhere", "comp-spec --comp comp.png --auto --out out/draft.json"),
             ("out", "../elsewhere", "comp-spec --comp comp.png --regions regions.json --inspect-map --out-dir out/map"),
+            ("out", "../elsewhere", "comp-diff --comp comp.png --build comp.png --out-dir gone/../out/new"),
             ("out", "../elsewhere", "font-match --spec out/spec.json --measure title"),
+            ("font-match", "../elsewhere", "font-match --spec good.json --rank title"),
         ] {
             let p = place("output");
             let at = p.project.join(link);
@@ -343,6 +356,14 @@ mod tests {
         let (code, _, err) = p.run_in("sub", "build-phase restore-comp");
         assert_eq!(code, 0, "{err}");
         assert_eq!(std::fs::read(p.project.join("comp.png")).unwrap(), approved);
+        // A home that is a repository, with a project of its own and one without: its files are not the project's.
+        let p = place("restore-home");
+        std::fs::create_dir_all(p.home.join(".git")).unwrap();
+        std::fs::remove_dir_all(p.project.join(".git")).unwrap();
+        assert_eq!(p.run("build-phase start --comp comp.png").0, 0);
+        p.record("../victim.png");
+        assert_eq!(p.run("build-phase restore-comp").0, 2);
+        assert_eq!(std::fs::read_to_string(p.home.join("victim.png")).unwrap(), USERS);
         // A worktree that lies in a `.git` folder is a project like any other.
         let p = place("restore-worktree");
         let tree = p.project.join(".git/trees/one");

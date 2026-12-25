@@ -189,9 +189,10 @@ pub(crate) fn write_file(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std
     std::fs::write(path, bytes)
 }
 
-/// Whether a region id can name a file: the spec comes with the checkout, and `../../logo` leaves the output folder.
+/// Whether a region id can name a file: the spec comes with the checkout, and `../../logo` leaves the output folder. The engine
+/// also prints ids in commands that it tells the agent to run, so what a shell gives a meaning to is refused too.
 pub(crate) fn names_a_file(id: &str) -> Result<(), String> {
-    let is_plain = !id.is_empty() && id.len() <= 200 && id != "." && id != ".." && !id.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control());
+    let is_plain = !id.is_empty() && id.len() <= 200 && id != "." && id != ".." && !id.chars().any(|c| "/\\:;|&$`<>\"'()*?".contains(c) || c.is_control());
     if is_plain { return Ok(()); }
-    Err(format!("region id {} cannot name a file: an id is not empty, `.` or `..`, has at most 200 bytes, and holds no slash, backslash, colon or control character. Correct it in the regions file and re-run comp-spec --regions", impeccable_context::links::quoted(id)))
+    Err(format!("region id {} cannot name a file: an id is not empty, `.` or `..`, has at most 200 bytes, and holds no control character and none of / \\ : ; | & $ ` < > \" ' ( ) * ?. Correct it in the regions file and re-run comp-spec --regions", impeccable_context::links::quoted(id)))
 }

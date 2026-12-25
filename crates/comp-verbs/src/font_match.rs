@@ -430,7 +430,9 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
         io.err("usage: font-match.mjs --measure <text-region-id> | --rank <text-region-id> [--candidates \"Family:700,Family2:400,...\"] [--text \"...\"] [--transform uppercase] [--category sans,serif,display,handwriting,mono]\n");
         return 1;
     };
-    if let Some(why) = util::names_a_file(id).err().or_else(|| crate::state_links::steered(io, &spec_path)) {
+    let proof = Path::new(&spec_path).parent().map(Path::to_path_buf).unwrap_or_default().join("font-match").join(format!("{id}.png"));
+    let steered = |out: &str| crate::state_links::steered(io, out);
+    if let Some(why) = util::names_a_file(id).err().or_else(|| steered(&spec_path)).or_else(|| steered(&proof.to_string_lossy())) {
         io.err(&format!("font-match: {why}\n"));
         return 2;
     }
@@ -653,8 +655,7 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
     // Proof sheet (best-effort).
     let top: Vec<RenderedCandidate> = rows.iter().take(3).map(|(r, _)| clone_rendered(r)).collect();
     if let Some(sheet) = renderer.render_proof_sheet(&c, &top, &text, fp.cap_height_px, &transform) {
-        let dir = Path::new(&spec_path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let out = dir.join("font-match").join(format!("{id}.png"));
+        let out = proof;
         let abs = resolve(io, &out.to_string_lossy());
         if let Some(parent) = abs.parent() {
             let _ = std::fs::create_dir_all(parent);
