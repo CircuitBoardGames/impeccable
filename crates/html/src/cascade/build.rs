@@ -904,6 +904,8 @@ mod budget_tests {
             (format!("a{{--x9:1}}a{{--x9:{long}}}"), "<a>x</a>", 5_000, 99, (0, 0), long.as_str()),
             (format!("#i{{--x9:1}}a{{--x9:{long}}}"), "<a id=i>x</a>", 600, 99, (0, 0), "1"),
             (format!("a{{--x9:{long}}}a{{--x9:1}}"), "<a>x</a>", 600, 99, (1, 0), "1"),
+            // `!important` wins over a rule that weighs more, as it does without a budget.
+            ("a{--x9:1!important}#i{--x9:2}".into(), "<a id=i>x</a>", 2_000, 99, (0, 0), "1"),
             // Of a hover state and of a placeholder only colors are kept.
             ("a:hover{margin:0;opacity:1}::placeholder{opacity:1}".into(), "<a>x</a>", 0, 0, (0, 0), ""),
             ("a:hover{color:red}::placeholder{color:red}".into(), "<a>x</a>", 0, 99, (2, 0), ""),

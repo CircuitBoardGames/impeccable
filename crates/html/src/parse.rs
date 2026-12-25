@@ -405,6 +405,10 @@ mod tests {
         // One that is new is compared with each that is open.
         let (html, cut) = read(&bold(20_000), 1_000_000);
         assert!(cut && (500..1_500).contains(&count(&html)), "{}", count(&html));
+        // Three of a kind are three to compare with: 100 kinds of three take some 3.9 million steps, once each some 1.3 million.
+        let threes: String = (0..100).map(|i| format!("<b a{i}>").repeat(3)).collect();
+        assert!(read(&(threes + &"<b></b>".repeat(2_000)), 2_000_000).1);
+        assert!(!read(&(bold(100) + &"<b></b>".repeat(2_000)), 2_000_000).1);
         // In a table too, where each goes before it: some 2,000 of them fit.
         let (html, cut) = read(&format!("{}<table>{}", bold(200), "<b></b>".repeat(20_000)), 0);
         assert!(cut && count(&html) < 5_000, "{}", count(&html));
@@ -417,12 +421,17 @@ mod tests {
         // `<html>` takes those of each that comes.
         let more = |n: usize| (0..n).map(|i| format!("<html{}>", (0..100).map(|k| format!(" a{i}b{k}")).collect::<String>())).collect::<String>();
         assert!(read(&more(400), 0).1 && !read(&more(5), 0).1);
-        // An attribute is compared with all before it in the tag, also where the tag has no end.
+        // An attribute is compared with all before it in the tag, also where the tag has no end. The `<b` in a value would put a reading that
+        // has lost its place back on it, so they come without one too.
         let attributes = |n: usize| (0..n).map(|i| format!(" a{i}='> <b c'")).collect::<String>();
-        for (start, end) in [("<p", ">x"), ("<p/", ""), ("x</p", ">x"), ("<!-- a --><p b=c", ">x"), ("<!-- a -> b --!><p", ">x"), ("<!--><p", ">x"), ("<!-x><p", ">x"), ("<!x-- ><p", ">x"), ("<?x><p", ">x"), ("1 <3 <<p", ">x"), ("<p>paddingpaddin</x ='><p", ">x"), ("<!doctype html>\n<p>padding<i x=\"<b a='\"><p", ">x"), ("<p>padding padding <i x=\"<!--\"><p", ">x")] {
+        for (start, end) in [("<p", ">x"), ("<p/", ""), ("x</p", ">x"), ("<!-- a --><p b=c", ">x"), ("<!-- a -> b --!><p", ">x"), ("<!--><p", ">x"), ("<!-x><p", ">x"), ("<!x-- ><p", ">x"), ("<?x><p", ">x"), ("1 <3 <<p", ">x"), ("<p>paddingpaddin</x ='><p", ">x"), ("<!doctype html>\n<p>padding<i x=\"<b a='\"><p", ">x"), ("<p>padding padding <i x=\"<!--\"><p", ">x"), ("<p>paddingpaddinpaddingpaddingpa<p", ">x"), ("<frameset>paddin<<p", ">x")] {
             let read = |n: usize| read(&format!("{start}{}{end}<q>", attributes(n)), 0).1;
             assert!(read(20_000) && !read(500), "{start}");
+            let plain = |n: usize| self::read(&format!("{start}{}{end}<q>", " a".repeat(n)), 0).1;
+            assert!(plain(20_000) && !plain(100), "{start} with plain ones");
         }
+        // The next tag begins at none again, also where the parser says nothing of the last.
+        assert!(!read(&"</x a b c>".repeat(5_000), 0).1);
         // A `/` ends the name of a tag or of an attribute, and what comes after it is a name, also a `=`.
         for (start, between) in [("<p", "/abc"), ("<p ", "=abc/"), ("<p", "/=abc"), ("<p", " a = b"), ("<p", " a='b'c"), ("<p", " a=b/c d")] {
             let count = |n: usize| {
@@ -432,6 +441,10 @@ mod tests {
             };
             assert!((1_000..=2_000).contains(&count(1_000)), "{start}{between}: {}", count(1_000));
         }
+        // Two readings can begin in the first 16 bytes. For the right one the `"` in the middle is no end of a value, for the other it is, and
+        // from there both are at the same place: the count of the right one has to stay.
+        let page = format!("<br><p x=\"<b y=\"{}\"{}>x<q>", " a".repeat(240), " a".repeat(240));
+        assert!(page.starts_with("<br><p x=\"<b y=\" a") && read(&page, 0).1);
         // Words that are no attributes cost nothing.
         let words = "a<b c d ".repeat(50_000);
         for text in [format!("<!--!><p {words}-->"), format!("<!-- a --!-><p {words}-->"), format!("<!-- a -> {words}-->"), format!("<!-- {words}-->"), format!("<script>{words}</script>"), format!("<p a='{words}'>"), format!("<style>{words}</style>"), words.clone()] {
