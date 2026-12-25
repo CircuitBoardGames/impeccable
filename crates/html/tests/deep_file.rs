@@ -167,3 +167,20 @@ fn a_selector_is_matched_once_for_all_animations_of_its_rule() {
     assert_eq!(found.iter().filter(|finding| finding.antipattern == "marquee").count(), 200);
     assert!(warnings.into_inner().is_empty());
 }
+
+/// impeccable#159: the same selector in many rules is matched once, so they all count, or none does. Here the last one makes it right.
+#[test]
+fn a_slow_selector_of_many_rules_counts_in_all_of_them() {
+    let scan = |last: &str| {
+        let warnings = std::cell::Cell::new(0);
+        let warn = |_: &str| warnings.set(warnings.get() + 1);
+        let options = DetectHtmlOptions { warn: Some(&warn), ..Default::default() };
+        let html = format!(
+            "<!doctype html><html><head><style>{}{last}</style></head><body><ul><li class=a></li>{}<li>some text that is long enough</li></ul></body></html>",
+            ".a~li{color:#777777;background-color:#888888}".repeat(29), "<li></li>".repeat(3_000)
+        );
+        let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &options);
+        (found.iter().filter(|finding| finding.antipattern == "low-contrast").count(), warnings.get())
+    };
+    assert_eq!((scan(""), scan(".a~li{color:#000000;background-color:#ffffff}")), ((1, 0), (0, 0)));
+}

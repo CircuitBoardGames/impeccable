@@ -340,7 +340,8 @@ impl Drop for Counted {
 /// A step is a node on the way to another element, or some bytes of a long text. A selector in a selector, each with a combinator, takes as
 /// many as the depth of the page to the power of its own (impeccable#159).
 ///
-/// False if none are left. The answer is then worth nothing, so the caller does no more work for it.
+/// False if none are left. The answer is then worth nothing, so the caller does no more work for it. What looks at something long asks
+/// with 0 before: a list in `:is()` has no walk that ends it.
 fn spend(steps: usize) -> bool {
     let left = LEFT.get().saturating_sub(steps as u64);
     LEFT.set(left);
@@ -579,8 +580,7 @@ impl<'a> Element for El<'a> {
             AttrSelectorOperation::WithValue { operator: AttrSelectorOperator::Includes, .. } => value.len() + 16,
             _ => 0,
         };
-        spend(self.elem().attrs.len() / 8);
-        self.elem().attrs.iter().any(|(key, value)| {
+        spend(self.elem().attrs.len() / 8) && self.elem().attrs.iter().any(|(key, value)| {
             !matches!(*ns, NamespaceConstraint::Specific(url) if *url != key.ns)
                 && local_name.0 == key.local
                 && spend(bytes(value).div_ceil(16))
@@ -591,13 +591,14 @@ impl<'a> Element for El<'a> {
     fn match_non_ts_pseudo_class(
         &self,
         pc: &PseudoClass,
-        _context: &mut MatchingContext<'_, Self::Impl>,
+        context: &mut MatchingContext<'_, Self::Impl>,
     ) -> bool {
         match pc {
             PseudoClass::Dynamic(_) => false,
             // It stands for some thirty parts, which are not in the weight of the selector.
             PseudoClass::Alias(name) => spend(8) && with_alias(name, |sel| match sel {
-                Some(sel) => sel.matches(self),
+                // With the caches of the query: `:checked` too asks for the place among its siblings.
+                Some(sel) => sel.list.slice().iter().any(|one| matches_one(one, self, context.selector_caches)),
                 None => false,
             }),
             PseudoClass::Contains(text) => self.get_text().contains(text.as_str()),
@@ -654,6 +655,9 @@ impl<'a> Element for El<'a> {
     }
 
     fn has_class(&self, name: &CssLocalName, case_sensitivity: CaseSensitivity) -> bool {
+        if !spend(0) {
+            return false;
+        }
         let (mut classes, mut bytes) = (0, 0);
         let has = self.elem().classes().any(|class| {
             classes += 1;
@@ -680,7 +684,7 @@ impl<'a> Element for El<'a> {
     /// css-select `:empty`: no element children and only whitespace text
     /// (` \t\r\n`).
     fn is_empty(&self) -> bool {
-        self.0.children().all(|c| match c.value() {
+        spend(0) && self.0.children().all(|c| match c.value() {
             Node::Element(_) => false,
             Node::Text(t) => {
                 let blank = t.text.bytes().take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')).count();
@@ -829,6 +833,9 @@ mod tests {
             (&list(".q", 100), below(&format!("class='{classes}'"))),
             (&format!(".{long}b i"), below(&format!("class='{}'", (0..80).map(|i| format!("{}{:02} ", &long[1..], i)).collect::<String>()))),
             ("i:empty", format!("<i>{}</i>", " ".repeat(2_000_000))),
+            // At one element, where no walk ends the list: without a look at what is left these two take minutes.
+            (&format!(":is({}q)", ":empty,".repeat(20_000)), format!("<p>{}x</p>", " ".repeat(2_000_000))),
+            (&format!(":is({}q)", ".q,".repeat(20_000)), format!("<p class='{}'>", (0..100_000).map(|i| format!(" c{i}")).collect::<String>())),
             ("i:lang(q)", below(&format!("lang='{long}'"))),
             ("[a~=q]", below(&format!("a='{}'", "a ".repeat(1_000_000)))),
             ("[a*=q]", below(&format!("a='{}'", "a".repeat(2_000_000)))),
@@ -844,6 +851,8 @@ mod tests {
             assert_eq!(query(&html, &format!("{}body", "h1,".repeat(200)), &work), Some(1), "{start}");
             assert_eq!((LEFT.get(), WAY.get()), (u64::MAX, 0));
         }
+        // The place among the siblings is counted once for a row, also where it is asked for by `:checked`.
+        assert_eq!(query(&page(&format!("<select>{}</select>", "<option>x</option>".repeat(2_000))), "option:checked", &Cell::new(100_000)), Some(1));
         // Rules that take some more than they earn, each on its own no slow one.
         let (html, work) = (page(&format!("{}{}", "<i>".repeat(40), "<b></b>".repeat(200))), Cell::new(40_000));
         assert_eq!(query(&html, "q b", &work), Some(0));

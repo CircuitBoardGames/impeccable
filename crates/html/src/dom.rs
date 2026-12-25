@@ -64,6 +64,8 @@ pub struct StaticDocument {
     /// The steps that the page's selectors have left, and those that were given up for want of them (impeccable#159).
     work: Cell<u64>,
     pub(crate) given_up: RefCell<HashSet<String>>,
+    /// What the slow ones match. A selector comes again in other rules, and has to be there for all of them or for none.
+    answers: RefCell<HashMap<String, Vec<NodeId>>>,
     pub(crate) from_above: RefCell<crate::background::FromAbove>,
     /// What `closest` found, by selector: each element asks for the same few (impeccable#58).
     closest: RefCell<HashMap<String, HashMap<NodeId, Option<NodeId>>>>,
@@ -220,6 +222,7 @@ impl StaticDocument {
             unsupported_selectors: RefCell::new(Vec::new()),
             work: Cell::new(MAX_WORK),
             given_up: RefCell::default(),
+            answers: RefCell::default(),
             from_above: RefCell::default(),
             closest: RefCell::default(),
         }
@@ -289,10 +292,20 @@ impl StaticDocument {
         if self.given_up.borrow().contains(selector) {
             return Vec::new();
         }
-        self.select_in(selector, self.root().children(), false, Some(&self.work)).unwrap_or_else(|| {
+        if let Some(answer) = self.answers.borrow().get(selector) {
+            return answer.iter().filter_map(|id| self.html.tree.get(*id)).map(|node| self.wrap(node)).collect();
+        }
+        let before = self.work.get();
+        let Some(found) = self.select_in(selector, self.root().children(), false, Some(&self.work)) else {
             self.given_up.borrow_mut().insert(selector.to_string());
-            Vec::new()
-        })
+            return Vec::new();
+        };
+        // One that took few steps for what it found is cheap to ask again, and to keep them all could take gigabytes.
+        let paid = before - self.work.get();
+        if paid > 0 && paid >= 8 * found.len() as u64 {
+            self.answers.borrow_mut().insert(selector.to_string(), found.iter().map(|el| el.id()).collect());
+        }
+        found
     }
 
     /// JS `document.querySelectorAll(selector)`: `[]` for an unsupported selector.
@@ -687,6 +700,8 @@ mod tests {
         let hidden = "[aria-hidden=\"true\"]";
         assert_eq!((doc.query_page_selector(hidden).len(), doc.given_up.borrow().len()), (1, 0));
         assert!(doc.work.get() > MAX_WORK + 3_000_000, "a long page has more");
+        // With its answer kept it would need none.
+        doc.answers.borrow_mut().clear();
         doc.work.set(0);
         for _ in 0..2 {
             assert_eq!((doc.query_page_selector(hidden).len(), doc.given_up.borrow().len()), (0, 1));
@@ -698,5 +713,10 @@ mod tests {
         doc.work.set(MAX_WORK);
         assert!(doc.query_page_selector(hidden).is_empty(), "it is not tried again");
         assert_eq!(doc.query_page_selector("b").len(), 1);
+        // One that was slow is paid for once.
+        let doc = StaticDocument::parse(&format!("<b></b>{}", "<i></i>".repeat(1_000)));
+        let ask = || doc.query_page_selector("b ~ i").iter().map(|el| el.id()).collect::<Vec<_>>();
+        let (all, first, left) = (doc.work.get(), ask(), doc.work.get());
+        assert!(first.len() == 1_000 && left < all && ask() == first && doc.work.get() == left);
     }
 }
