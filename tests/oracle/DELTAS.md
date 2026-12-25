@@ -7387,3 +7387,10 @@ byte for byte the same: none of these changes is of the merge.
 - `context-stale-hook-manifest`: `MANUAL_DETECTOR_REQUIRED` names the files to look at and the command that repairs them.
 - `context-launcher-hook-active`: says `MANUAL_DETECTOR_REQUIRED` now. Its manifest has one entry, and since 8b4dccd4d a harness counts as wired only with all of them. **So this case is no longer the control that it was written as.**
 - `question-update-world-cards`: `--update` refuses two options whose `catalogId` the roll did not deal, and exits 1. **So this case no longer gets to the cards that it was written for;** its neighbours `-surface-roll`, `-in-workspace` and `-expired` do.
+
+The eight sweeps over all fixtures had drifted on `hub` too. Plain `hub` gives more findings than their files had, and none less. Each is in the golden file of its own page already:
+
+- `detect-dir-json-all-fixtures`, `detect-dir-text-all-fixtures`, `detect-dir-quiet-all-fixtures`, `detect-no-advisory-json`, `detect-no-advisory-text`: the 16 of `low-contrast-borrowed-grounds.html`, which came with d34c87e1a.
+- `detect-scope-type`, `detect-scope-layout-text`, `detect-scope-both`, last recorded with 2565cf8eb: 22 findings more for `type` and 30 for both, in `mockup-structure.html` (18), `nested-cards.html`, `nested-cards-mockups.html`, `low-contrast-counted-pairs.html`, `low-contrast-borrowed-grounds.html` and `overused-font-never-loaded.html`.
+
+What the merge takes away from the sweeps is in the entry of 2026-12-24.

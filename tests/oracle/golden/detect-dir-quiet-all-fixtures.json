@@ -1,6 +1,6 @@
 {
   "stdout": "",
-  "stderr": "1168 anti-patterns found.\n201 advisory notes (not counted).\n",
+  "stderr": "impeccable detect: could not read linked stylesheet /fixtures/antipatterns/linked-url-patterns.css (resolved to <REPO>/tests/fixtures/antipatterns/fixtures/antipatterns/linked-url-patterns.css); color and custom-property rules will be incomplete. It may lie outside of the scanned directory (<REPO>/tests/fixtures/antipatterns): to include it, run the scan from a directory that holds both\n1172 anti-patterns found.\n199 advisory notes (not counted).\n",
   "exit": 2,
   "signal": null,
   "files": {}
