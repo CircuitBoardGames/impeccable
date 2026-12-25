@@ -99,8 +99,12 @@ pub fn ensure_dir_ignored(dir: &str, patterns: &[&str]) {
 /// Whether `path` is or lies in a link below the folder of its `.impeccable`, or that folder is one that leads out of the project or
 /// around itself. `.impeccable -> config/impeccable` is a project's own choice, and `-> src` would make its source runtime output.
 pub fn through_a_link(path: &Path) -> bool {
+    // Each of them: `.impeccable/mocks -> ..` has the project's own `.impeccable` in it once more.
+    path.ancestors().filter(|d| d.file_name().is_some_and(|n| n == ".impeccable")).any(|own| is_through_a_link_below(path, own))
+}
+
+fn is_through_a_link_below(path: &Path, own: &Path) -> bool {
     let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
-    let Some(own) = path.ancestors().find(|d| d.file_name().is_some_and(|n| n == ".impeccable")) else { return false };
     if path.ancestors().take_while(|d| *d != own).any(is_link) {
         return true;
     }
@@ -268,6 +272,26 @@ mod tests {
         std::fs::rename(own.join("notes"), own.join("build/.gitignore")).unwrap();
         ensure_dir_ignored(&own.join("build").to_string_lossy(), &["state.json"]);
         assert_eq!(std::fs::read(own.join("build/.gitignore")).unwrap(), b"caf\xe9\n", "no UTF-8, so not written anew");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_projects_own_state_is_seen() {
+        let base = std::env::temp_dir().join(format!("impeccable-own-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let own = base.join("project/.impeccable");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("design.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("..", own.join("mocks")).unwrap();
+        let again = own.join("mocks/.impeccable/design.json");
+        assert!(again.is_file(), "control: it is the design.json of the project");
+        assert!(through_a_link(&again));
+        assert!(!through_a_link(&own.join("design.json")));
+        // A project that lies in such a folder is a project like any other.
+        let inner = own.join("checkout/.impeccable/mocks");
+        std::fs::create_dir_all(&inner).unwrap();
+        assert!(!through_a_link(&inner));
         let _ = std::fs::remove_dir_all(&base);
     }
 

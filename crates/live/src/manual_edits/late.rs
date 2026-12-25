@@ -310,11 +310,11 @@ fn edits(ops: &[Value], file: &str, old: Lines) -> Vec<Edit> {
         // The hint can be the line of the tag, with the text some lines below.
         let near = |line: usize| {
             // The text of an element with all that is in it does not begin above its tag.
-            if let Some(below) = found.iter().find(|(first, _)| removes && (line..line + 20).contains(first)) {
+            if let Some(below) = found.iter().find(|(first, _)| removes && (line..line.saturating_add(20)).contains(first)) {
                 return Some(*below);
             }
             let on_it = found.iter().find(|(first, last)| (*first..=*last).contains(&line));
-            on_it.or_else(|| found.iter().find(|(first, _)| (line..line + 20).contains(first))).copied()
+            on_it.or_else(|| found.iter().find(|(first, _)| (line..line.saturating_add(20)).contains(first))).copied()
         };
         let place = hinted.and_then(near).or(if found.len() == 1 { found.first().copied() } else { None });
         Some(Edit { from, to, place, removes, tag, names, hint: hinted })
