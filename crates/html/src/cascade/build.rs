@@ -924,6 +924,20 @@ mod budget_tests {
             assert_eq!(width == is, !is.is_empty(), "{start} {body} {bytes} {sets}: {:?}", width.chars().take(20).collect::<String>());
         }
     }
+
+    #[test]
+    fn each_rule_paints_its_own_pseudo_element() {
+        // What it paints is worked out once for the selectors of a list, and the next rule does not get it.
+        let css = "a::before,b::after{width:40px;height:3px;background:red}i::before{color:red}\
+            u::before,s::before{position:absolute;inset:0;background:#00f}q::before{width:40px;height:3px;background:#0f0}";
+        let mut doc = StaticDocument::parse("<html><body><a>x</a><b>x</b><i>x</i><u>x</u><s>x</s><q>x</q></body></html>");
+        build_static_style_map(&mut doc, css, None, "x.html");
+        let painted = |tag: &str| {
+            let id = doc.query_selector_all(tag)[0].id();
+            (doc.has_accent_dash_pseudo(id), doc.get_pseudo_surface(id).map(|color| color.b))
+        };
+        assert_eq!(["a", "b", "i", "u", "s", "q"].map(painted), [(true, None), (true, None), (false, None), (false, Some(255.0)), (false, Some(255.0)), (true, None)]);
+    }
 }
 
 #[cfg(test)]
