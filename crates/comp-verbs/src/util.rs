@@ -168,18 +168,6 @@ pub fn json_pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn to_fixed_forwards_clamped_digit_count() {
-        for d in [101, 1100, 1101, usize::MAX] {
-            assert_eq!(to_fixed(0.1, d), to_fixed(0.1, 100));
-        }
-    }
-}
-
 /// `std::fs::write` for a file that the engine names itself or puts beside others: never through a link, which a checkout can hold
 /// in its place (impeccable#171).
 pub(crate) fn write_file(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
@@ -196,4 +184,16 @@ pub(crate) fn names_a_file(id: &str) -> Result<(), String> {
     let is_plain = !id.is_empty() && id.len() <= 200 && id != "." && id != ".." && !id.chars().any(|c| "/\\:;|&$`<>\"'()*?".contains(c) || c.is_control());
     if is_plain { return Ok(()); }
     Err(format!("region id {} cannot name a file: an id is not empty, `.` or `..`, has at most 200 bytes, and holds no control character and none of / \\ : ; | & $ ` < > \" ' ( ) * ?. Correct it in the regions file and re-run comp-spec --regions", impeccable_context::links::quoted(id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_fixed_forwards_clamped_digit_count() {
+        for d in [101, 1100, 1101, usize::MAX] {
+            assert_eq!(to_fixed(0.1, d), to_fixed(0.1, 100));
+        }
+    }
 }

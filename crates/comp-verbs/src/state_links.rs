@@ -63,7 +63,7 @@ pub(crate) fn steered(io: &Io, out: &str) -> Option<String> {
     if !is_link && !climbs && follow(there, &io.cwd, home.as_deref()) == Way::Inside {
         return None;
     }
-    Some(format!("refused, nothing written: {} is a link, lies behind one that leads out of the project, or climbs out of a folder that is not there. Do not write there yourself; name another output, or tell the user which link it is", quoted(out)))
+    Some(format!("refused, and nothing written there: {} is a link, lies behind one that leads out of the project, or climbs out of a folder that is not there. Do not write there yourself; name another output, or tell the user which link it is", quoted(out)))
 }
 
 /// Why the kept comp must not be written to `comp`, a path that the record in the checkout names.
