@@ -137,7 +137,6 @@ fn detached_posts_require_key_and_loopback_host_origin() {
             Some(body),
         );
         assert_eq!(st, 200, "keyed answer");
-        wait_for(&answer_path);
         let answer = std::fs::read_to_string(&answer_path).map_err(|e| e.to_string())?;
         assert!(answer.contains(r#""optionId":"assigned""#), "answer recorded: {}", answer);
         Ok(())
@@ -154,4 +153,57 @@ fn wait_for(p: &Path) {
     while !p.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+}
+
+/// impeccable#133: `--wait` reads the answer file as soon as it is there, so the file is whole from the start, and it is there before the
+/// page is told that the choice is recorded.
+#[test]
+fn an_answer_is_on_disk_and_whole_before_the_200() {
+    let dir = std::env::temp_dir().join(format!("impeccable-sq-whole-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("q.json"), r#"{"title":"Pick","options":[{"id":"a","label":"A"},{"id":"b","label":"B"}],"reroll":true,"steer":true}"#).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
+        .args(["serve-question", "--detached-serve", "--key", "k", "--payload", "q.json", "--no-open", "--timeout", "60"])
+        .current_dir(&dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn serve-question");
+    let questions = dir.join(".impeccable/questions");
+    let (state, answer) = (questions.join("k.state.json"), questions.join("k.answer.json"));
+    let result = std::panic::catch_unwind(|| {
+        wait_for(&state);
+        let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        let port = state["port"].as_u64().unwrap() as u16;
+        // A re-roll keeps the server open for the next answer.
+        let post = |steer: &str| {
+            let body = serde_json::json!({ "optionId": "reroll", "steer": steer }).to_string();
+            raw_request(port, "POST", "/answer?key=k", &[("Content-Type", "application/json")], Some(&body)).0
+        };
+        let steer = |path: &Path| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap()).unwrap()["steer"].clone();
+
+        // No wait: the 200 says that it is there.
+        assert_eq!(post("first"), 200);
+        assert_eq!(steer(&answer), "first");
+
+        // Whoever has the file open keeps a whole one: a new answer takes its place and is not written into it.
+        let open = dir.join("open.json");
+        std::fs::hard_link(&answer, &open).unwrap();
+        assert_eq!(post("second"), 200);
+        assert_eq!((steer(&open), steer(&answer)), ("first".into(), "second".into()));
+
+        // A choice that cannot be written is not said to be recorded.
+        std::fs::remove_file(&answer).unwrap();
+        std::fs::create_dir(&answer).unwrap();
+        assert_eq!(post("lost"), 500);
+        // The server is still there for the next one.
+        std::fs::remove_dir(&answer).unwrap();
+        assert_eq!(post("third"), 200);
+        assert_eq!(steer(&answer), "third");
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    result.unwrap();
 }

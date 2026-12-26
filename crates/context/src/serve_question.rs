@@ -1823,7 +1823,6 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
                 request.respond(&ok_resp());
                 continue;
             }
-            request.respond(&ok_resp());
             // /answer
             let parsed = serde_json::from_str::<Value>(&body).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
             let option_id = parsed.get("optionId").cloned().unwrap_or(Value::Null);
@@ -1892,18 +1891,28 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
                         Some(p)
                     })
             };
+            // On disk before the 200, as the flip above, and whole: `--wait` reads the file as soon as it is there, and then removes
+            // it (impeccable#133). A choice that could not be written is not said to be recorded.
+            if let Some(k) = st.detached_key.clone() {
+                let _ = std::fs::create_dir_all(&st.qdir);
+                ignore_questions_dir(&st.qdir);
+                if write_atomic(&answer_file(&st.qdir, &k), &format!("{}\n", answer)).is_err() {
+                    if let Some(ping) = &picker_ping {
+                        let ledger = crate::telemetry::Ledger::new(&env, &st.cwd);
+                        ledger.release(ping.key.as_deref().unwrap_or(""), ping.reroll.unwrap_or(0), ping.ping_id.as_deref());
+                    }
+                    request.respond(&Response::new(500));
+                    continue;
+                }
+            } else {
+                print_answer(io, &st.cwd, &answer, &declared_comps(&st.payload));
+                let _ = io.stdout.flush();
+            }
+            request.respond(&ok_resp());
             let was_awaiting = st.awaiting_next;
             st.awaiting_next = (is_reroll || followup_open) && st.detached_key.is_some();
             if st.awaiting_next && !was_awaiting {
                 st.awaiting_next_since = now_ms();
-            }
-            if let Some(k) = st.detached_key.clone() {
-                let _ = std::fs::create_dir_all(&st.qdir);
-                ignore_questions_dir(&st.qdir);
-                let _ = std::fs::write(answer_file(&st.qdir, &k), format!("{}\n", answer));
-            } else {
-                print_answer(io, &st.cwd, &answer, &declared_comps(&st.payload));
-                let _ = io.stdout.flush();
             }
             // Sent after the answer is on disk, off the request loop, within
             // the API budget; a ping that fails clears its mark so the
