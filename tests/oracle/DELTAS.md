@@ -1,10 +1,11 @@
-# Accepted deltas
+# Why golden files changed
 
-Cases listed here differ from their JS golden on purpose. Each entry names the
-case id, what differs, and why it is an improvement. Nothing gets on this list
-without review.
+A record, not a list of exceptions: `run.mjs` does not read this file, and a
+case named here fails on any difference from its golden, like every other
+(impeccable#169). Each entry names the case id, what changed in its golden, and
+why. No golden changes without review.
 
-Format: `- \`<case-id>\`: <what differs> (<why>)`
+Format: `- \`<case-id>\`: <what changed> (<why>)`
 
 ## Recorded 2026-08-17: the engine names its own commands
 
