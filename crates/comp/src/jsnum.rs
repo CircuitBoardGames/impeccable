@@ -133,8 +133,11 @@ mod tests {
 
     #[test]
     fn round_fixed_clamps_digit_count_above_100() {
-        for d in [101, 1100, 1101, usize::MAX] {
-            assert_eq!(round_fixed(0.1, d), 0.1);
+        // 0.1 is the same double after any clamp of 17 or more. These two are not: 1e-100 has its digit in place 100 and is lost by a
+        // clamp of 99, 1e-101 has it in place 101 and survives a clamp above 100 (impeccable#68).
+        for d in [100, 101, 1100, 1101, usize::MAX] {
+            assert_eq!(round_fixed(1e-100, d), 1e-100);
+            assert_eq!(round_fixed(1e-101, d), 0.0);
         }
     }
 
