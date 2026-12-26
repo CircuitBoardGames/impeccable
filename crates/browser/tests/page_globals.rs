@@ -156,9 +156,7 @@ fn handle(mut stream: TcpStream, script: &str) {
 
 fn browser() -> Option<Browser> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Some(exe) = discovery::find_browser_or_skip(&env) else {
-        return None;
-    };
+    let exe = discovery::find_browser_or_skip(&env)?;
     // A browser that is installed but will not start is a failure, not a skip.
     Some(Browser::launch(&exe, &[], false).unwrap_or_else(|e| panic!("launch: {}", e.message)))
 }

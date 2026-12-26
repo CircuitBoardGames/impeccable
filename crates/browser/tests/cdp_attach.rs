@@ -103,9 +103,7 @@ fn serve_app() -> String {
 
 fn launch() -> Option<Browser> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Some(exe) = discovery::find_browser_or_skip(&env) else {
-        return None;
-    };
+    let exe = discovery::find_browser_or_skip(&env)?;
     match Browser::launch(&exe, &[], false) {
         Ok(b) => Some(b),
         Err(e) => {

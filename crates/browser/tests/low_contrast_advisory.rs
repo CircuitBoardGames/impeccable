@@ -59,9 +59,7 @@ fn handle(mut stream: TcpStream) {
 /// finding on one fixture, or `None` when no browser is installed.
 fn scan(fixture: &str) -> Option<Vec<(String, String, String, bool)>> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
-        return None;
-    }
+    impeccable_browser::discovery::find_browser_or_skip(&env)?;
     let engine = BrowserEngine::new(env);
     let port = serve();
     let url = format!("http://127.0.0.1:{port}/{fixture}");

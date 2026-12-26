@@ -68,9 +68,7 @@ fn handle(mut stream: TcpStream) {
 
 fn engine() -> Option<BrowserEngine> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
-        return None;
-    }
+    impeccable_browser::discovery::find_browser_or_skip(&env)?;
     Some(BrowserEngine::new(env))
 }
 
