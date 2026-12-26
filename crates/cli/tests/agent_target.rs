@@ -129,8 +129,17 @@ struct Server {
 /// themselves still run in parallel once their server is up.
 static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// For a test that sleeps while its request is held: far longer than the sleeps, so that a slow machine cannot end the request first
+/// (impeccable#124).
+const LONG_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl Server {
+    /// A short timeout keeps the browser_timeout cases fast.
     fn start(tag: &str) -> Server {
+        Server::start_with_timeout(tag, Duration::from_millis(400))
+    }
+
+    fn start_with_timeout(tag: &str, timeout: Duration) -> Server {
         let _serialized = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("impeccable-agent-target-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -143,9 +152,8 @@ impl Server {
             .current_dir(&dir)
             .env("HOME", dir.with_extension("home"))
             .env("IMPECCABLE_LIVE_COPY_AGENT", "off")
-            // A short timeout keeps the browser_timeout case fast; the env
-            // override exists exactly for this. The lease shrinks with it.
-            .env("IMPECCABLE_AGENT_TARGET_TIMEOUT_MS", "400")
+            // The env overrides exist exactly for this.
+            .env("IMPECCABLE_AGENT_TARGET_TIMEOUT_MS", timeout.as_millis().to_string())
             .env("IMPECCABLE_AGENT_TARGET_CLAIM_LEASE_MS", "250")
             .env("IMPECCABLE_AGENT_TARGET_RESOLVE_GRACE_MS", "150")
             .stdout(std::process::Stdio::null())
@@ -492,7 +500,7 @@ fn agent_target_lets_a_late_mount_claim_within_the_resolution_grace() {
 
 #[test]
 fn agent_target_late_overlay_first_no_match_extends_the_grace() {
-    let s = Server::start("late-grace");
+    let s = Server::start_with_timeout("late-grace", LONG_TIMEOUT);
     let mut a = Overlay::connect(s.port, &s.token, "tab-a");
     let mut b = Overlay::connect(s.port, &s.token, "tab-b");
     a.next(|m| m["type"] == "connected");
@@ -512,7 +520,7 @@ fn agent_target_late_overlay_first_no_match_extends_the_grace() {
     post_json(s.port, "/agent-target-result", serde_json::json!({ "token": s.token, "targetId": target_id, "clientId": "tab-b", "ok": true, "sessionId": "aabbccdd" }));
     let (_, verdict) = held.join().unwrap();
     assert_eq!(verdict["sessionId"], serde_json::json!("aabbccdd"), "{verdict}");
-    assert!(reported_at.elapsed() < Duration::from_millis(400));
+    assert!(reported_at.elapsed() < LONG_TIMEOUT / 2, "the verdict did not wait for the timeout");
     let _ = &mut b;
 }
 
@@ -559,7 +567,7 @@ fn generate_event_for(s: &Server, target_id: &str, id: &str, client: &str) -> se
 
 #[test]
 fn agent_target_refuses_a_generate_event_from_a_superseded_claimant() {
-    let s = Server::start("superseded");
+    let s = Server::start_with_timeout("superseded", LONG_TIMEOUT);
     let mut a = Overlay::connect(s.port, &s.token, "tab-a");
     let mut b = Overlay::connect(s.port, &s.token, "tab-b");
     a.next(|m| m["type"] == "connected");
@@ -592,7 +600,7 @@ fn agent_target_refuses_a_generate_event_from_a_superseded_claimant() {
 
 #[test]
 fn agent_target_refuses_a_generate_event_from_a_page_that_never_held_the_lease() {
-    let s = Server::start("stranger");
+    let s = Server::start_with_timeout("stranger", LONG_TIMEOUT);
     let mut a = Overlay::connect(s.port, &s.token, "tab-a");
     let mut b = Overlay::connect(s.port, &s.token, "tab-b");
     a.next(|m| m["type"] == "connected");
