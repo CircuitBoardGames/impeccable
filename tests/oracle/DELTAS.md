@@ -7395,3 +7395,10 @@ The eight sweeps over all fixtures had drifted on `hub` too. Plain `hub` gives m
 - `detect-scope-type`, `detect-scope-layout-text`, `detect-scope-both`, last recorded with 2565cf8eb: 22 findings more for `type` and 30 for both, in `mockup-structure.html` (18), `nested-cards.html`, `nested-cards-mockups.html`, `low-contrast-counted-pairs.html`, `low-contrast-borrowed-grounds.html` and `overused-font-never-loaded.html`.
 
 What the merge takes away from the sweeps is in the entry of 2026-12-24.
+
+## Recorded 2026-12-26: two hollow cases test again what they were written for
+
+impeccable#169. `run.mjs` reads this file no longer, so no entry lets a case differ. Of all cases only these two differed, as the cases themselves changed:
+
+- `context-launcher-hook-active`: no longer says `MANUAL_DETECTOR_REQUIRED`. Its manifest has all the entries that a harness needs, so it is again the control for an active hook. The manifest with one entry is the new case `context-launcher-hook-partial`, whose golden is the old one of this case.
+- `question-update-world-cards`: `--update` exits 0 and its NEXT line names the card images. Its options name two worlds that `concept-seed` deals for `oracle-key-1`, in the place of two that the roll did not deal.
