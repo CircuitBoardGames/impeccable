@@ -84,10 +84,10 @@ fn ai_palette_respects_a_documented_oklch_palette() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| workspace_root().join("target/debug/impeccable"));
     if !bin.exists() {
-        eprintln!(
-            "skip: {} missing (cargo build -p impeccable, or set IMPECCABLE_BIN)",
+        impeccable_browser::discovery::note_skipped_test(&format!(
+            "{} missing (cargo build -p impeccable, or set IMPECCABLE_BIN)",
             bin.display()
-        );
+        ));
         return;
     }
 

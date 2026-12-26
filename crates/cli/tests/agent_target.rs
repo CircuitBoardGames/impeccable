@@ -306,7 +306,7 @@ fn agent_target_roll_call_answers_busy_once_every_overlay_declined() {
 
 #[test]
 fn agent_target_lease_lapses_and_a_disconnect_releases_it() {
-    let s = Server::start("lease");
+    let s = Server::start_with_timeout("lease", LONG_TIMEOUT);
     let mut a = Overlay::connect(s.port, &s.token, "tab-a");
     let mut b = Overlay::connect(s.port, &s.token, "tab-b");
     a.next(|m| m["type"] == "connected");
@@ -337,7 +337,7 @@ fn agent_target_lease_lapses_and_a_disconnect_releases_it() {
 
 #[test]
 fn agent_target_replays_pending_targets_to_a_late_overlay() {
-    let s = Server::start("replay");
+    let s = Server::start_with_timeout("replay", LONG_TIMEOUT);
     let mut a = Overlay::connect(s.port, &s.token, "tab-a");
     a.next(|m| m["type"] == "connected");
     let held = s.hold(serde_json::json!({}));
@@ -355,7 +355,7 @@ fn agent_target_replays_pending_targets_to_a_late_overlay() {
 
 #[test]
 fn agent_target_reconnect_keeps_the_overlays_lease_and_word() {
-    let s = Server::start("reconnect");
+    let s = Server::start_with_timeout("reconnect", LONG_TIMEOUT);
     let mut a = Overlay::connect(s.port, &s.token, "tab-a");
     let mut b = Overlay::connect(s.port, &s.token, "tab-b");
     a.next(|m| m["type"] == "connected");

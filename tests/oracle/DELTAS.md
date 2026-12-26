@@ -607,8 +607,8 @@ description names the row for the same reason.
 
 Every golden below was re-recorded from the binary and reviewed by hand, so
 none of them is an accepted delta. They are named in prose rather than in the
-bullet-then-case-id form this file's header describes, which run.mjs reads as
-a standing exception to a golden it would otherwise fail on.
+bullet-then-case-id form this file's header describes, which run.mjs read then
+as a standing exception to a golden it would otherwise fail on.
 
 - Re-recorded on `gpt-tells.html`: `detect-fixture-json-gpt-tells-html` and
   `detect-fixture-text-gpt-tells-html` go from 4 findings to 3. The fixture's

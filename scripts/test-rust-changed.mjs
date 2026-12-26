@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { countSkipped, selectCrates } from './lib/rust-test-selection.mjs';
+import { selectCrates, testTotals } from './lib/rust-test-selection.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -95,28 +95,21 @@ const log = fs.createWriteStream(logPath);
 console.log(`Log: ${logPath}`);
 const started = Date.now();
 const child = spawn('cargo', cargoArgs, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
-let output = '';
-for (const stream of [child.stdout, child.stderr]) {
-  stream.on('data', (chunk) => {
+// One text for each stream: a line of stderr can land inside a result line.
+const text = { stdout: '', stderr: '' };
+for (const name of ['stdout', 'stderr']) {
+  child[name].on('data', (chunk) => {
     log.write(chunk);
-    output += chunk;
+    text[name] += chunk;
   });
 }
 child.on('close', (code, signal) => {
   log.end();
-  let passed = 0;
-  let failed = 0;
-  for (const m of output.matchAll(/^test result: \w+\. (\d+) passed; (\d+) failed/gm)) {
-    passed += Number(m[1]);
-    failed += Number(m[2]);
-  }
-  const failures = [...output.matchAll(/^test (\S+) \.\.\. FAILED$/gm)].map((m) => m[1]);
+  const { passed, failed, skipped, failures } = testTotals(text.stdout, text.stderr);
   const secs = Math.round((Date.now() - started) / 1000);
   const status = code === 0 ? 'ok' : `FAILED (exit ${code ?? signal})`;
-  // Rust's runner counts a test that gave up for want of a browser as passed.
-  const skipped = countSkipped(output);
-  console.log(`${status}: ${passed - skipped} passed, ${failed} failed, ${skipped} skipped in ${secs}s`);
-  if (skipped) console.log('  the skipped tests found no browser that starts; `SKIPPED` in the log names each');
+  console.log(`${status}: ${passed} passed, ${failed} failed, ${skipped} skipped in ${secs}s`);
+  if (skipped) console.log('  `SKIPPED` in the log names each skipped test and says why');
   for (const name of failures) console.log(`  FAILED ${name}`);
   if (code !== 0 && !failures.length) console.log(`  see the log for the error: ${logPath}`);
   // exitCode rather than exit(): the log stream may still be flushing.

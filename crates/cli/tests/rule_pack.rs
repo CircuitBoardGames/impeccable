@@ -166,7 +166,7 @@ fn cli_url_runs_browser_hook() {
     match engine.launch() {
         Ok(browser) => drop(browser),
         Err(error) => {
-            eprintln!("Skipping browser pack test: {error:?}");
+            impeccable_browser::discovery::note_skipped_test(&format!("could not launch browser: {error:?}"));
             return;
         }
     }
