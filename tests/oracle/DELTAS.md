@@ -7402,3 +7402,9 @@ impeccable#169. `run.mjs` reads this file no longer, so no entry lets a case dif
 
 - `context-launcher-hook-active`: no longer says `MANUAL_DETECTOR_REQUIRED`. Its manifest has all the entries that a harness needs, so it is again the control for an active hook. The manifest with one entry is the new case `context-launcher-hook-partial`, whose golden is the old one of this case.
 - `question-update-world-cards`: `--update` exits 0 and its NEXT line names the card images. Its options name two worlds that `concept-seed` deals for `oracle-key-1`, in the place of two that the roll did not deal.
+
+## Recorded 2026-12-26: an accept keeps the copy edits staged after the wrap
+
+impeccable#139.
+
+- `live-accept-scrubs-buffer-for-page`: `e4` is new and stays staged. Its old text is in the original that the wrapper holds, so it was staged after the wrap and is in no variant. `e1` has the new text there and not the old one, so it was staged before, and still goes. `e2` (not in the element) and `e3` (another page) stay as before.
