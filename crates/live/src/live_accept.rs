@@ -556,12 +556,10 @@ fn original_block_has_exact_manual_text(block: &str, text: &str) -> bool {
     manual_edit_text_segments(block).contains(&needle)
 }
 
-fn manual_edit_op_appears_in_block(op: &Value, block: &str) -> bool {
-    [op.get("newText"), op.get("originalText")]
-        .iter()
-        .filter_map(|v| v.and_then(|x| x.as_str()))
-        .filter(|s| !s.is_empty())
-        .any(|s| original_block_has_exact_manual_text(block, s))
+/// Whether the edit was in the element when it was wrapped: the original in the wrapper has its new text. The JS also dropped an edit
+/// whose old text is there. That is one staged after the wrap, which is in no variant either, so it was lost (impeccable#139).
+fn manual_edit_is_in_block(op: &Value, block: &str) -> bool {
+    op.get("newText").and_then(Value::as_str).is_some_and(|text| original_block_has_exact_manual_text(block, text))
 }
 
 /// JS: scrubManualEditsAgainstOriginalBlock(originalBlockText, cwd, pageUrl)
@@ -580,7 +578,7 @@ fn scrub_manual_edits_against_original_block(
     let _ = update_buffer_if_changed(cwd, env, |buffer| scrub_entries(buffer, block, page_url));
 }
 
-/// The scrub itself: drop `page_url`'s ops whose text the original block
+/// The scrub itself: drop `page_url`'s ops whose new text the original block
 /// already holds, then entries left with no ops. Changes `entries` only when
 /// an op was dropped.
 fn scrub_entries(buffer: &mut Vec<Value>, block: &str, page_url: &str) {
@@ -600,7 +598,7 @@ fn scrub_entries(buffer: &mut Vec<Value>, block: &str, page_url: &str) {
         let before = ops.len();
         let kept: Vec<Value> = ops
             .into_iter()
-            .filter(|op| !manual_edit_op_appears_in_block(op, block))
+            .filter(|op| !manual_edit_is_in_block(op, block))
             .collect();
         if kept.len() != before {
             mutated = true;
@@ -2106,7 +2104,7 @@ mod bake_tests {
         let cwd = dir.to_string_lossy().into_owned();
         let entries = ["/", "/other"]
             .iter()
-            .map(|page| json!({ "id": page, "pageUrl": page, "ops": [{ "ref": "a", "originalText": "Starter", "newText": "Begin" }] }))
+            .map(|page| json!({ "id": page, "pageUrl": page, "ops": [{ "ref": "a", "originalText": "Begin", "newText": "Starter" }] }))
             .collect();
         crate::manual_edits::buffer::write_buffer(&cwd, &env, &crate::manual_edits::buffer::Buffer { entries }).unwrap();
         let result = accept(&dir, &["--id", SESSION, "--variant", "2", "--page-url=/"]);

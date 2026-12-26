@@ -4,7 +4,7 @@
 use crate::accept_verify::verify_accepted_file;
 use crate::paths::read_live_server_info;
 use crate::roots::enter_live_root;
-use crate::server::post_poll;
+use crate::server::{post_poll, Posted, POLL_REPLY_SECONDS};
 use crate::session::create_live_session_store;
 use crate::util::{json_pretty, jsp, println};
 use impeccable_common::Io;
@@ -142,7 +142,7 @@ fn complete_cli(argv: &[String], io: &mut Io) -> i32 {
     }
 
     let server_info = read_live_server_info(&cwd, &env).map(|(i, _)| i);
-    let server_result: Option<Value> = server_info.as_ref().and_then(|info| {
+    let posted = server_info.as_ref().and_then(|info| {
         let ty = match args.status {
             "discarded" => "discarded",
             "agent_error" => "error",
@@ -155,8 +155,25 @@ fn complete_cli(argv: &[String], io: &mut Io) -> i32 {
         if info.token.is_none() {
             body.as_object_mut().map(|o| o.shift_remove("token"));
         }
-        info.port.and_then(|p| post_poll(p, &body))
+        info.port.map(|p| post_poll(p, &body))
     });
+    let server_result = match posted {
+        Some(Posted::Answered(answer)) => Some(answer),
+        // Nothing is written here: the server may do it yet, and the journal has one writer.
+        Some(Posted::Unknown) => {
+            println(
+                io,
+                &json_pretty(&json!({
+                    "ok": false,
+                    "error": "server_silent",
+                    "id": id,
+                    "hint": format!("The live server got no answer out in {POLL_REPLY_SECONDS} seconds, so it is not known whether it recorded this. Nothing was written by this command. A server that is only suspended records it when it goes on. Let the server go on, or end its process, and then run the same command again: it does no harm if it was recorded already."),
+                })),
+            );
+            return 1;
+        }
+        Some(Posted::NotTaken) | None => None,
+    };
     if server_result
         .as_ref()
         .and_then(|r| r.get("ok"))

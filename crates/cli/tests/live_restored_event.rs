@@ -1012,6 +1012,53 @@ fn a_restart_restores_what_the_page_sent() {
     assert_eq!(p.poll()["type"], json!("timeout"));
 }
 
+/// impeccable#109: a server that starts undoes an apply that was cut short. What the user wrote in the file since was in no file after
+/// that, and nothing said so.
+#[test]
+fn a_rollback_at_the_start_keeps_what_was_in_the_files() {
+    let mut p = Project::html("cut-short");
+    let entry = json!({ "id": "e1", "pageUrl": "/", "ops": [{ "ref": "h1", "tag": "h1", "originalText": "Hi", "newText": "Ho" }] });
+    let set_up = |p: &Project| {
+        put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [entry] }).to_string());
+        let files = json!([
+            { "file": "index.html", "exists": true, "content": "BEFORE" },
+            { "file": "same.html", "exists": true, "content": "SAME" },
+            { "file": "new.html", "exists": false, "content": "" },
+        ]);
+        let mut t = json!({ "version": 1, "id": "t1", "pageUrl": "/", "entryIds": ["e1"], "files": files });
+        t["mac"] = json!(p.signer(&p.app(""), &p.home()).sign("transaction", "", &t.to_string()));
+        put(&p.app(".impeccable/live/manual-edit-apply-transaction.json"), &t.to_string());
+        put(&p.app("index.html"), "MENDED BY HAND");
+        put(&p.app("same.html"), "SAME");
+        put(&p.app("new.html"), "NEW SINCE");
+    };
+    let read = |p: &Project, file: &str| std::fs::read_to_string(p.app(file)).unwrap_or_else(|_| "gone".into());
+    let log = |p: &Project| std::fs::read_to_string(p.tmp.join("server.log")).unwrap();
+    let kept = |p: &Project| -> Vec<String> {
+        let files = p.json(&["live-status"])["keptApplies"]["files"].clone();
+        files.as_array().into_iter().flatten().map(|f| f.as_str().unwrap().to_string()).collect()
+    };
+    set_up(&p);
+    p.start();
+    assert_eq!(["index.html", "same.html", "new.html"].map(|f| read(&p, f)), ["BEFORE", "SAME", "gone"]);
+    let places = kept(&p);
+    assert_eq!(places.len(), 1, "{places:?}");
+    let there: Value = serde_json::from_str(&read(&p, &places[0])).unwrap();
+    let texts: Vec<_> = there["files"].as_array().unwrap().iter().map(|f| (f["file"].as_str().unwrap(), f["content"].as_str().unwrap())).collect();
+    assert_eq!(texts, [("index.html", "MENDED BY HAND"), ("new.html", "NEW SINCE")]);
+    assert!(log(&p).contains(&places[0]) && log(&p).contains("index.html, new.html"), "{}", log(&p));
+    p.kill();
+
+    // With no place to keep it, the file is left as it is, and the transaction stays.
+    std::fs::remove_dir_all(p.app(".impeccable/live/cache")).unwrap();
+    put(&p.app(".impeccable/live/cache"), "in the way");
+    set_up(&p);
+    p.start();
+    assert_eq!(["index.html", "same.html", "new.html"].map(|f| read(&p, f)), ["MENDED BY HAND", "SAME", "NEW SINCE"]);
+    assert!(read(&p, ".impeccable/live/manual-edit-apply-transaction.json").contains("BEFORE"));
+    assert!(log(&p).contains("is not undone in index.html, new.html"), "{}", log(&p));
+}
+
 /// impeccable#103: the page says "rolled back" to any 200, and what could not be written back is kept and named.
 #[cfg(unix)]
 #[test]
@@ -1893,6 +1940,68 @@ fn a_session_restored_after_a_restart_keeps_one_wrapper() {
     }
 }
 
+/// impeccable#139: a copy edit staged after the element was wrapped is in no variant. An accept dropped it from the list all the same, and it
+/// was in neither place. One staged before the wrap is in the wrapper, and the accept does end it.
+#[test]
+fn an_accept_keeps_the_copy_edit_staged_after_the_wrap() {
+    let p = Project::html("staged-late");
+    put(&p.app("index.html"), "<html>\n<body>\n<div id=\"hero\">\n<h1>Hi</h1>\n<p>Old line</p>\n</div>\n</body>\n</html>\n");
+    let buffer = p.app(".impeccable/live/pending-manual-edits.json");
+    let edit = |id: &str, tag: &str, from: &str, to: &str| json!({ "id": id, "pageUrl": "/", "ops": [{ "ref": tag, "tag": tag, "originalText": from, "newText": to }] });
+    let (early, late) = (edit("early", "p", "Old line", "New line"), edit("late", "h1", "Hi", "Ho"));
+    let stage = |entries: &[&Value]| put(&buffer, &json!({ "version": 1, "entries": entries }).to_string());
+    stage(&[&early]);
+    let out = p.run(&["live-wrap", "--id", ID, "--count", "1", "--element-id=hero", "--page-url=/"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let wrapped = std::fs::read_to_string(p.app("index.html")).unwrap();
+    assert!(wrapped.contains("New line") && !wrapped.contains("Old line"), "control: the wrapper has the early edit: {wrapped}");
+    // The variant is made of what the wrapper holds.
+    let marker = wrapped.lines().find(|l| l.contains("insert below this line")).unwrap();
+    let variant = "<div data-impeccable-variant=\"1\">\n<div id=\"hero\">\n<h1>Hi</h1>\n<p>New line</p>\n</div>\n</div>";
+    put(&p.app("index.html"), &wrapped.replace(marker, &format!("{marker}\n{variant}")));
+    stage(&[&early, &late]);
+    let accepted = p.json(&["live-accept", "--id", ID, "--variant", "1", "--page-url=/"]);
+    assert_eq!(accepted["handled"], json!(true), "{accepted}");
+    let source = std::fs::read_to_string(p.app("index.html")).unwrap();
+    assert!(source.contains("Hi") && source.contains("New line") && !source.contains("Ho"), "{source}");
+    let left: Value = serde_json::from_slice(&std::fs::read(&buffer).unwrap()).unwrap();
+    assert_eq!(left["entries"], json!([late]), "{left}");
+}
+
+/// impeccable#140: the same without a restart. An event whose lease ran out was given out with the scaffold of the first time, which says
+/// that there is no wrapper in the source, and names the lines from before it.
+#[test]
+fn an_event_given_out_again_knows_the_wrapper_in_the_source() {
+    let mut p = Project::html("leased-again");
+    p.start();
+    let answer = p.request("POST", "/events", &generate());
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let lease = |p: &Project| -> Value {
+        let answer = p.request("GET", "/poll?timeout=5000&leaseMs=1", &json!({}));
+        serde_json::from_str(answer.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let first = lease(&p);
+    let scaffold = &first["scaffold"];
+    assert!(scaffold["sourceWritten"] == json!(false) && scaffold.get("replacesWrapper").is_none(), "{first}");
+    // Nothing was written by then: it is given out as the first time.
+    let same = lease(&p);
+    assert_eq!((&same["type"], &same["scaffold"]), (&first["type"], scaffold), "{same}");
+    // The first agent writes its wrapper, and a line above it.
+    let at = |key: &str| scaffold[key].as_u64().unwrap() as usize;
+    let source = std::fs::read_to_string(p.app("index.html")).unwrap();
+    let lines: Vec<&str> = source.split('\n').collect();
+    let new = [&["<!-- above -->"], &lines[..at("replaceStartLine") - 1], &[scaffold["wrapperBlock"].as_str().unwrap()], &lines[at("replaceEndLine")..]].concat().join("\n");
+    put(&p.app("index.html"), &new);
+    let again = lease(&p);
+    assert_eq!(again["id"], first["id"], "{again}");
+    assert_eq!(again["scaffold"]["replacesWrapper"], json!(true), "{again}");
+    let line = new.lines().position(|l| l.contains(&format!("impeccable-variants-start {ID}"))).unwrap() + 1;
+    assert!(again["scaffold"]["replaceStartLine"].as_u64().unwrap() as usize <= line && at("replaceEndLine") < again["scaffold"]["replaceEndLine"].as_u64().unwrap() as usize, "{again}");
+    // And the agent is told so.
+    let told = p.poll();
+    assert!(text(&told).contains("a wrapper of this session") && !text(&told).contains("NOT in source yet"), "{told}");
+}
+
 /// impeccable#100: the indentation of the source took up the 80 characters that tell two siblings apart.
 #[test]
 fn an_indented_text_still_tells_two_siblings_apart() {
@@ -2292,6 +2401,51 @@ fn a_stopped_server_is_not_waited_for() {
     });
     let _ = c.kill();
     assert_eq!(done.map(|s| s.code()), Some(Some(1)));
+}
+
+/// impeccable#108: with the server's own key the command waited for ever. After its limit it does not know whether the message arrived, so
+/// it says that and writes nothing: the server does it when it goes on, and only once.
+#[cfg(unix)]
+#[test]
+fn a_completion_that_a_stopped_server_holds_is_written_once() {
+    let runs = ["", "--discarded"].map(|flag| std::thread::spawn(move || {
+        let mut p = Project::html(&format!("held{flag}"));
+        p.journal(&json!({ "id": ID, "type": "steer", "message": "calmer", "pageUrl": "/" }));
+        p.start();
+        let signal = |p: &Project, name: &str| {
+            let pid = p.server.as_ref().unwrap().id().to_string();
+            assert!(Command::new("kill").args([name, &pid]).status().unwrap().success());
+        };
+        let args: Vec<&str> = ["live-complete", "--id", ID, flag].into_iter().filter(|a| !a.is_empty()).collect();
+        let kind = if flag.is_empty() { "\"type\":\"complete\"" } else { "\"type\":\"discarded\"" };
+        let journal = p.app(&format!(".impeccable/live/sessions/{ID}.jsonl"));
+        let written = || std::fs::read_to_string(&journal).unwrap().lines().filter(|l| l.contains(kind)).count();
+
+        signal(&p, "-STOP");
+        let mut c = p.cmd(&args).stdout(Stdio::piped()).spawn().unwrap();
+        let ended = (0..300).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            c.try_wait().unwrap().is_some()
+        });
+        let _ = c.kill();
+        assert!(ended, "{flag}: the command waits for the stopped server");
+        let out = c.wait_with_output().unwrap();
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!((out.status.code(), &said["error"], written()), (Some(1), &json!("server_silent"), 0), "{flag}: {said}");
+
+        // The server goes on, and does what it was asked.
+        signal(&p, "-CONT");
+        assert!((0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            written() > 0
+        }), "{flag}: the server did not record it");
+        assert_eq!(written(), 1, "{flag}");
+        // The same command again, as the hint says.
+        assert_eq!(p.json(&args)["ok"], json!(true), "{flag}");
+    }));
+    for run in runs {
+        run.join().unwrap();
+    }
 }
 
 /// A `discard` that cannot be written is not said to be done: the session is open again after a restart.

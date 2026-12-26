@@ -39,18 +39,31 @@ pub fn fetch_status(port: i64, token: &str) -> Option<Value> {
     res.into_json::<Value>().ok()
 }
 
-/// JS: `fetch('http://localhost:PORT/poll', { method: 'POST', body })` then
-/// `res.json()`; None on any failure or non-2xx.
-pub fn post_poll(port: i64, body: &Value) -> Option<Value> {
+/// How long `post_poll` waits for the server.
+pub const POLL_REPLY_SECONDS: u64 = 15;
+
+/// What became of a message to the running server.
+pub enum Posted {
+    Answered(Value),
+    /// No server took it: none is there, or it refused the message.
+    NotTaken,
+    /// It can have arrived: the server did not answer in time, or the connection broke. A server that is only suspended still acts on
+    /// it when it goes on, so the caller must not do the same work itself (impeccable#108).
+    Unknown,
+}
+
+/// JS: `fetch('http://localhost:PORT/poll', { method: 'POST', body })` then `res.json()`.
+pub fn post_poll(port: i64, body: &Value) -> Posted {
     let url = format!("http://localhost:{}/poll", port);
-    let res = ureq::post(&url)
+    let sent = ureq::post(&url)
+        .timeout(Duration::from_secs(POLL_REPLY_SECONDS))
         .set("Content-Type", "application/json")
-        .send_string(&serde_json::to_string(body).unwrap_or_default())
-        .ok()?;
-    if !(200..300).contains(&res.status()) {
-        return None;
+        .send_string(&serde_json::to_string(body).unwrap_or_default());
+    match sent {
+        Ok(res) if (200..300).contains(&res.status()) => res.into_json::<Value>().map_or(Posted::Unknown, Posted::Answered),
+        Err(ureq::Error::Transport(e)) if e.kind() == ureq::ErrorKind::Io => Posted::Unknown,
+        _ => Posted::NotTaken,
     }
-    res.into_json::<Value>().ok()
 }
 
 /// The discard of the server that runs for this project: it also ends the applies (impeccable#132). None if there is no server, and

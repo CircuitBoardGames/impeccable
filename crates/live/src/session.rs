@@ -30,7 +30,7 @@ const MOUNT_FAILURE_HISTORY: usize = 5;
 /// impeccable#91: what the server works out for a `generate` event when it leases it. The agent edits the paths and
 /// line ranges in it, and a checkout can commit a journal that holds any, so it is never read back: the lease works
 /// it out again.
-const SERVER_DERIVED_EVENT_FIELDS: [&str; 6] = [
+pub(crate) const SERVER_DERIVED_EVENT_FIELDS: [&str; 6] = [
     "restored",
     "scaffold",
     "scaffoldAttempted",

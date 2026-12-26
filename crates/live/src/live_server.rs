@@ -221,11 +221,12 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         if manual_apply::unread_manual_apply_transaction(&cwd, &env) {
             io.err("[impeccable] .impeccable/live/manual-edit-apply-transaction.json was not written with this machine's key: nothing is restored from it. See unreadApply in live-status.\n");
         }
-        let undone = manual_apply::rollback_transaction(
-            &mut st,
-            None,
-            "manual_edit_server_start_recovered_abandoned_transaction",
-        );
+        let undone = manual_apply::rollback_transaction_at_start(&mut st);
+        if let Some((place, files)) = undone.as_ref().and_then(|u| Some((u["beforeRollbackIn"].as_str()?, u["changedFiles"].as_array()?))) {
+            let files: Vec<&str> = files.iter().filter_map(Value::as_str).collect();
+            let files = crate::instructions::one_line(&files.join(", "));
+            io.err(&format!("[impeccable] an apply of copy edits was cut short, and its files are put back as they were before it. What was in {files} until now, half of the apply or a change of yours since, is kept in {place}.\n"));
+        }
         let kept = undone.as_ref().and_then(|u| u.get("keptIn")).and_then(Value::as_str);
         let failures = undone.as_ref().and_then(|u| u["rollbackFailures"].as_array()).is_some_and(|f| !f.is_empty());
         if failures {

@@ -1214,6 +1214,42 @@ pub fn keep_manual_apply_transaction(cwd: &str, env: &Env, transaction_id: Optio
     Some(set_transaction_aside(cwd, env).unwrap_or_else(|_| TRANSACTION_FILE.to_string()))
 }
 
+const BEFORE_ROLLBACK: &str = "before-rollback.";
+
+/// The files that a rollback is about to change: each with what is in it now, and that is not what was in it before the apply.
+fn about_to_change(files: &[Value], cwd: &str) -> Vec<(String, Vec<u8>)> {
+    let changes = |item: &Value| {
+        let rel = normalize_project_file(item.get("file"), cwd)?;
+        let now = std::fs::read(jsp::resolve(cwd, &[&rel])).ok()?;
+        // One that was not there is deleted; one whose old text is not known is left alone.
+        let differs = !truthy(item.get("exists")) || super::content_to_restore(item).is_some_and(|before| before != now);
+        differs.then_some((rel, now))
+    };
+    files.iter().filter_map(changes).collect()
+}
+
+/// Keeps what is in these files now, in one file beside the transactions that are kept. Returns where.
+fn keep_before_rollback(changing: &[(String, Vec<u8>)], transaction: &Value, cwd: &str, env: &Env) -> Result<String, String> {
+    if !live_folder_is_real("cache", cwd, env) {
+        return Err(".impeccable/live/cache is a link or not a folder".to_string());
+    }
+    let files: Vec<Value> = changing
+        .iter()
+        .map(|(rel, now)| {
+            let mut entry = json!({ "file": rel, "exists": true });
+            entry.as_object_mut().unwrap().extend(super::content_to_keep(now));
+            entry
+        })
+        .collect();
+    let kept = json!({ "version": 1, "transaction": transaction, "createdAt": iso_now(), "files": files });
+    let dir = jsp::join(&[&live_dir(cwd, env), "cache"]);
+    let name = format!("{BEFORE_ROLLBACK}{}.json", random_id8());
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| crate::util::write_file_atomic(&jsp::join(&[&dir, &name]), &format!("{}\n", json_pretty(&kept))))
+        .map_err(|e| e.to_string())?;
+    Ok(format!(".impeccable/live/cache/{name}"))
+}
+
 /// Those that were set aside, for `live-status`, and one that is still in its place because it cannot be moved.
 pub fn kept_manual_apply_transactions(cwd: &str, env: &Env) -> Vec<String> {
     let dir = jsp::join(&[&live_dir(cwd, env), "cache"]);
@@ -1223,7 +1259,7 @@ pub fn kept_manual_apply_transactions(cwd: &str, env: &Env) -> Vec<String> {
     }
     // Only names made here: a checkout can commit others, and a name is text that the agent reads.
     let is_ours = |name: &String| {
-        name.strip_prefix("manual-edit-apply-transaction.")
+        ["manual-edit-apply-transaction.", BEFORE_ROLLBACK].iter().find_map(|prefix| name.strip_prefix(prefix))
             .and_then(|n| n.strip_suffix(".json"))
             .is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
     };
@@ -1422,11 +1458,14 @@ pub fn take_edits_back(files: &[Value], all: &[Value], named: &[Value], ops: &[V
 /// JS: rollbackManualApplyTransaction({ cwd, pageUrl, reason,
 /// recordManualEditActivity }). `activity` receives the rolled-back
 /// activity entry to record (the caller holds the state lock).
+/// `at_start`: the apply was cut short, and nobody knows whether what is in its files now is half of it or the user's own work since. So
+/// that is kept, and a file whose text cannot be kept is not written over (impeccable#109).
 pub fn rollback_manual_apply_transaction(
     cwd: &str,
     env: &Env,
     page_url: Option<&str>,
     reason: &str,
+    at_start: bool,
 ) -> (Option<Value>, Option<Map<String, Value>>) {
     let Some(transaction) = read_manual_apply_transaction(cwd, env) else {
         return (None, None);
@@ -1461,7 +1500,24 @@ pub fn rollback_manual_apply_transaction(
             None,
         );
     }
-    let (rolled, mut failures) = restore_files(arr(transaction.get("files")), cwd);
+    let files = arr(transaction.get("files"));
+    let changing = if at_start { about_to_change(files, cwd) } else { Vec::new() };
+    let named = |item: &&Value| changing.iter().any(|(rel, _)| normalize_project_file(item.get("file"), cwd).as_ref() == Some(rel));
+    let (mut before_rollback, mut not_kept) = (None, None);
+    if !changing.is_empty() {
+        match keep_before_rollback(&changing, &tid, cwd, env) {
+            Ok(place) => before_rollback = Some(place),
+            Err(e) => not_kept = Some(e),
+        }
+    }
+    let (rolled, mut failures) = match &not_kept {
+        None => restore_files(files, cwd),
+        Some(e) => {
+            let (rolled, mut failures) = restore_files(&files.iter().filter(|item| !named(item)).cloned().collect::<Vec<_>>(), cwd);
+            failures.extend(changing.iter().map(|(rel, _)| json!({ "file": rel, "reason": "present_text_not_kept", "message": e })));
+            (rolled, failures)
+        }
+    };
     // It may hold the only copy of what could not be written back.
     let kept = if failures.is_empty() { None } else { keep_manual_apply_transaction(cwd, env, None) };
     if failures.is_empty() {
@@ -1470,6 +1526,7 @@ pub fn rollback_manual_apply_transaction(
     failures.extend(changed_beside_the_project(&transaction, cwd));
     let mut activity = Map::new();
     opt_insert(&mut activity, "keptIn", kept.clone().map(Value::String));
+    opt_insert(&mut activity, "beforeRollbackIn", before_rollback.clone().map(Value::String));
     activity.insert("id".into(), tid.clone());
     activity.insert(
         "pageUrl".into(),
@@ -1498,6 +1555,10 @@ pub fn rollback_manual_apply_transaction(
     let mut result = json!({ "id": tid, "reason": reason, "rolledBackFiles": rolled, "rollbackFailures": failures });
     if let Some(kept) = kept {
         result["keptIn"] = json!(kept);
+    }
+    if let Some(place) = before_rollback {
+        result["beforeRollbackIn"] = json!(place);
+        result["changedFiles"] = json!(changing.iter().map(|(rel, _)| rel).collect::<Vec<_>>());
     }
     (Some(result), Some(activity))
 }
@@ -2110,10 +2171,24 @@ pub fn rollback_transaction(
     page_url: Option<&str>,
     reason: &str,
 ) -> Option<Value> {
+    roll_back_and_record(st, page_url, reason, false)
+}
+
+/// The same for an apply that an earlier server did not end.
+pub fn rollback_transaction_at_start(st: &mut crate::server_state::ServerState) -> Option<Value> {
+    roll_back_and_record(st, None, "manual_edit_server_start_recovered_abandoned_transaction", true)
+}
+
+fn roll_back_and_record(
+    st: &mut crate::server_state::ServerState,
+    page_url: Option<&str>,
+    reason: &str,
+    at_start: bool,
+) -> Option<Value> {
     let cwd = st.cwd.clone();
     let env = st.env.clone();
     let transaction = read_manual_apply_transaction(&cwd, &env);
-    let (result, activity) = rollback_manual_apply_transaction(&cwd, &env, page_url, reason);
+    let (result, activity) = rollback_manual_apply_transaction(&cwd, &env, page_url, reason, at_start);
     if let Some(a) = activity {
         if let Some(t) = &transaction {
             snapshots_from_before(st, t);
@@ -2301,7 +2376,7 @@ mod link_tests {
         for (name, text) in [("unsigned", theirs.to_string()), ("another project's", sign(&theirs, &other, &env)), ("changed", changed.to_string())] {
             std::fs::write(&file, &text).unwrap();
             assert!(unread_manual_apply_transaction(&cwd, &env), "{name}");
-            assert!(rollback_manual_apply_transaction(&cwd, &env, None, "test").0.is_none(), "{name}");
+            assert!(rollback_manual_apply_transaction(&cwd, &env, None, "test", false).0.is_none(), "{name}");
             assert!(!clear_manual_apply_transaction(&cwd, &env, None), "{name}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{name}: it may be all that is left of the user's text");
             assert!(!tmp.join("app/.env").exists() && tmp.join("app/index.html").exists(), "{name}");
@@ -2322,7 +2397,7 @@ mod link_tests {
         assert_eq!(tmp.join("app").join(named.as_str().unwrap()), aside[0]);
         // The control: this one is rolled back, and is gone.
         std::fs::write(tmp.join("app/index.html"), "half done").unwrap();
-        let (result, _) = rollback_manual_apply_transaction(&cwd, &env, None, "test");
+        let (result, _) = rollback_manual_apply_transaction(&cwd, &env, None, "test", false);
         assert_eq!(result.unwrap()["rolledBackFiles"], json!(["index.html"]));
         assert_eq!(std::fs::read_to_string(tmp.join("app/index.html")).unwrap(), "before");
         assert!(!std::path::Path::new(&file).exists());
@@ -2376,7 +2451,7 @@ mod link_tests {
         let cwd = tmp.join("app").to_str().unwrap().to_string();
         write_manual_apply_transaction(&cwd, &env, &json!("/"), &batch).unwrap();
         std::fs::write(tmp.join("app/index.html"), "half done").unwrap();
-        assert!(rollback_manual_apply_transaction(&cwd, &env, Some("/two"), "test").0.is_none());
+        assert!(rollback_manual_apply_transaction(&cwd, &env, Some("/two"), "test", false).0.is_none());
         let own = write_manual_apply_transaction(&cwd, &env, &json!("/two"), &batch).unwrap();
         let kept = std::fs::read_to_string(tmp.join("app").join(own["setAside"].as_str().unwrap())).unwrap();
         assert!(kept.contains("before"), "{kept}");
@@ -2400,7 +2475,7 @@ mod link_tests {
         std::os::unix::fs::symlink(tmp.join("other"), tmp.join("app/.impeccable/live/cache")).unwrap();
         std::fs::remove_file(tmp.join("app/index.html")).unwrap();
         std::fs::create_dir(tmp.join("app/index.html")).unwrap();
-        let (result, _) = rollback_manual_apply_transaction(&cwd, &env, Some("/"), "test");
+        let (result, _) = rollback_manual_apply_transaction(&cwd, &env, Some("/"), "test", false);
         assert_eq!(result.unwrap()["keptIn"], json!(TRANSACTION_FILE));
         let next = write_manual_apply_transaction(&cwd, &env, &json!("/"), &batch).unwrap_err();
         assert!(next.contains(TRANSACTION_FILE) && next.contains("is a link"), "{next}");
@@ -2414,7 +2489,7 @@ mod link_tests {
             if moved {
                 std::fs::remove_file(tmp.join("app/.impeccable/live/cache")).unwrap();
             }
-            let result = rollback_manual_apply_transaction(&cwd, &env, None, "test").0.unwrap();
+            let result = rollback_manual_apply_transaction(&cwd, &env, None, "test", false).0.unwrap();
             assert_eq!(result["skipped"], json!("entries_not_pending"));
             let kept = result["keptIn"].as_str().unwrap();
             assert_eq!(kept.contains("/cache/"), moved, "{kept}");
@@ -2440,7 +2515,7 @@ mod link_tests {
         crate::manual_edits::buffer::write_buffer(&cwd, &env, &crate::manual_edits::buffer::Buffer { entries: vec![entry.clone()] }).unwrap();
         write_manual_apply_transaction(&cwd, &env, &json!("/"), &json!({ "entries": [entry] })).unwrap();
         std::fs::write(tmp.join("app/ui/a.html"), "half done").unwrap();
-        let result = rollback_manual_apply_transaction(&cwd, &env, Some("/"), "test").0.unwrap();
+        let result = rollback_manual_apply_transaction(&cwd, &env, Some("/"), "test", false).0.unwrap();
         assert_eq!(result["rollbackFailures"], json!([{ "file": "../ui/a.html", "reason": "outside_project" }]), "{result}");
         // It holds nothing of that file.
         assert!(result["keptIn"].is_null() && !std::path::Path::new(&manual_apply_transaction_path(&cwd, &env)).exists());
@@ -2464,7 +2539,7 @@ mod link_tests {
         assert_eq!(with_bytes, [false, true, true], "{transaction}");
         let snapshot = snapshot_apply_event_files(&batch, cwd);
         put(true);
-        let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test");
+        let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test", false);
         assert_eq!(result.unwrap()["rolledBackFiles"], json!(files.map(|(file, _)| file)));
         same("transaction");
         put(true);
@@ -2483,7 +2558,7 @@ mod link_tests {
         let snapshot = snapshot_apply_event_files(&batch, cwd);
         std::fs::remove_dir(app.join("web")).unwrap();
         std::fs::write(app.join("web"), "theirs").unwrap();
-        let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test");
+        let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test", false);
         let result = result.unwrap();
         for (how, result) in [("transaction", &result), ("snapshot", &rollback_apply_snapshot(&batch, &snapshot, &[], cwd, None))] {
             let failed: Vec<&Value> = arr(result.get("rollbackFailures")).iter().map(|f| &f["file"]).collect();
@@ -2508,7 +2583,7 @@ mod link_tests {
         let files = names.map(|file| json!({ "file": file, "exists": true, "content": "theirs" }));
         let transaction = json!({ "version": 1, "id": "t1", "pageUrl": "/", "entryIds": ["e1"], "files": files });
         std::fs::write(manual_apply_transaction_path(cwd, &env), sign(&transaction, cwd, &env)).unwrap();
-        let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test");
+        let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test", false);
         let result = result.unwrap();
         assert_eq!(result["rolledBackFiles"], json!(["index.html"]));
         let refused: Vec<Value> = names[1..].iter().map(|file| json!({ "file": file, "reason": "outside_project" })).collect();

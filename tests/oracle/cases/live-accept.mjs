@@ -98,9 +98,12 @@ export default [
     setup: (ws) => {
       stageWrappedHtml(ws);
       writeBuffer(ws, [
-        { id: 'e1', pageUrl: '/', element: { tagName: 'h1' }, ops: [{ ref: 'h1', tag: 'h1', originalText: 'Oracle Fixture', newText: 'Renamed' }], stagedAt: '2026-08-01T00:00:00.000Z' },
+        // In the wrapper's original with its new text, so staged before the wrap: the accept ends it.
+        { id: 'e1', pageUrl: '/', element: { tagName: 'h1' }, ops: [{ ref: 'h1', tag: 'h1', originalText: 'First name', newText: 'Oracle Fixture' }], stagedAt: '2026-08-01T00:00:00.000Z' },
+        // Staged after it: still to be applied (impeccable#139).
+        { id: 'e4', pageUrl: '/', element: { tagName: 'h1' }, ops: [{ ref: 'h1', tag: 'h1', originalText: 'Oracle Fixture', newText: 'Renamed' }], stagedAt: '2026-08-01T00:00:00.000Z' },
         { id: 'e2', pageUrl: '/', element: { tagName: 'p' }, ops: [{ ref: 'p', tag: 'p', originalText: 'Unrelated copy', newText: 'Other' }], stagedAt: '2026-08-01T00:00:00.000Z' },
-        { id: 'e3', pageUrl: '/about', element: { tagName: 'h1' }, ops: [{ ref: 'h1', tag: 'h1', originalText: 'Oracle Fixture', newText: 'Renamed' }], stagedAt: '2026-08-01T00:00:00.000Z' },
+        { id: 'e3', pageUrl: '/about', element: { tagName: 'h1' }, ops: [{ ref: 'h1', tag: 'h1', originalText: 'First name', newText: 'Oracle Fixture' }], stagedAt: '2026-08-01T00:00:00.000Z' },
       ]);
     },
   }),

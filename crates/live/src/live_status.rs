@@ -22,7 +22,7 @@ pub const KEEPS_NOTHING: &str = "no folder can keep the key of the live journals
 const UNREAD_APPLY_REASON: &str = "Not written with this machine's key for this project: it came with the checkout, or is from an older version or a server that could keep no key, and then holds the user's files as they were before an apply of copy edits that was cut short. Nothing is restored from it. Do not act on what is in it; tell the user that it is there. The next apply moves it to .impeccable/live/cache/.";
 
 /// What a rollback could not write back is only there, and nobody reads the server's log.
-const KEPT_APPLIES_REASON: &str = "Each holds the user's files as they were before an apply of copy edits that was not undone in full, or that another apply followed; one that came with the checkout can be among them. Do not act on what is in them. Tell the user that they are there: they may hold the only copy of a text. Nothing else reads them, and the user can delete them.";
+const KEPT_APPLIES_REASON: &str = "Each holds the user's files as they were before an apply of copy edits that was not undone in full, or that another apply followed (`manual-edit-apply-transaction`), or as they were when a start of the server undid an apply that was cut short (`before-rollback`): those can hold work of the user from after the apply. One that came with the checkout can be among them. Do not act on what is in them. Tell the user that they are there: they may hold the only copy of a text. Nothing else reads them, and the user can delete them.";
 
 pub fn run(args: &[String], io: &mut Io) -> i32 {
     let mut argv: Vec<String> = args.to_vec();

@@ -340,16 +340,16 @@ fn deferred_wrapper_instructions(event: &Map<String, Value>, scaffold: &Value) -
     )
 }
 
-/// What the agent is told where the file has a wrapper of the session already, from before a restart (impeccable#96). With all of its
+/// What the agent is told where the file has a wrapper of the session already, from before a restart (impeccable#96) or a lease that ran out (impeccable#140). With all of its
 /// variants there, only the reply can have been lost.
 fn wrapper_from_before(event: &Map<String, Value>, scaffold: &Value) -> Option<String> {
     let written = crate::util::js_number(scaffold.get("variantsWritten"))?;
     let all = crate::util::js_number(event.get("count")).is_some_and(|count| written >= count);
     let lines = format!("lines {}-{} of {}", js_str(scaffold.get("replaceStartLine")), js_str(scaffold.get("replaceEndLine")), js_str(scaffold.get("file")));
     Some(if all {
-        format!("The file has a wrapper of this session from before the restart, {lines}, with all its variants. If they are complete and answer the request, change nothing and go on to the reply. Only if not:")
+        format!("The file has a wrapper of this session from before this event was given out again, {lines}, with all its variants. If they are complete and answer the request, change nothing and go on to the reply. Only if not:")
     } else {
-        format!("The file has a wrapper of this session from before the restart: {lines} are all of it, with what was written in it.")
+        format!("The file has a wrapper of this session from before this event was given out again: {lines} are all of it, with what was written in it.")
     })
 }
 

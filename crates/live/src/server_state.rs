@@ -1498,10 +1498,15 @@ pub fn lease_event(
     event
 }
 
-/// JS: prepareGenerateEventForLease(entry)
+/// JS: prepareGenerateEventForLease(entry), which did this once for an event. One that is given out again, as its lease ran out, can
+/// find the wrapper of the first agent in the source, and other lines: what was worked out then would put a second wrapper in it
+/// (impeccable#140).
 fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<String, Value>) {
-    if ev_str(event, "type") != Some("generate") || truthy(event.get("scaffoldAttempted")) {
+    if ev_str(event, "type") != Some("generate") {
         return;
+    }
+    for field in crate::session::SERVER_DERIVED_EVENT_FIELDS {
+        event.shift_remove(field);
     }
     let id = ev_str(event, "id").unwrap_or("").to_string();
     let (cwd, env, cached, restored) = {
