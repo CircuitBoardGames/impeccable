@@ -194,6 +194,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             last_poll_at: 0,
             timed_out_apply_ids: Vec::new(),
             discarded_applies: Vec::new(),
+            transaction_of_before: None,
             running_applies: Vec::new(),
             next_poll_id: 1,
             next_client_id: 1,
@@ -225,7 +226,12 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         if let Some((place, files)) = undone.as_ref().and_then(|u| Some((u["beforeRollbackIn"].as_str()?, u["changedFiles"].as_array()?))) {
             let files: Vec<&str> = files.iter().filter_map(Value::as_str).collect();
             let files = crate::instructions::one_line(&files.join(", "));
-            io.err(&format!("[impeccable] an apply of copy edits was cut short, and its files are put back as they were before it. What was in {files} until now, half of the apply or a change of yours since, is kept in {place}.\n"));
+            io.err(&format!("[impeccable] an apply of copy edits was cut short, and this start undoes it. What was in {files} until now, half of the apply or a change of yours since, is kept in {place}.\n"));
+        }
+        if let Some(files) = undone.as_ref().and_then(|u| u["writtenAgain"].as_array()) {
+            let files: Vec<&str> = files.iter().filter_map(Value::as_str).collect();
+            let files = crate::instructions::one_line(&files.join(", "));
+            io.err(&format!("[impeccable] an apply of copy edits was cut short, and this start undoes it. Not there any more, and written again: {files}.\n"));
         }
         let kept = undone.as_ref().and_then(|u| u.get("keptIn")).and_then(Value::as_str);
         let failures = undone.as_ref().and_then(|u| u["rollbackFailures"].as_array()).is_some_and(|f| !f.is_empty());
@@ -2304,7 +2310,9 @@ fn handle_manual_edit_route(
             }
             response.insert("action".into(), json!(action));
             response.insert("pageUrl".into(), page_url);
+            // The page calls these the text from before the apply. The other kind, `before-rollback`, is the text from after it.
             let kept = manual_apply::kept_manual_apply_transactions(&cwd, &env);
+            let kept: Vec<_> = kept.into_iter().filter(|name| name.contains("manual-edit-apply-transaction")).collect();
             if rollback.is_none() && !kept.is_empty() {
                 // An apply of another page can have moved it.
                 response.insert("keptApplies".into(), json!(kept));

@@ -556,10 +556,12 @@ fn original_block_has_exact_manual_text(block: &str, text: &str) -> bool {
     manual_edit_text_segments(block).contains(&needle)
 }
 
-/// Whether the edit was in the element when it was wrapped: the original in the wrapper has its new text. The JS also dropped an edit
-/// whose old text is there. That is one staged after the wrap, which is in no variant either, so it was lost (impeccable#139).
+/// Whether the edit was in the element when it was wrapped: the original in the wrapper has its new text, and its old text no more. The
+/// JS dropped an edit if either is there. One whose old text is there was staged after the wrap and is in no variant either, so it was
+/// lost (impeccable#139); its new text can stand there too, in another place.
 fn manual_edit_is_in_block(op: &Value, block: &str) -> bool {
-    op.get("newText").and_then(Value::as_str).is_some_and(|text| original_block_has_exact_manual_text(block, text))
+    let has = |field: &str| op.get(field).and_then(Value::as_str).is_some_and(|text| original_block_has_exact_manual_text(block, text));
+    has("newText") && !has("originalText")
 }
 
 /// JS: scrubManualEditsAgainstOriginalBlock(originalBlockText, cwd, pageUrl)
@@ -578,7 +580,7 @@ fn scrub_manual_edits_against_original_block(
     let _ = update_buffer_if_changed(cwd, env, |buffer| scrub_entries(buffer, block, page_url));
 }
 
-/// The scrub itself: drop `page_url`'s ops whose new text the original block
+/// The scrub itself: drop `page_url`'s ops that the original block
 /// already holds, then entries left with no ops. Changes `entries` only when
 /// an op was dropped.
 fn scrub_entries(buffer: &mut Vec<Value>, block: &str, page_url: &str) {

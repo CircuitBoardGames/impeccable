@@ -1216,16 +1216,33 @@ pub fn keep_manual_apply_transaction(cwd: &str, env: &Env, transaction_id: Optio
 
 const BEFORE_ROLLBACK: &str = "before-rollback.";
 
-/// The files that a rollback is about to change: each with what is in it now, and that is not what was in it before the apply.
-fn about_to_change(files: &[Value], cwd: &str) -> Vec<(String, Vec<u8>)> {
-    let changes = |item: &Value| {
-        let rel = normalize_project_file(item.get("file"), cwd)?;
-        let now = std::fs::read(jsp::resolve(cwd, &[&rel])).ok()?;
-        // One that was not there is deleted; one whose old text is not known is left alone.
-        let differs = !truthy(item.get("exists")) || super::content_to_restore(item).is_some_and(|before| before != now);
-        differs.then_some((rel, now))
-    };
-    files.iter().filter_map(changes).collect()
+/// The files that a rollback is about to change.
+#[derive(Default)]
+struct AboutToChange {
+    /// Each with what is in it now, and that is not what was in it before the apply.
+    keep: Vec<(String, Vec<u8>)>,
+    /// Made since, and not readable: to delete it would need no more than its folder.
+    unread: Vec<(String, String)>,
+    /// Deleted since: written again.
+    gone: Vec<String>,
+}
+
+fn about_to_change(files: &[Value], cwd: &str) -> AboutToChange {
+    let mut found = AboutToChange::default();
+    for item in files {
+        let Some(rel) = normalize_project_file(item.get("file"), cwd) else { continue };
+        let was_there = truthy(item.get("exists"));
+        let before = super::content_to_restore(item);
+        match std::fs::read(jsp::resolve(cwd, &[&rel])) {
+            // One that was not there is deleted; one whose old text is not known is left alone.
+            Ok(now) if !was_there || before.as_ref().is_some_and(|before| *before != now) => found.keep.push((rel, now)),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => found.gone.extend((was_there && before.is_some()).then_some(rel)),
+            // To write over one that was there reads it first, and fails.
+            Err(e) => found.unread.extend((!was_there).then(|| (rel, e.to_string()))),
+        }
+    }
+    found
 }
 
 /// Keeps what is in these files now, in one file beside the transactions that are kept. Returns where.
@@ -1458,14 +1475,14 @@ pub fn take_edits_back(files: &[Value], all: &[Value], named: &[Value], ops: &[V
 /// JS: rollbackManualApplyTransaction({ cwd, pageUrl, reason,
 /// recordManualEditActivity }). `activity` receives the rolled-back
 /// activity entry to record (the caller holds the state lock).
-/// `at_start`: the apply was cut short, and nobody knows whether what is in its files now is half of it or the user's own work since. So
-/// that is kept, and a file whose text cannot be kept is not written over (impeccable#109).
+/// `of_before`: the apply was cut short with an earlier server, and nobody knows whether what is in its files now is half of it or the
+/// user's own work since. So that is kept, and a file whose text cannot be kept is not written over (impeccable#109).
 pub fn rollback_manual_apply_transaction(
     cwd: &str,
     env: &Env,
     page_url: Option<&str>,
     reason: &str,
-    at_start: bool,
+    of_before: bool,
 ) -> (Option<Value>, Option<Map<String, Value>>) {
     let Some(transaction) = read_manual_apply_transaction(cwd, env) else {
         return (None, None);
@@ -1501,23 +1518,17 @@ pub fn rollback_manual_apply_transaction(
         );
     }
     let files = arr(transaction.get("files"));
-    let changing = if at_start { about_to_change(files, cwd) } else { Vec::new() };
-    let named = |item: &&Value| changing.iter().any(|(rel, _)| normalize_project_file(item.get("file"), cwd).as_ref() == Some(rel));
-    let (mut before_rollback, mut not_kept) = (None, None);
-    if !changing.is_empty() {
-        match keep_before_rollback(&changing, &tid, cwd, env) {
+    let AboutToChange { keep, unread: mut not_kept, gone } = if of_before { about_to_change(files, cwd) } else { AboutToChange::default() };
+    let mut before_rollback = None;
+    if !keep.is_empty() {
+        match keep_before_rollback(&keep, &tid, cwd, env) {
             Ok(place) => before_rollback = Some(place),
-            Err(e) => not_kept = Some(e),
+            Err(e) => not_kept.extend(keep.iter().map(|(rel, _)| (rel.clone(), e.clone()))),
         }
     }
-    let (rolled, mut failures) = match &not_kept {
-        None => restore_files(files, cwd),
-        Some(e) => {
-            let (rolled, mut failures) = restore_files(&files.iter().filter(|item| !named(item)).cloned().collect::<Vec<_>>(), cwd);
-            failures.extend(changing.iter().map(|(rel, _)| json!({ "file": rel, "reason": "present_text_not_kept", "message": e })));
-            (rolled, failures)
-        }
-    };
+    let left_alone = |item: &Value| not_kept.iter().any(|(rel, _)| normalize_project_file(item.get("file"), cwd).as_ref() == Some(rel));
+    let (rolled, mut failures) = restore_files(&files.iter().filter(|item| !left_alone(item)).cloned().collect::<Vec<_>>(), cwd);
+    failures.extend(not_kept.iter().map(|(rel, e)| json!({ "file": rel, "reason": "present_text_not_kept", "message": e })));
     // It may hold the only copy of what could not be written back.
     let kept = if failures.is_empty() { None } else { keep_manual_apply_transaction(cwd, env, None) };
     if failures.is_empty() {
@@ -1558,7 +1569,11 @@ pub fn rollback_manual_apply_transaction(
     }
     if let Some(place) = before_rollback {
         result["beforeRollbackIn"] = json!(place);
-        result["changedFiles"] = json!(changing.iter().map(|(rel, _)| rel).collect::<Vec<_>>());
+        result["changedFiles"] = json!(keep.iter().map(|(rel, _)| rel).collect::<Vec<_>>());
+    }
+    let written_again: Vec<&String> = gone.iter().filter(|rel| rolled.contains(rel)).collect();
+    if !written_again.is_empty() {
+        result["writtenAgain"] = json!(written_again);
     }
     (Some(result), Some(activity))
 }
@@ -2171,24 +2186,12 @@ pub fn rollback_transaction(
     page_url: Option<&str>,
     reason: &str,
 ) -> Option<Value> {
-    roll_back_and_record(st, page_url, reason, false)
-}
-
-/// The same for an apply that an earlier server did not end.
-pub fn rollback_transaction_at_start(st: &mut crate::server_state::ServerState) -> Option<Value> {
-    roll_back_and_record(st, None, "manual_edit_server_start_recovered_abandoned_transaction", true)
-}
-
-fn roll_back_and_record(
-    st: &mut crate::server_state::ServerState,
-    page_url: Option<&str>,
-    reason: &str,
-    at_start: bool,
-) -> Option<Value> {
     let cwd = st.cwd.clone();
     let env = st.env.clone();
     let transaction = read_manual_apply_transaction(&cwd, &env);
-    let (result, activity) = rollback_manual_apply_transaction(&cwd, &env, page_url, reason, at_start);
+    // It is still in its place where the start could not undo it nor move it. The user's click must not do what the start did not.
+    let of_before = transaction.is_some() && transaction.as_ref().map(|t| &t["id"]) == st.transaction_of_before.as_ref();
+    let (result, activity) = rollback_manual_apply_transaction(&cwd, &env, page_url, reason, of_before);
     if let Some(a) = activity {
         if let Some(t) = &transaction {
             snapshots_from_before(st, t);
@@ -2229,6 +2232,12 @@ pub fn apply_in_flight(st: &crate::server_state::ServerState, page_url: &str) ->
             .unwrap_or(true),
         None => false,
     }
+}
+
+/// The rollback of an apply that an earlier server did not end.
+pub fn rollback_transaction_at_start(st: &mut crate::server_state::ServerState) -> Option<Value> {
+    st.transaction_of_before = read_manual_apply_transaction(&st.cwd, &st.env).map(|t| t["id"].clone());
+    rollback_transaction(st, None, "manual_edit_server_start_recovered_abandoned_transaction")
 }
 
 /// `Date.now()`-stamped id helper re-export for the routes.

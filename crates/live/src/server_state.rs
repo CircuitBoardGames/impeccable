@@ -172,6 +172,8 @@ pub struct ServerState {
     pub timed_out_apply_ids: Vec<(String, TimedOutApply)>,
     /// The transactions of applies that the user discarded on the way, where that gave every file back: no more events for them.
     pub discarded_applies: Vec<String>,
+    /// The id of the transaction that was there when this server started: an apply of an earlier one (impeccable#109).
+    pub transaction_of_before: Option<Value>,
     /// The applies that run now, for a discard that does not give every file back (impeccable#132).
     pub running_applies: Vec<RunningApply>,
     pub next_poll_id: u64,
@@ -1475,6 +1477,10 @@ pub fn lease_event(
     let mut event = entry_event;
     prepare_generate_event_for_lease(shared, seq, &mut event);
     let mut st = lock(shared);
+    // Answered or discarded while the preflight ran: there is nothing to do any more (impeccable#140).
+    if ev_str(&event, "type") == Some("generate") && !st.pending_events.iter().any(|e| e.seq == seq) {
+        return Map::from_iter([("type".to_string(), json!("timeout"))]);
+    }
     if !truthy(event.get("id")) {
         st.pending_events.retain(|e| e.seq != seq);
         return event;

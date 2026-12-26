@@ -167,7 +167,7 @@ fn complete_cli(argv: &[String], io: &mut Io) -> i32 {
                     "ok": false,
                     "error": "server_silent",
                     "id": id,
-                    "hint": format!("The live server got no answer out in {POLL_REPLY_SECONDS} seconds, so it is not known whether it recorded this. Nothing was written by this command. A server that is only suspended records it when it goes on. Let the server go on, or end its process, and then run the same command again: it does no harm if it was recorded already."),
+                    "hint": format!("The live server did not answer in {POLL_REPLY_SECONDS} seconds, or the connection to it broke, so it is not known whether it recorded this. Nothing was written by this command. A server that is only suspended records it when it goes on. Let the server go on, or end its process if it is still there, and then run the same command again: it does no harm if it was recorded already."),
                 })),
             );
             return 1;

@@ -1188,7 +1188,7 @@ describe('new-work-e2e: serve-question decision page', () => {
         assert.equal((await answered).status(), 500, 'the server is there and says it did not record');
         await page.waitForSelector('.done', { timeout: 15000 });
         const text = await page.$eval('.done', (el) => el.textContent);
-        assert.match(text, /before this choice could land/);
+        assert.match(text, /could not record this choice/);
         assert.doesNotMatch(text, /Choice recorded/);
       } finally {
         await context.close();

@@ -1057,6 +1057,19 @@ fn a_rollback_at_the_start_keeps_what_was_in_the_files() {
     assert_eq!(["index.html", "same.html", "new.html"].map(|f| read(&p, f)), ["MENDED BY HAND", "SAME", "NEW SINCE"]);
     assert!(read(&p, ".impeccable/live/manual-edit-apply-transaction.json").contains("BEFORE"));
     assert!(log(&p).contains("is not undone in index.html, new.html"), "{}", log(&p));
+    // Nor does a click write over it: the apply is still one of before this server.
+    let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
+    assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("present_text_not_kept"), "{answer}");
+    assert_eq!(["index.html", "new.html"].map(|f| read(&p, f)), ["MENDED BY HAND", "NEW SINCE"]);
+    p.kill();
+
+    // One that the user deleted since is written again, and the log says so.
+    std::fs::remove_file(p.app(".impeccable/live/cache")).unwrap();
+    set_up(&p);
+    std::fs::remove_file(p.app("same.html")).unwrap();
+    p.start();
+    assert_eq!(read(&p, "same.html"), "SAME");
+    assert!(log(&p).contains("written again: same.html"), "{}", log(&p));
 }
 
 /// impeccable#103: the page says "rolled back" to any 200, and what could not be written back is kept and named.
@@ -1945,7 +1958,7 @@ fn a_session_restored_after_a_restart_keeps_one_wrapper() {
 #[test]
 fn an_accept_keeps_the_copy_edit_staged_after_the_wrap() {
     let p = Project::html("staged-late");
-    put(&p.app("index.html"), "<html>\n<body>\n<div id=\"hero\">\n<h1>Hi</h1>\n<p>Old line</p>\n</div>\n</body>\n</html>\n");
+    put(&p.app("index.html"), "<html>\n<body>\n<div id=\"hero\">\n<h1>Hi</h1>\n<p>Old line</p>\n<a>Ho</a>\n</div>\n</body>\n</html>\n");
     let buffer = p.app(".impeccable/live/pending-manual-edits.json");
     let edit = |id: &str, tag: &str, from: &str, to: &str| json!({ "id": id, "pageUrl": "/", "ops": [{ "ref": tag, "tag": tag, "originalText": from, "newText": to }] });
     let (early, late) = (edit("early", "p", "Old line", "New line"), edit("late", "h1", "Hi", "Ho"));
@@ -1955,15 +1968,15 @@ fn an_accept_keeps_the_copy_edit_staged_after_the_wrap() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let wrapped = std::fs::read_to_string(p.app("index.html")).unwrap();
     assert!(wrapped.contains("New line") && !wrapped.contains("Old line"), "control: the wrapper has the early edit: {wrapped}");
-    // The variant is made of what the wrapper holds.
+    // The variant is made of what the wrapper holds. The new text of the late edit stands in the link already: that is not the edit.
     let marker = wrapped.lines().find(|l| l.contains("insert below this line")).unwrap();
-    let variant = "<div data-impeccable-variant=\"1\">\n<div id=\"hero\">\n<h1>Hi</h1>\n<p>New line</p>\n</div>\n</div>";
+    let variant = "<div data-impeccable-variant=\"1\">\n<div id=\"hero\">\n<h1>Hi</h1>\n<p>New line</p>\n<a>Ho</a>\n</div>\n</div>";
     put(&p.app("index.html"), &wrapped.replace(marker, &format!("{marker}\n{variant}")));
     stage(&[&early, &late]);
     let accepted = p.json(&["live-accept", "--id", ID, "--variant", "1", "--page-url=/"]);
     assert_eq!(accepted["handled"], json!(true), "{accepted}");
     let source = std::fs::read_to_string(p.app("index.html")).unwrap();
-    assert!(source.contains("Hi") && source.contains("New line") && !source.contains("Ho"), "{source}");
+    assert!(source.contains("<h1>Hi</h1>") && source.contains("New line"), "{source}");
     let left: Value = serde_json::from_slice(&std::fs::read(&buffer).unwrap()).unwrap();
     assert_eq!(left["entries"], json!([late]), "{left}");
 }
@@ -2441,7 +2454,7 @@ fn a_completion_that_a_stopped_server_holds_is_written_once() {
         }), "{flag}: the server did not record it");
         assert_eq!(written(), 1, "{flag}");
         // The same command again, as the hint says.
-        assert_eq!(p.json(&args)["ok"], json!(true), "{flag}");
+        assert_eq!((&p.json(&args)["ok"], written()), (&json!(true), 1), "{flag}");
     }));
     for run in runs {
         run.join().unwrap();
