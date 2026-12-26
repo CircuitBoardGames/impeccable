@@ -103,14 +103,11 @@ fn serve_app() -> String {
 
 fn launch() -> Option<Browser> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Ok(exe) = discovery::find_browser(&env) else {
-        eprintln!("skip: no installed browser found");
-        return None;
-    };
+    let exe = discovery::find_browser_or_skip(&env)?;
     match Browser::launch(&exe, &[], false) {
         Ok(b) => Some(b),
         Err(e) => {
-            eprintln!("skip: could not launch browser: {}", e.message);
+            impeccable_browser::discovery::note_skipped_test(&format!("could not launch browser: {}", e.message));
             None
         }
     }

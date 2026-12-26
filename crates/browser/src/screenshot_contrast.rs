@@ -744,8 +744,10 @@ mod tests {
     #[test]
     fn a_shadow_frame_the_scroll_moves_is_put_back() {
         let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-        let Ok(exe) = crate::discovery::find_browser(&env) else { return };
-        let Ok(mut browser) = crate::cdp::Browser::launch(&exe, &[], false) else { return };
+        let Some(exe) = crate::discovery::find_browser_or_skip(&env) else { return };
+        let Ok(mut browser) = crate::cdp::Browser::launch(&exe, &[], false) else {
+            return crate::discovery::note_skipped_test("could not launch browser");
+        };
         let mut page = browser.new_page().unwrap();
         page.goto("about:blank", "load", std::time::Duration::from_secs(15)).unwrap();
         let setup = r#"(() => {

@@ -10,8 +10,7 @@ use std::{
 #[test]
 fn native_capture_distinguishes_paint_from_file_presence() {
     let env = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no browser installed");
+    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let image = png_io::encode_png(&raster::create_image(32, 32, [231, 60, 30, 255]), &[]).unwrap();

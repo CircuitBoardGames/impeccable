@@ -54,14 +54,13 @@ fn handle(mut stream: TcpStream) {
 #[test]
 fn strict_csp_inline_script_does_not_run_during_scan() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Ok(exe) = impeccable_browser::discovery::find_browser(&env) else {
-        eprintln!("skip: no installed browser found");
+    let Some(exe) = impeccable_browser::discovery::find_browser_or_skip(&env) else {
         return;
     };
     let mut browser = match impeccable_browser::cdp::Browser::launch(&exe, &[], false) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("skip: could not launch browser: {}", e.message);
+            impeccable_browser::discovery::note_skipped_test(&format!("could not launch browser: {}", e.message));
             return;
         }
     };

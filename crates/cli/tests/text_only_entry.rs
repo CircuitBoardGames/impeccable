@@ -134,8 +134,7 @@ impl Drop for Fixture {
 }
 
 fn browser_available() -> bool {
-    if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
-        eprintln!("skip: browser unavailable");
+    if impeccable_browser::discovery::find_browser_or_skip(&std::env::vars().collect()).is_none() {
         return false;
     }
     true

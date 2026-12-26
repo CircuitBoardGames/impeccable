@@ -6,15 +6,16 @@ machine-specific paths and timestamps normalized.
 
 - The goldens are **frozen JS behavior**: they were recorded from the Node
   scripts (`skill/scripts`, `cli/bin`) before those left the tree with the
-  launcher swap, plus the reviewed deltas in `DELTAS.md`. They are the
-  behavior contract the engine binary is held to.
+  launcher swap, and recorded again where a review accepted a change. They are
+  the behavior contract the engine binary is held to.
 - `record.mjs --bin` (with `$IMPECCABLE_BIN` or `--bin=/path`) writes goldens
-  from the binary, for new cases or a delta a review accepted. Plain
+  from the binary, for new cases or a change a review accepted. Plain
   `record.mjs` still targets the JS scripts and only works on a checkout that
   has them (history before the swap).
 - `run.mjs` replays the corpus against `$IMPECCABLE_BIN` (or `--js` for a
-  self-check on a pre-swap checkout) and diffs. Byte-equal is the bar;
-  `DELTAS.md` lists reviewed exceptions.
+  self-check on a pre-swap checkout) and diffs. Byte-equal is the bar, for
+  every case. `DELTAS.md` records why a golden changed; a case it names fails
+  on a difference like any other.
 - `tests/oracle.test.mjs` runs `run.mjs` under `bun run test` and skips when
   no binary is found (`IMPECCABLE_BIN` or `skill/scripts/bin/<os>-<arch>/`,
   filled by `bun run fetch:engine`).

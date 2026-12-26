@@ -46,12 +46,9 @@ fn handle(mut stream: TcpStream, body: &str) {
 
 fn browser() -> Option<Browser> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Ok(exe) = discovery::find_browser(&env) else {
-        eprintln!("skip: no installed browser found");
-        return None;
-    };
+    let exe = discovery::find_browser_or_skip(&env)?;
     Browser::launch(&exe, &[], false)
-        .map_err(|e| eprintln!("skip: could not launch browser: {}", e.message))
+        .map_err(|e| impeccable_browser::discovery::note_skipped_test(&format!("could not launch browser: {}", e.message)))
         .ok()
 }
 
@@ -197,8 +194,7 @@ app-shell { display: block; height: 100%; }
 #[test]
 fn a_shadow_root_scroll_frame_is_captured_by_scrolling_the_frame() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
+    if discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let port = serve(SHADOW_SHELL_PAGE);
@@ -243,8 +239,7 @@ app-shell { position: fixed; inset: 0; display: block; }
 #[test]
 fn a_fixed_shadow_shell_keeps_its_frame_and_drops_repeated_shadow_chrome() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
+    if discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let port = serve(FIXED_SHADOW_SHELL_PAGE);
@@ -303,8 +298,7 @@ html, body { margin: 0; height: 100%; overflow: hidden; }
 #[test]
 fn a_fixed_box_under_a_translated_ancestor_scrolls_with_the_page() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
+    if discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let port = serve(TRANSLATED_FIXED_PAGE);

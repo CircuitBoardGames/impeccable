@@ -85,3 +85,15 @@ export function selectCrates({ changed, packages, searchCrates }) {
   }
   return { whole, selected };
 }
+
+// The totals of a `cargo test` run, from its two streams. They come apart: in
+// one text, a line of stderr can break a result line of stdout. A test that did
+// not run says so on stderr (`note_skipped_test` in
+// crates/browser/src/discovery.rs), and Rust's runner counts it as passed.
+export function testTotals(stdout, stderr) {
+  const results = [...stdout.matchAll(/^test result: \w+\. (\d+) passed; (\d+) failed/gm)];
+  const sum = (group) => results.reduce((total, m) => total + Number(m[group]), 0);
+  const skipped = [...stderr.matchAll(/SKIPPED, not passed \(\d+ in this test binary\)/g)].length;
+  const failures = [...stdout.matchAll(/^test (\S+) \.\.\. FAILED$/gm)].map((m) => m[1]);
+  return { passed: sum(1) - skipped, failed: sum(2), skipped, failures };
+}

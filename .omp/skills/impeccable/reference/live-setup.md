@@ -2,7 +2,7 @@ One-time live-mode project setup. Loaded from [live.md](live.md) only when `impe
 
 ## Write the config
 
-Create the file at the `path` the boot reported (default `.impeccable/live/config.json`):
+Where the boot has a `liveConfigNote`, the config is a link that leads out of the project: change nothing in it, here or below, and tell the user. Otherwise create the file at the `path` the boot reported (default `.impeccable/live/config.json`):
 
 ```json
 {

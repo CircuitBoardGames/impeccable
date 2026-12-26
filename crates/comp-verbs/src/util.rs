@@ -192,8 +192,10 @@ mod tests {
 
     #[test]
     fn to_fixed_forwards_clamped_digit_count() {
-        for d in [101, 1100, 1101, usize::MAX] {
-            assert_eq!(to_fixed(0.1, d), to_fixed(0.1, 100));
+        // Written out, not computed with a count of 100: that goes through the same clamp (impeccable#68).
+        let to_100_places = format!("0.1000000000000000055511151231257827021181583404541015625{}", "0".repeat(45));
+        for d in [100, 101, 1100, 1101, usize::MAX] {
+            assert_eq!(to_fixed(0.1, d), to_100_places);
         }
     }
 }

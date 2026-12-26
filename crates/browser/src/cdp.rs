@@ -2502,11 +2502,11 @@ mod tests {
     }
 
     /// The installed browser for a page-level test, or `None` when there is
-    /// none (the test then passes without running).
+    /// none (the test then says that it was skipped).
     fn test_browser() -> Option<Browser> {
         let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-        let exe = crate::discovery::find_browser(&env).ok()?;
-        Browser::launch(&exe, &[], false).ok()
+        let exe = crate::discovery::find_browser_or_skip(&env)?;
+        Browser::launch(&exe, &[], false).map_err(|e| crate::discovery::note_skipped_test(&format!("could not launch browser: {}", e.message))).ok()
     }
 
     /// A worker the page spawns while a command is in flight is held by

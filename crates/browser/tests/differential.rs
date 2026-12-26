@@ -208,39 +208,35 @@ fn compare(label: &str, js: &Run, rs: &Run, report: &mut Vec<String>) -> bool {
 #[test]
 fn url_engine_matches_js() {
     let Some(repo) = public_repo() else {
-        eprintln!("skip: public repo not found (set IMPECCABLE_PUBLIC_REPO)");
+        impeccable_browser::discovery::note_skipped_test("public repo not found (set IMPECCABLE_PUBLIC_REPO)");
         return;
     };
     let Some(node) = find_on_path("node") else {
-        eprintln!("skip: node not on PATH");
+        impeccable_browser::discovery::note_skipped_test("node not on PATH");
         return;
     };
     if !repo.join("cli/engine/detect-antipatterns.mjs").exists() {
         // The public repo's `rust-swap` branch replaced the JS engine with a
         // shim over this binary; there is nothing to diff against.
-        eprintln!(
-            "skip: JS engine not present in {} (cli/engine missing)",
-            repo.display()
-        );
+        impeccable_browser::discovery::note_skipped_test(&format!("JS engine not present in {} (cli/engine missing)", repo.display()));
         return;
     }
     if !repo.join("node_modules/puppeteer").exists() {
-        eprintln!("skip: puppeteer not installed in {}", repo.display());
+        impeccable_browser::discovery::note_skipped_test(&format!("puppeteer not installed in {}", repo.display()));
         return;
     }
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Ok(browser) = impeccable_browser::discovery::find_browser(&env) else {
-        eprintln!("skip: no installed browser found");
+    let Some(browser) = impeccable_browser::discovery::find_browser_or_skip(&env) else {
         return;
     };
     let bin = std::env::var("IMPECCABLE_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| workspace_root().join("target/debug/impeccable"));
     if !bin.exists() {
-        eprintln!(
-            "skip: {} missing (cargo build -p impeccable, or set IMPECCABLE_BIN)",
+        impeccable_browser::discovery::note_skipped_test(&format!(
+            "{} missing (cargo build -p impeccable, or set IMPECCABLE_BIN)",
             bin.display()
-        );
+        ));
         return;
     }
     let fixtures = repo.join("tests/fixtures/antipatterns");

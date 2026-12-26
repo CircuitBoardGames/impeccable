@@ -53,7 +53,7 @@
     .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
     .flag-pseudo-suffix::after { content: " and a long generated suffix that runs past the box"; }
     .icon-link { display: block; width: 30px; height: 30px; overflow: hidden; font-size: 24px; line-height: 24px; white-space: nowrap; color: #036; }
-    .icon-link::before { content: "\2605"; display: block; width: 30px; height: 30px; margin-bottom: 4px; line-height: 30px; text-align: center; }
+    .icon-link::before { content: "\2605"; display: block; width: 30px; height: 30px; margin-bottom: 4px; line-height: 30px; text-align: center; } .icon-link.pass-icon-label-below-clip::before { margin-bottom: 12px; /* clear of the clip in any font, see impeccable#176 */ }
 .icon-link.crosses::before { height: 20px; margin-bottom: 0; line-height: 20px; }
     /* A filled button whose content box is 13 letters wide with 2 letters
        of padding a side, its label set in 12px monospace on one line. The

@@ -70,10 +70,7 @@ fn handle(mut stream: TcpStream) {
 
 fn scan(fixture: &str) -> Option<Vec<Finding>> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
-        return None;
-    }
+    impeccable_browser::discovery::find_browser_or_skip(&env)?;
     let engine = BrowserEngine::new(env);
     let port = serve();
     let url = format!("http://127.0.0.1:{port}/{fixture}");

@@ -26,7 +26,7 @@ Resolve one stable target, run two independent assessments, synthesize a design 
    .pi/skills/impeccable/scripts/impeccable critique-storage slug "<resolved-path-or-url>"
    ```
    Every later command also accepts the resolved target directly and derives the same slug internally; never hand-write a slug. If this exits non-zero, skip persistence and trend for this run, but continue the critique.
-3. **Read `.impeccable/critique/ignore.md`** if it exists. Drop matching findings silently; it is the only prior-run input critique consumes.
+3. **Read the ignore list** with `.pi/skills/impeccable/scripts/impeccable critique-storage ignore`, not by opening the file. Exit 2 means there is none; exit 1 with `CRITIQUE_IS_A_LINK` means it was not read: tell the user what it says and go on. If it answers with its usage line, the engine is older than this text: open `.impeccable/critique/ignore.md` yourself, unless it or a folder on the way is a symbolic link. Drop matching findings silently; it is the only prior-run input critique consumes.
 
 ### Assessment Orchestration
 
@@ -210,7 +210,7 @@ Skip this step if the Setup slug was null (vague or root-level target).
    IMPECCABLE_CRITIQUE_META='{"target":"<user phrasing>","total_score":<n>,"max_score":<n>,"na_heuristics":"<comma-separated numbers, or empty>","p0_count":<n>,"p1_count":<n>}' \
      .pi/skills/impeccable/scripts/impeccable critique-storage write "<resolved target>" <body-file>
    ```
-   `max_score` is the applicable maximum from the heuristic table (40 when every heuristic applied), so a later run can tell a renormalized total from a full one. For a local file target, the helper also records an exact content fingerprint so polish can distinguish the assessed bytes from later edits without relying on Git state or timestamps. The helper prints the absolute path it wrote. Leave that file on disk. Polish closes it; this run does not.
+   `max_score` is the applicable maximum from the heuristic table (40 when every heuristic applied), so a later run can tell a renormalized total from a full one. For a local file target, the helper also records an exact content fingerprint so polish can distinguish the assessed bytes from later edits without relying on Git state or timestamps. The helper prints the absolute path it wrote. If it exits 1 with `CRITIQUE_IS_A_LINK`, nothing was written: tell the user what it says, write the snapshot nowhere else, and skip steps 4 and 5. Leave a written file on disk. Polish closes it; this run does not.
 
 3. **Delete the temp body file** after the write attempt completes, whether the write succeeded or failed. If deletion fails, mention `temp-file cleanup failed: <reason>` briefly in the final output, but do not block the critique.
 
@@ -218,7 +218,7 @@ Skip this step if the Setup slug was null (vague or root-level target).
    ```bash
    .pi/skills/impeccable/scripts/impeccable critique-storage trend "<resolved target>" 5
    ```
-   This returns a JSON array of the last 5 frontmatter entries (including the one you just wrote).
+   This returns a JSON array of the last 5 frontmatter entries (including the one you just wrote). If it exits 1 with `CRITIQUE_IS_A_LINK`, tell the user what it says and leave out the trend line below.
 
 5. **Append a single line to the user-visible output**, after the report and before the questions:
 

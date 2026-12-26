@@ -20,8 +20,9 @@ the JS goldens; read this before touching a crate.
 1. Port the behavior, including bugs. Mark a knowingly-odd port with a
    `// JS-PARITY:` comment naming the JS function and what it does. Never
    change a threshold, message string, or ordering while porting.
-2. Improvements go through `tests/oracle/DELTAS.md` in the public repo, one
-   line per case id, after review. Until then the golden wins.
+2. The golden wins. An improvement records its goldens again, after review,
+   and says why in `tests/oracle/DELTAS.md`; an entry there excuses no
+   difference from the golden.
 3. JS number and string semantics live in `impeccable_core::js`
    (`number_to_string`, `to_fixed`, `parse_float`, `parse_int`, `trim`,
    `to_lower_case`). Use them everywhere output text is produced; never
