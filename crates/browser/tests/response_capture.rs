@@ -11,15 +11,14 @@ mod http;
 
 fn launch(exe: &std::path::Path) -> Option<Browser> {
     Browser::launch(exe, &[], false)
-        .map_err(|e| eprintln!("skip: could not launch browser: {}", e.message))
+        .map_err(|e| impeccable_browser::discovery::note_skipped_test(&format!("could not launch browser: {}", e.message)))
         .ok()
 }
 
 #[test]
 fn response_capture_reads_original_bytes_and_preserves_repeated_url_ambiguity() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Ok(exe) = discovery::find_browser(&env) else {
-        eprintln!("skip: no browser");
+    let Some(exe) = discovery::find_browser_or_skip(&env) else {
         return;
     };
     let hits = Arc::new(AtomicUsize::new(0));
@@ -110,7 +109,7 @@ fn response_capture_reads_original_bytes_and_preserves_repeated_url_ambiguity() 
 #[test]
 fn large_utf8_document_retains_exact_bytes_without_refetch() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Ok(exe) = discovery::find_browser(&env) else { return; };
+    let Some(exe) = discovery::find_browser_or_skip(&env) else { return; };
     // One non-Latin-1 character makes Blink retain a two-byte string. The
     // inspector buffer must accommodate it even though the UTF-8 body is <16MiB.
     let body = format!("<!doctype html><meta charset=utf-8><title>€</title><!--{}-->", "a".repeat(9 * 1024 * 1024)).into_bytes();
@@ -140,7 +139,7 @@ fn large_utf8_document_retains_exact_bytes_without_refetch() {
 #[test]
 fn decoded_text_bodies_match_only_their_served_bytes() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Ok(exe) = discovery::find_browser(&env) else { return; };
+    let Some(exe) = discovery::find_browser_or_skip(&env) else { return; };
     // Blink reports these as text: the BOM dropped, the Latin-1 byte as U+FFFD.
     let html = b"\xEF\xBB\xBF<!doctype html><link rel=stylesheet href=a.css><p>x</p>".to_vec();
     let css = b"/* caf\xE9 */\r\np{color:red}".to_vec();

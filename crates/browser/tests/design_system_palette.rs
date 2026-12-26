@@ -77,8 +77,7 @@ fn rules(bin: &Path, dir: &Path, file: &str) -> Vec<String> {
 #[test]
 fn ai_palette_respects_a_documented_oklch_palette() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
+    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let bin = std::env::var("IMPECCABLE_BIN")

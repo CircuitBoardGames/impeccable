@@ -156,8 +156,7 @@ fn handle(mut stream: TcpStream, script: &str) {
 
 fn browser() -> Option<Browser> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Ok(exe) = discovery::find_browser(&env) else {
-        eprintln!("skip: no installed browser found");
+    let Some(exe) = discovery::find_browser_or_skip(&env) else {
         return None;
     };
     // A browser that is installed but will not start is a failure, not a skip.
@@ -221,8 +220,7 @@ fn page_replaced_builtins_do_not_change_the_capture() {
 #[test]
 fn page_replaced_builtins_do_not_change_the_scan() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
+    if discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let legacy = serve(LEGACY);

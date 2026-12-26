@@ -20,8 +20,7 @@ const FIXTURE: &str = "cramped-padding-shell.html";
 
 fn engine() -> Option<BrowserEngine> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
+    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
         return None;
     }
     Some(BrowserEngine::new(env))

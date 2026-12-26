@@ -58,8 +58,7 @@ fn handle(mut stream: TcpStream) {
 
 fn scan(page: &str) -> Option<Vec<impeccable_core::findings::Finding>> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
+    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
         return None;
     }
     let engine = BrowserEngine::new(env);

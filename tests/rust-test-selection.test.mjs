@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { KNOWN_READERS, searchTerms, selectCrates } from '../scripts/lib/rust-test-selection.mjs';
+import { countSkipped, KNOWN_READERS, searchTerms, selectCrates } from '../scripts/lib/rust-test-selection.mjs';
 
 // A small workspace shaped like the real one: core at the bottom, html on
 // core, cli on html, and a dev-dependency edge from tool to core.
@@ -91,6 +91,15 @@ describe('rust-test-selection', () => {
       }
     });
     for (const row of KNOWN_READERS) for (const name of row.crates) assert.ok(real.includes(name), name);
+  });
+
+  it('counts the tests that say they did not run', () => {
+    const line = (n) => `SKIPPED, not passed (${n} in this test binary): some_test: no browser`;
+    assert.equal(countSkipped('test a ... ok\ntest result: ok. 1 passed; 0 failed'), 0);
+    // stderr can land inside a line of stdout.
+    assert.equal(countSkipped(`${line(1)}\ntest a ... ${line(2)}\nok\n${line(1)}\n`), 3);
+    // The words are the Rust helper's.
+    assert.ok(readFileSync('crates/browser/src/discovery.rs', 'utf8').includes('SKIPPED, not passed ({nth} in this test binary)'));
   });
 
   it('builds terms for the file and its directories', () => {

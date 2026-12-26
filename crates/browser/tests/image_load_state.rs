@@ -38,12 +38,11 @@ type State = (Option<[f64; 2]>, Option<bool>, Option<String>);
 
 fn browser() -> Option<Browser> {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Ok(exe) = discovery::find_browser(&env) else {
-        eprintln!("skip: no installed browser found");
+    let Some(exe) = discovery::find_browser_or_skip(&env) else {
         return None;
     };
     Browser::launch(&exe, &[], false)
-        .map_err(|e| eprintln!("skip: could not launch browser: {}", e.message))
+        .map_err(|e| impeccable_browser::discovery::note_skipped_test(&format!("could not launch browser: {}", e.message)))
         .ok()
 }
 

@@ -229,8 +229,7 @@ fn url_engine_matches_js() {
         return;
     }
     let env: HashMap<String, String> = std::env::vars().collect();
-    let Ok(browser) = impeccable_browser::discovery::find_browser(&env) else {
-        eprintln!("skip: no installed browser found");
+    let Some(browser) = impeccable_browser::discovery::find_browser_or_skip(&env) else {
         return;
     };
     let bin = std::env::var("IMPECCABLE_BIN")

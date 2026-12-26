@@ -272,8 +272,7 @@ fn native_browser_capture_is_bound_to_frozen_entry_spec_and_asset() {
     use impeccable_comp::{png_io, raster};
     use std::sync::Arc;
     let env = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser(&env).is_err() {
-        eprintln!("skip: browser unavailable");
+    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let f = Fixture::new();
@@ -307,8 +306,7 @@ fn native_capture_binds_bom_entry_to_its_frozen_bytes() {
     use impeccable::asset_capture::CdpAssetRenderer;
     use impeccable_comp::{png_io, raster};
     use std::sync::Arc;
-    if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
-        eprintln!("skip: browser unavailable");
+    if impeccable_browser::discovery::find_browser_or_skip(&std::env::vars().collect()).is_none() {
         return;
     }
     let f = Fixture::new();
@@ -333,8 +331,7 @@ fn batch_uses_one_document_and_rejects_mixed_inputs() {
     use impeccable_comp_verbs::asset_capture::{AssetCaptureRequest, AssetRenderer, CaptureBox};
     use std::sync::Arc;
     let env = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser(&env).is_err() {
-        eprintln!("skip: browser unavailable");
+    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let f = Fixture::new();
@@ -437,7 +434,7 @@ fn viewport_capture_does_not_switch_responsive_picture_sources() {
     use impeccable::asset_capture::CdpAssetRenderer;
     use impeccable_comp::{png_io, raster};
     use std::sync::Arc;
-    if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
+    if impeccable_browser::discovery::find_browser_or_skip(&std::env::vars().collect()).is_none() {
         return;
     }
     let f = Fixture::new();

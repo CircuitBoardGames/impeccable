@@ -51,6 +51,25 @@ pub fn find_browser(env: &HashMap<String, String>) -> Result<PathBuf, String> {
     Err(NOT_FOUND_MESSAGE.to_string())
 }
 
+/// [`find_browser`] for a test that cannot run without one: `None` when there is none, and the run says so ([`note_skipped_test`]).
+#[doc(hidden)]
+pub fn find_browser_or_skip(env: &HashMap<String, String>) -> Option<PathBuf> {
+    find_browser(env).map_err(|e| note_skipped_test(e.lines().next().unwrap_or_default())).ok()
+}
+
+/// Say that the calling test did not run. Rust's test runner has no skip, so the test counts as passed; and it keeps back what a passed
+/// test prints with `eprintln!`, so this writes to stderr itself. The lines of one test binary are numbered, and
+/// `scripts/test-rust-changed.mjs` adds them up (impeccable#173).
+#[doc(hidden)]
+pub fn note_skipped_test(why: &str) {
+    use std::io::Write;
+    static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nth = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let thread = std::thread::current();
+    let line = format!("SKIPPED, not passed ({nth} in this test binary): {}: {why}\n", thread.name().unwrap_or("a test"));
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
 fn is_executable_file(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(m) => m.is_file(),

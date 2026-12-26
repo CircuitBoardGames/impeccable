@@ -64,8 +64,7 @@ fn handle(mut stream: TcpStream) {
 #[test]
 fn fixture_flags_crowded_headings_and_passes_the_misread_shapes() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
+    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let engine = BrowserEngine::new(env);

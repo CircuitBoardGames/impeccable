@@ -91,8 +91,7 @@ fn native_inventory_excludes_private_and_package_trees() {
 }
 #[test]
 fn entry_renderer_returns_fresh_hero_and_responsive_pixels_with_live_input_guard() {
-    if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
-        eprintln!("skip: browser unavailable");
+    if impeccable_browser::discovery::find_browser_or_skip(&std::env::vars().collect()).is_none() {
         return;
     }
     let f = Fixture::new();
@@ -124,8 +123,7 @@ fn entry_renderer_returns_fresh_hero_and_responsive_pixels_with_live_input_guard
 }
 
 fn browser_available() -> bool {
-    if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
-        eprintln!("skip: browser unavailable");
+    if impeccable_browser::discovery::find_browser_or_skip(&std::env::vars().collect()).is_none() {
         return false;
     }
     true
@@ -317,8 +315,7 @@ fn host_capture_service_refuses_a_raster_page_that_shows_the_comp() {
 
 #[test]
 fn host_capture_service_keeps_one_receipt_per_raster_region() {
-    if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
-        eprintln!("skip: browser unavailable");
+    if impeccable_browser::discovery::find_browser_or_skip(&std::env::vars().collect()).is_none() {
         return;
     }
     let f = Fixture::new();

@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { selectCrates } from './lib/rust-test-selection.mjs';
+import { countSkipped, selectCrates } from './lib/rust-test-selection.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -113,7 +113,10 @@ child.on('close', (code, signal) => {
   const failures = [...output.matchAll(/^test (\S+) \.\.\. FAILED$/gm)].map((m) => m[1]);
   const secs = Math.round((Date.now() - started) / 1000);
   const status = code === 0 ? 'ok' : `FAILED (exit ${code ?? signal})`;
-  console.log(`${status}: ${passed} passed, ${failed} failed in ${secs}s`);
+  // Rust's runner counts a test that gave up for want of a browser as passed.
+  const skipped = countSkipped(output);
+  console.log(`${status}: ${passed - skipped} passed, ${failed} failed, ${skipped} skipped in ${secs}s`);
+  if (skipped) console.log('  the skipped tests found no browser that starts; `SKIPPED` in the log names each');
   for (const name of failures) console.log(`  FAILED ${name}`);
   if (code !== 0 && !failures.length) console.log(`  see the log for the error: ${logPath}`);
   // exitCode rather than exit(): the log stream may still be flushing.

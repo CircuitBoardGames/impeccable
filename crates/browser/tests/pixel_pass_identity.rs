@@ -38,8 +38,7 @@ fn handle(mut stream: TcpStream, body: &str) {
 #[test]
 fn a_repeated_id_does_not_send_the_pixel_pass_to_a_collapsed_copy() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
+    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -110,8 +109,7 @@ const RTL_VECTOR_PAGE: &str = r##"<!DOCTYPE html>
 #[test]
 fn a_right_to_left_page_reads_pixels_where_the_text_paints() {
     let env: HashMap<String, String> = std::env::vars().collect();
-    if impeccable_browser::discovery::find_browser(&env).is_err() {
-        eprintln!("skip: no installed browser found");
+    if impeccable_browser::discovery::find_browser_or_skip(&env).is_none() {
         return;
     }
     let port = serve(RTL_VECTOR_PAGE.to_string());

@@ -85,3 +85,10 @@ export function selectCrates({ changed, packages, searchCrates }) {
   }
   return { whole, selected };
 }
+
+// How many tests said that they did not run: `note_skipped_test` in
+// crates/browser/src/discovery.rs writes the line. Not anchored, as stderr can
+// land inside a line of stdout.
+export function countSkipped(output) {
+  return [...output.matchAll(/SKIPPED, not passed \(\d+ in this test binary\)/g)].length;
+}

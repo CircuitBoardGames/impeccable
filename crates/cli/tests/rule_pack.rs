@@ -159,7 +159,7 @@ fn cli_html_falls_back_to_source_hook_without_static_hook() {
 
 #[test]
 fn cli_url_runs_browser_hook() {
-    if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
+    if impeccable_browser::discovery::find_browser_or_skip(&std::env::vars().collect()).is_none() {
         return;
     }
     let engine = impeccable_browser::BrowserEngine::from_process_env();

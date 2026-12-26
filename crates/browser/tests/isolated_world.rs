@@ -4,14 +4,13 @@ use std::time::Duration;
 #[test]
 fn isolated_world_keeps_page_prototypes_and_globals_separate_and_rejects_navigation() {
     let env = std::env::vars().collect();
-    let Ok(exe) = discovery::find_browser(&env) else {
-        eprintln!("skip: no browser");
+    let Some(exe) = discovery::find_browser_or_skip(&env) else {
         return;
     };
     let mut browser = match Browser::launch(&exe, &[], false) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("skip: could not launch browser: {}", e.message);
+            impeccable_browser::discovery::note_skipped_test(&format!("could not launch browser: {}", e.message));
             return;
         }
     };
