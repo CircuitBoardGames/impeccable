@@ -1165,6 +1165,38 @@ describe('new-work-e2e: serve-question decision page', () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+
+  for (const [what, button] of [['a pick', 'button.choose'], ['a re-roll', '.reroll-btn']]) {
+    it(`(j) ${what} that the live server cannot write fails loudly instead of confirming (impeccable#133)`, async () => {
+      const cwd = makeWorkspace();
+      const key = 'unwritten';
+      const payload = {
+        title: 'Choose the visual world',
+        options: [{ id: 'assigned', label: 'First Hand', kicker: 'THE ROLL' }],
+        reroll: true, steer: true,
+      };
+      const { url } = await startDaemon(cwd, payload, key);
+      const context = await browser.newContext();
+      try {
+        const page = await context.newPage();
+        await page.goto(url, { waitUntil: 'load' });
+        await page.waitForSelector(button);
+        // A folder where the answer file goes: the server answers, and cannot record.
+        mkdirSync(path.join(cwd, '.impeccable/questions', `${key}.answer.json`), { recursive: true });
+        const answered = page.waitForResponse((r) => r.url().includes('/answer'));
+        await page.click(button);
+        assert.equal((await answered).status(), 500, 'the server is there and says it did not record');
+        await page.waitForSelector('.done', { timeout: 15000 });
+        const text = await page.$eval('.done', (el) => el.textContent);
+        assert.match(text, /before this choice could land/);
+        assert.doesNotMatch(text, /Choice recorded/);
+      } finally {
+        await context.close();
+        await stopDaemon(cwd, key);
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+  }
 });
 
 // --------------------------------------------------------------------------
