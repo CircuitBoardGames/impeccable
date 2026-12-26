@@ -556,12 +556,19 @@ fn original_block_has_exact_manual_text(block: &str, text: &str) -> bool {
     manual_edit_text_segments(block).contains(&needle)
 }
 
-/// Whether the edit was in the element when it was wrapped: the original in the wrapper has its new text, and its old text no more. The
-/// JS dropped an edit if either is there. One whose old text is there was staged after the wrap and is in no variant either, so it was
-/// lost (impeccable#139); its new text can stand there too, in another place.
+/// Whether the edit was in the element when it was wrapped: the original in the wrapper has its new text. The JS dropped an edit if its
+/// old text is there, too. That is one staged after the wrap, which is in no variant either, so it was lost (impeccable#139).
+///
+/// The lines that fit the edit's own element decide, as the same text can stand elsewhere in the block. Where none does, as with a tag
+/// over more lines than one, the whole block does.
 fn manual_edit_is_in_block(op: &Value, block: &str) -> bool {
-    let has = |field: &str| op.get(field).and_then(Value::as_str).is_some_and(|text| original_block_has_exact_manual_text(block, text));
-    has("newText") && !has("originalText")
+    let Some(new_text) = op.get("newText").and_then(Value::as_str) else { return false };
+    let has_text = |line: &&str| manual_edit_text_segments(line).iter().any(|text| !text.contains('<'));
+    let own: Vec<&str> = block.split('\n').filter(has_text).filter(|line| crate::live_wrap::line_matches_manual_edit_locator(line, op)).collect();
+    if own.is_empty() {
+        return original_block_has_exact_manual_text(block, new_text);
+    }
+    own.iter().any(|line| original_block_has_exact_manual_text(line, new_text))
 }
 
 /// JS: scrubManualEditsAgainstOriginalBlock(originalBlockText, cwd, pageUrl)

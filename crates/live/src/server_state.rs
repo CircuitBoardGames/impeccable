@@ -1561,6 +1561,10 @@ fn prepare_generate_event_for_lease(shared: &Shared, seq: i64, event: &mut Map<S
         };
     }
     let mut st = lock(shared);
+    // Answered or discarded meanwhile: to journal it would open the session again.
+    if !st.pending_events.iter().any(|e| e.seq == seq) {
+        return;
+    }
     match &result {
         PreflightOutcome::Skipped => {}
         PreflightOutcome::Ok {

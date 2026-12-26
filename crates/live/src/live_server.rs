@@ -223,16 +223,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             io.err("[impeccable] .impeccable/live/manual-edit-apply-transaction.json was not written with this machine's key: nothing is restored from it. See unreadApply in live-status.\n");
         }
         let undone = manual_apply::rollback_transaction_at_start(&mut st);
-        if let Some((place, files)) = undone.as_ref().and_then(|u| Some((u["beforeRollbackIn"].as_str()?, u["changedFiles"].as_array()?))) {
-            let files: Vec<&str> = files.iter().filter_map(Value::as_str).collect();
-            let files = crate::instructions::one_line(&files.join(", "));
-            io.err(&format!("[impeccable] an apply of copy edits was cut short, and this start undoes it. What was in {files} until now, half of the apply or a change of yours since, is kept in {place}.\n"));
-        }
-        if let Some(files) = undone.as_ref().and_then(|u| u["writtenAgain"].as_array()) {
-            let files: Vec<&str> = files.iter().filter_map(Value::as_str).collect();
-            let files = crate::instructions::one_line(&files.join(", "));
-            io.err(&format!("[impeccable] an apply of copy edits was cut short, and this start undoes it. Not there any more, and written again: {files}.\n"));
-        }
+        undone.iter().flat_map(manual_apply::kept_lines).for_each(|line| io.err(&line));
         let kept = undone.as_ref().and_then(|u| u.get("keptIn")).and_then(Value::as_str);
         let failures = undone.as_ref().and_then(|u| u["rollbackFailures"].as_array()).is_some_and(|f| !f.is_empty());
         if failures {

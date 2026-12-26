@@ -676,7 +676,7 @@ fn apply_buffered_manual_edit_to_lines(
 }
 
 /// JS: lineMatchesManualEditLocator(line, op)
-fn line_matches_manual_edit_locator(line: &str, op: &Value) -> bool {
+pub(crate) fn line_matches_manual_edit_locator(line: &str, op: &Value) -> bool {
     if let Some(tag) = op.get("tag").filter(|v| truthy(v)) {
         let tag = crate::accept_css::js_string(tag);
         let re = regex::Regex::new(&format!(

@@ -1237,7 +1237,7 @@ fn about_to_change(files: &[Value], cwd: &str) -> AboutToChange {
             // One that was not there is deleted; one whose old text is not known is left alone.
             Ok(now) if !was_there || before.as_ref().is_some_and(|before| *before != now) => found.keep.push((rel, now)),
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => found.gone.extend((was_there && before.is_some()).then_some(rel)),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => found.gone.extend((was_there && before.is_some()).then_some(rel)),
             // To write over one that was there reads it first, and fails.
             Err(e) => found.unread.extend((!was_there).then(|| (rel, e.to_string()))),
         }
@@ -2192,6 +2192,9 @@ pub fn rollback_transaction(
     // It is still in its place where the start could not undo it nor move it. The user's click must not do what the start did not.
     let of_before = transaction.is_some() && transaction.as_ref().map(|t| &t["id"]) == st.transaction_of_before.as_ref();
     let (result, activity) = rollback_manual_apply_transaction(&cwd, &env, page_url, reason, of_before);
+    if let Some(undone) = result.as_ref().filter(|_| of_before && reason != AT_START) {
+        kept_lines(undone).iter().for_each(|line| st.log_err(line));
+    }
     if let Some(a) = activity {
         if let Some(t) = &transaction {
             snapshots_from_before(st, t);
@@ -2234,10 +2237,25 @@ pub fn apply_in_flight(st: &crate::server_state::ServerState, page_url: &str) ->
     }
 }
 
+const AT_START: &str = "manual_edit_server_start_recovered_abandoned_transaction";
+
+/// What the log says of the user's files when an apply of an earlier server is undone.
+pub fn kept_lines(undone: &Value) -> Vec<String> {
+    let names = |field: &str| undone[field].as_array().map(|f| crate::instructions::one_line(&f.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")));
+    let mut lines = Vec::new();
+    if let (Some(place), Some(files)) = (undone["beforeRollbackIn"].as_str(), names("changedFiles")) {
+        lines.push(format!("[impeccable] an apply of copy edits was cut short, and is undone now. What was in {files} until now, half of the apply or a change of yours since, is kept in {place}.\n"));
+    }
+    if let Some(files) = names("writtenAgain") {
+        lines.push(format!("[impeccable] an apply of copy edits was cut short, and is undone now. Not there any more, and written again: {files}.\n"));
+    }
+    lines
+}
+
 /// The rollback of an apply that an earlier server did not end.
 pub fn rollback_transaction_at_start(st: &mut crate::server_state::ServerState) -> Option<Value> {
     st.transaction_of_before = read_manual_apply_transaction(&st.cwd, &st.env).map(|t| t["id"].clone());
-    rollback_transaction(st, None, "manual_edit_server_start_recovered_abandoned_transaction")
+    rollback_transaction(st, None, AT_START)
 }
 
 /// `Date.now()`-stamped id helper re-export for the routes.

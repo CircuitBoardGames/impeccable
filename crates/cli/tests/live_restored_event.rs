@@ -1958,7 +1958,7 @@ fn a_session_restored_after_a_restart_keeps_one_wrapper() {
 #[test]
 fn an_accept_keeps_the_copy_edit_staged_after_the_wrap() {
     let p = Project::html("staged-late");
-    put(&p.app("index.html"), "<html>\n<body>\n<div id=\"hero\">\n<h1>Hi</h1>\n<p>Old line</p>\n<a>Ho</a>\n</div>\n</body>\n</html>\n");
+    put(&p.app("index.html"), "<html>\n<body>\n<div id=\"hero\">\n<h1>Hi</h1>\n<p>Old line</p>\n<a>Ho</a>\n<b>Old line</b>\n</div>\n</body>\n</html>\n");
     let buffer = p.app(".impeccable/live/pending-manual-edits.json");
     let edit = |id: &str, tag: &str, from: &str, to: &str| json!({ "id": id, "pageUrl": "/", "ops": [{ "ref": tag, "tag": tag, "originalText": from, "newText": to }] });
     let (early, late) = (edit("early", "p", "Old line", "New line"), edit("late", "h1", "Hi", "Ho"));
@@ -1967,10 +1967,11 @@ fn an_accept_keeps_the_copy_edit_staged_after_the_wrap() {
     let out = p.run(&["live-wrap", "--id", ID, "--count", "1", "--element-id=hero", "--page-url=/"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let wrapped = std::fs::read_to_string(p.app("index.html")).unwrap();
-    assert!(wrapped.contains("New line") && !wrapped.contains("Old line"), "control: the wrapper has the early edit: {wrapped}");
-    // The variant is made of what the wrapper holds. The new text of the late edit stands in the link already: that is not the edit.
+    assert!(wrapped.contains("<p>New line</p>") && !wrapped.contains("<p>Old line</p>"), "control: the wrapper has the early edit: {wrapped}");
+    // The variant is made of what the wrapper holds. The new text of the late edit stands in the link already, and the old text
+    // of the early one still stands in the <b>: neither is the edit.
     let marker = wrapped.lines().find(|l| l.contains("insert below this line")).unwrap();
-    let variant = "<div data-impeccable-variant=\"1\">\n<div id=\"hero\">\n<h1>Hi</h1>\n<p>New line</p>\n<a>Ho</a>\n</div>\n</div>";
+    let variant = "<div data-impeccable-variant=\"1\">\n<div id=\"hero\">\n<h1>Hi</h1>\n<p>New line</p>\n<a>Ho</a>\n<b>Old line</b>\n</div>\n</div>";
     put(&p.app("index.html"), &wrapped.replace(marker, &format!("{marker}\n{variant}")));
     stage(&[&early, &late]);
     let accepted = p.json(&["live-accept", "--id", ID, "--variant", "1", "--page-url=/"]);

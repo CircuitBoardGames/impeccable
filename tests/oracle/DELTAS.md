@@ -7407,4 +7407,4 @@ impeccable#169. `run.mjs` reads this file no longer, so no entry lets a case dif
 
 impeccable#139.
 
-- `live-accept-scrubs-buffer-for-page`: `e4` is new and stays staged. Its old text is in the original that the wrapper holds, so it was staged after the wrap and is in no variant. `e1` has the new text there and not the old one, so it was staged before, and still goes. `e2` (not in the element) and `e3` (another page) stay as before.
+- `live-accept-scrubs-buffer-for-page`: `e4` is new and stays staged. The `h1` in the original that the wrapper holds does not have its new text, so it was staged after the wrap and is in no variant. That of `e1` is there, so it was staged before, and still goes. `e2` (not in the element) and `e3` (another page) stay as before.
