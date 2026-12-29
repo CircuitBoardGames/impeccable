@@ -685,8 +685,9 @@ fn an_element_shot_keeps_a_fixed_backdrop_under_the_element() {
 /// and slides its column back over about 330ms). Chromium dispatches that
 /// 1x1 resize on some pages and not on a minimal one, but the capture's
 /// closing resize reaches every page: this one folds its column at any
-/// resize and slides it back over 400ms, so the probe right after the
-/// capture sees the column moving and then settling where it was. Its
+/// resize and slides it back over 1.2s, so the probe right after the
+/// capture sees the column moving and then settling where it was (at 400ms
+/// a slow machine's capture outlasted it, and nothing seemed to move). Its
 /// section bar under a header that scrolls away sticks from the second tile
 /// on, and a second bar further down sticks only on a later tile; the
 /// stitched image shows each once, where it sits.
@@ -694,7 +695,7 @@ const RELAYOUT_PAGE: &str = r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><title>Relayout</title>
 <style>
   body { margin: 0; background: #ffffff; }
-  .main { margin-left: 400px; transition: margin-left 0.4s linear; }
+  .main { margin-left: 400px; transition: margin-left 1.2s linear; }
   .folded .main { margin-left: 0; transition: none; }
   .block { width: 300px; height: 300px; background: #0a7d3b; }
   .row { height: 200px; background: #e8e8e8; margin-top: 20px; }
