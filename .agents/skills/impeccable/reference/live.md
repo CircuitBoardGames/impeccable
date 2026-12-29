@@ -290,6 +290,8 @@ Event: `{id, variantId, _acceptResult, _completionAck}`. The poll script already
 
 Then run `impeccable live-complete --id SESSION_ID` and verify `phase: "completed"` before polling again. The command is a gate, not a formality: it refuses with `error: "source_dirty"` plus findings while any live-mode leftover remains; fix and rerun (`--force` only for false positives).
 
+`error: "server_silent"` (exit 1) is no refusal: the live server did not answer in 15 seconds, or the connection broke, so it is unknown whether it recorded this. The command wrote nothing. Let the server go on, or end its process if it is still there, then run the same command again; a second run does no harm.
+
 ## Handle `discard`
 
 Event: `{id, _acceptResult, _completionAck}`. The poll script already restored the original and acknowledged `discarded`. Nothing to do unless `_completionAck.ok !== true`; then `impeccable live-complete --id EVENT_ID --discarded` and poll again. `_acceptResult.handled: false` with `mode: "fallback"`: the session lived in a generated file; remove your temporary wrapper, then run `live-complete` as above. Any other `handled: false`: the original was NOT restored, `error` says why. Do what `_instructions` says, and run `live-complete` only once no marker of the session is left in the source.

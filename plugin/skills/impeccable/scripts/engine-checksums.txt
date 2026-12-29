@@ -2,6 +2,7 @@
 # The launchers, the npm shim, `impeccable install` and scripts/fetch-engine.mjs verify
 # every engine download against this file. Written by
 # `node scripts/check-engine-release.mjs --record` after each engine release.
+# fork engine: engine-v0.1.20-hub1 built from 5b37e1ac9433a6578ee62245eae073b619ff1417
 0.1.20 impeccable-darwin-arm64 41560a473d1d7a26397a432be0d91903b7d6ff384b205297c6f6806091152c9b
 0.1.20 impeccable-darwin-x64 ce8346ef7a20f0d35101c462473ced7f8bc618062aae5f6f14713a70e940087a
 0.1.20 impeccable-linux-x64 152bd3a57433c690fcf320890b24f89b2afb122cbc230f7aac85cfcddc38f478
