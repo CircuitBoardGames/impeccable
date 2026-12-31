@@ -600,6 +600,15 @@ fn critique_snapshots_are_neither_read_nor_written_through_a_linked_folder() {
     }
     assert_eq!(all_of(&home.join("other")), before);
     assert!(!nowhere.exists());
+    // impeccable#171, D10: a folder of the project itself is written to, but not its .gitignore, and nothing said so.
+    let write = || run(&home, &repo, &["critique-storage", "write", "home-s3cret", "body.md"]);
+    std::fs::create_dir_all(repo.join("notes")).unwrap();
+    link("../notes", &ours);
+    let (code, said) = write();
+    assert!(code == 0 && said.contains("no .gitignore was written there") && !repo.join("notes/.gitignore").exists(), "{said}");
+    std::fs::remove_file(&ours).unwrap();
+    let (code, said) = write();
+    assert!(code == 0 && !said.contains(".gitignore") && ours.join(".gitignore").is_file(), "control: {said}");
 }
 
 #[test]

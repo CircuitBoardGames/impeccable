@@ -2,7 +2,7 @@
 
 use crate::context::resolve_project_root;
 use crate::jsp;
-use crate::links::{critique_links_message, is_link, refused_link, ContextLink};
+use crate::links::{critique_links_message, is_link, quoted, refused_link, ContextLink};
 use crate::target_args::TargetOptions;
 use crate::target_slug::{legacy_slug_from_target, slug_from_target};
 use crate::util::{exists, iso_now, js_trim, json_pretty, node_read_error, read_dir_names, safe_read, Env};
@@ -531,7 +531,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             let dir = get_critique_dir(&cwd, &env);
             let _ = std::fs::create_dir_all(&dir);
             // Snapshots are local runtime output; `ignore.md` is the one hand-edited, team-shared file here.
-            impeccable_common::git::ensure_dir_ignored(&dir, &["*", "!ignore.md"]);
+            if !impeccable_common::git::ensure_dir_ignored(&dir, &["*", "!ignore.md"]) {
+                io.err(&format!("critique-storage: {} or its .gitignore is a link, or lies behind one, so no .gitignore was written there and git can see the snapshot. It is local output: tell the user before anything there is committed.\n", quoted(&dir)));
+            }
             let timestamp = now_filename_stamp();
             let mut front = meta.clone();
             front.insert("timestamp".into(), Value::String(timestamp.clone()));
