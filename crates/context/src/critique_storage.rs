@@ -532,7 +532,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             let _ = std::fs::create_dir_all(&dir);
             // Snapshots are local runtime output; `ignore.md` is the one hand-edited, team-shared file here.
             if !impeccable_common::git::ensure_dir_ignored(&dir, &["*", "!ignore.md"]) {
-                io.err(&format!("critique-storage: {} or its .gitignore is a link, or lies behind one, so no .gitignore was written there and git can see the snapshot. It is local output: tell the user before anything there is committed.\n", quoted(&dir)));
+                io.err(&format!("critique-storage: {} or its .gitignore is a link, or lies behind one, so no .gitignore was written there and git can see the snapshot unless the project ignores that folder itself. It is local output: tell the user before anything there is committed.\n", quoted(&dir)));
             }
             let timestamp = now_filename_stamp();
             let mut front = meta.clone();

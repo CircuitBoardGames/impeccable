@@ -2090,6 +2090,7 @@ fn a_scaffold_positions_a_region_whose_id_is_no_slug() {
     assert!(html.contains("family=Inter:wght@400&display=swap") && css.contains("-weight: 400;"), "{html}\n{css}");
     let class = html.split("<div class=\"").nth(1).unwrap().split(' ').next().unwrap();
     assert_eq!(class, "r-Hero_20title_20v1_2e2");
+    assert!(html.contains("--crop 'Hero title v1.2');"), "one argument of the command: {html}");
     assert!(html.contains("data-region=\"Hero title v1.2\"") && css.contains(&format!(".{class} {{ position: absolute; left: var(--{class}-x);")) && css.contains(&format!("  --{class}-x: 10.000%;")), "{html}\n{css}");
 }
 

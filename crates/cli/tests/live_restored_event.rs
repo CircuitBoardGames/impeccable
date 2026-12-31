@@ -34,10 +34,9 @@ fn put(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// The superuser writes a read-only file all the same, so the rest of such a test shows nothing. The runner would count it as passed
-/// without a word (impeccable#171, T1), and what `eprintln` says of a passed test it keeps to itself.
+/// The superuser writes a read-only file all the same, so the rest of such a test shows nothing (impeccable#171, T1).
 fn not_as_root(what: &str) {
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("SKIPPED, not passed: {what}: run as root\n").as_bytes());
+    impeccable_browser::discovery::note_skipped_test(&format!("{what}: run as root"));
 }
 
 fn text(v: &Value) -> &str {

@@ -214,6 +214,9 @@ mod tests {
             let (code, out, _) = p.run("build-phase advance");
             assert!(code == 2 && out.contains("cannot name a file") && !out.contains("--crop x;"), "{gate}: {code} {out}");
         }
+        // The reference page is given to the agent too. `status` sends it there with no gate in between.
+        let (code, _, err) = p.run("build-phase scaffold");
+        assert!(code == 1 && err.contains("cannot name a file") && !p.project.join(".impeccable/build/scaffold").exists(), "{code} {err}");
         // An id that comp-spec takes is one argument too, and a plain one stands as it is.
         for (id, printed) in [("Hero title 2", "comp-spec --crop 'Hero title 2' with"), ("title", "comp-spec --crop title with")] {
             spec(&regions(id));

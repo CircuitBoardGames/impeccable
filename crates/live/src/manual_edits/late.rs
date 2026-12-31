@@ -262,8 +262,9 @@ fn undo<'a>(edits: &[Edit], gone: &[(usize, usize)], old: Lines<'a>, new: Lines)
                 let range = at..at + was.len();
                 let is_cut = is.is_empty() && range.clone().any(is_removed) && range.clone().any(|line| !is_place(line) && !is_blank(old[line]));
                 // As many lines as before, or none: each for itself, as the user can have changed the one below. But where one of
-                // them was to go, as many as before are one more than the edits leave, and that one is somebody's (impeccable#171).
-                let is_one_for_one = was.len() == is.len() && !(was.len() > 1 && range.clone().any(is_removed));
+                // them was to go and is gone, as many as before are one more than the edits leave, and that one is somebody's (impeccable#171).
+                let is_gone = |line: usize| edits.iter().any(|edit| edit.removes && edit.is_at(line) && places(&visible(is), &edit.from).is_empty());
+                let is_one_for_one = was.len() == is.len() && !(was.len() > 1 && range.clone().any(is_gone));
                 let hunks: Vec<(usize, Lines, Lines)> = if !is_cut && (is_one_for_one || is.is_empty()) && !is_spread(&edits, at, was, is) {
                     (0..was.len()).map(|i| (at + i, &was[i..i + 1], is.get(i..i + 1).unwrap_or_default())).collect()
                 } else {
@@ -1017,6 +1018,9 @@ mod tests {
         for now in ["<p>Eins</p>\n", "<p>Uno</p>\n"] {
             assert_eq!(undone(&ops, before, now), (before.to_string(), false), "{now}");
         }
+        // It was not taken out, and the user changed it: it is not put back beside itself.
+        let there = "<p class=\"x\">Zero</p>\n<p>Uno</p>\n";
+        assert_eq!(undone(&ops, before, there), (there.replace("Uno", "One"), true));
     }
 
     #[test]

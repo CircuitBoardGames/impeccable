@@ -164,7 +164,7 @@ fn save_state(io: &Io, state: &Value) -> Result<(), String> {
     }
     impeccable_common::git::ignore_runtime_output(&io.cwd.to_string_lossy());
     util::write_file(&p, util::json_pretty(state))
-        .map_err(|e| format!("build-phase: cannot write {}: {e}. This step is not recorded, and the build stands where it stood: make that file writable and run this again.\n", state_path()))
+        .map_err(|e| format!("build-phase: cannot write {}: {e}. The new state is not recorded: make that file writable and run this again.\n", state_path()))
 }
 
 /// The seed reference the state records for `--direction`: a reference
@@ -1063,6 +1063,8 @@ fn write_scaffold(io: &Io, spec: &Value) -> Result<Scaffold, String> {
         }
         let raw_id = rr.get("id").and_then(Value::as_str).unwrap_or("");
         let (id, id_html) = (css_name(raw_id), html_escape(raw_id));
+        // An id that `names_a_file` takes holds nothing that ends a comment, and the quotes have to stay quotes.
+        let crop_id = if util::names_a_file(raw_id).is_ok() { shell_arg(raw_id) } else { id_html.clone() };
         let bx = rr.pointer("/box/x").and_then(Value::as_f64).unwrap_or(0.0);
         let by = rr.pointer("/box/y").and_then(Value::as_f64).unwrap_or(0.0);
         let bw = rr.pointer("/box/w").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1122,7 +1124,7 @@ fn write_scaffold(io: &Io, spec: &Value) -> Result<Scaffold, String> {
             let text = rr.get("text").and_then(Value::as_str).map(html_escape).filter(|t| !t.is_empty()).unwrap_or_else(|| id_html.clone());
             body_parts.push(format!("  <div class=\"r-{id} region text\" data-region=\"{id_html}\"><!-- {label} --><p style=\"{style}\">{text}</p></div>"));
         } else if kind == "control" {
-            body_parts.push(format!("  <div class=\"r-{id} region control\" data-region=\"{id_html}\"><!-- {label}: match the control's lettering and visible shape to the crop (comp-spec.mjs --crop {id_html}); a control need not have button chrome --></div>"));
+            body_parts.push(format!("  <div class=\"r-{id} region control\" data-region=\"{id_html}\"><!-- {label}: match the control's lettering and visible shape to the crop (comp-spec.mjs --crop {crop_id}); a control need not have button chrome --></div>"));
         } else {
             body_parts.push(format!("  <div class=\"r-{id} region chrome\" data-region=\"{id_html}\"><!-- {label} --></div>"));
         }
@@ -3624,6 +3626,10 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 io.err(&format!("build-phase: no spec at {SPEC_PATH}; run comp-spec.mjs first\n"));
                 return 1;
             };
+            if let Some(gate) = unnamed_regions(&spec_regions(&spec)) {
+                io.err(&format!("build-phase: {}\n", gate.reasons.join("\n")));
+                return 1;
+            }
             let out = match write_scaffold(io, &spec) {
                 Ok(out) => out,
                 Err(why) => { io.err(&format!("build-phase: {why}\n")); return 1; }
@@ -3779,7 +3785,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                     state["phase"] = json!("responsive");
                     state["phases"]["responsive"]["status"] = json!("open");
                     state["phases"]["responsive"]["closedAt"] = Value::Null;
-                    if let Err(why) = save_state(io, &state) { io.err(&why); }
+                    if let Err(why) = save_state(io, &state) { io.err(&why); return 2; }
                     io.err("build-phase: frontend inputs changed since the responsive screenshots were checked. Recapture desktop and mobile, then advance responsive before finish; this does not reopen human review.\n");
                     return 2;
                 }
@@ -3802,7 +3808,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                     state["phases"]["review"]["closedAt"] = Value::Null;
                     state["finish"] = json!({"disposition":"fix", "at":at,
                         "phaseAtFinish":"responsive", "reason":"final native comparison failed"});
-                    if let Err(why) = save_state(io, &state) { io.err(&why); }
+                    if let Err(why) = save_state(io, &state) { io.err(&why); return 2; }
                     io.err("build-phase: finish --disposition ship refused: final native responsive comparison failed. Responsive reopened; repair the reported findings and advance it before finishing.\n");
                     for reason in &gate.reasons { io.err(&format!("  - {reason}\n")); }
                     return 2;
@@ -3831,7 +3837,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                         // unseen. Refuse rather than record a weaker finish.
                         state["finish"] = json!({"disposition":"fix", "at":now(), "phaseAtFinish":phase,
                             "reason":"final native capture manifest unavailable"});
-                        if let Err(why) = save_state(io, &state) { io.err(&why); }
+                        if let Err(why) = save_state(io, &state) { io.err(&why); return 2; }
                         io.err("build-phase: finish --disposition ship refused: the final native capture's input manifest (.impeccable/review/native/responsive/inputs.json) is missing or unreadable, so the finish cannot bind the files it checked. Run finish --disposition ship again; if it is refused again, report that the native capture left no manifest.\n");
                         return 2;
                     }

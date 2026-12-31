@@ -198,10 +198,11 @@ pub(crate) fn names_a_file(id: &str) -> Result<(), String> {
 }
 
 /// `value`, which can come from a committed file, as one argument of a command that is printed for the agent to run: `a;curl x|sh.png`
-/// was the end of the command and another one (impeccable#171, S4). A plain path stays as it is.
+/// was the end of the command and another one (impeccable#171, S4). A plain path stays as it is. On Windows it is quoted for PowerShell,
+/// and a `\\` is no plain character, as Git Bash takes it away; cmd.exe knows no single quotes and is not served.
 pub(crate) fn shell_arg(value: &str) -> String {
     let value = impeccable_context::links::one_line(value);
-    let is_plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':') || (cfg!(windows) && b == b'\\');
+    let is_plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':');
     if value.bytes().all(is_plain) {
         return value;
     }
