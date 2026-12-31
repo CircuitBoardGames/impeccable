@@ -1297,6 +1297,9 @@ struct HostFrame {
     seg_start: usize,
 }
 
+/// The tied rules of a selector that is a single compound, and its simple selectors.
+type TiedCompound = (Vec<usize>, Vec<String>);
+
 /// A stylesheet's rule blocks read once, nesting kept, for the rounded-card
 /// gate on the CSS-text stripe scans. Every block knows the selectors of the
 /// element it styles: a nested `&::before` or `&.is-accent` resolves to the
@@ -1327,7 +1330,7 @@ pub struct CssHostIndex<'a> {
     tied: HashMap<String, Vec<usize>>,
     /// Those whose selector is a single compound, with its simple selectors,
     /// by the one of these that the fewest compounds have.
-    by_token: HashMap<String, Vec<(Vec<usize>, Vec<String>)>>,
+    by_token: HashMap<String, Vec<TiedCompound>>,
 }
 
 impl<'a> CssHostIndex<'a> {
@@ -1507,7 +1510,7 @@ impl<'a> CssHostIndex<'a> {
             *uses.entry(token).or_default() += 1;
         }
         let tied: HashMap<String, Vec<usize>> = self.exact.iter().map(|(key, ids)| (key.clone(), self.last_to_tell(ids))).collect();
-        let mut by_token: HashMap<String, Vec<(Vec<usize>, Vec<String>)>> = HashMap::new();
+        let mut by_token: HashMap<String, Vec<TiedCompound>> = HashMap::new();
         for (key, tokens) in &compounds {
             if let Some(rarest) = tokens.iter().min_by_key(|token| uses[token.as_str()]) {
                 by_token.entry(rarest.clone()).or_default().push((tied[*key].clone(), tokens.clone()));
