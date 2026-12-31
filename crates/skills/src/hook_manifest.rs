@@ -18,6 +18,8 @@
 //! writers and the three readers can never disagree on what counts as ours.
 
 use impeccable_context::hermes;
+use impeccable_context::hook_wiring::user_wrapper_is_wired;
+use impeccable_context::links::{install_link, install_link_message};
 use impeccable_context::hook_markers::{cursor_hook_manifest, cursor_manifest_has_retired_gate, is_impeccable_hook_command, is_launcher_hook_command, parse_manifest_jsonc, windows_launcher_hook_command};
 use serde_json::{Map, Value};
 
@@ -335,7 +337,7 @@ pub fn value_has_launcher_hook_marker(value: &Value) -> bool {
 /// whose hook script no longer exists after the skill update, so the hook is
 /// dead and the manifest must be rewritten to the launcher form.
 pub fn manifest_has_stale_hook(file: &str) -> bool {
-    if !util::exists(file) {
+    if !util::is_file(file) {
         return false;
     }
     let Ok(text) = util::read_text(file) else { return false };
@@ -349,7 +351,7 @@ pub fn manifest_has_stale_hook(file: &str) -> bool {
 /// True when a Cursor manifest on disk still runs the retired `preToolUse`
 /// before-edit gate (either generation's spelling).
 pub fn manifest_has_retired_cursor_gate(file: &str) -> bool {
-    if !util::exists(file) {
+    if !util::is_file(file) {
         return false;
     }
     let Ok(text) = util::read_text(file) else { return false };
@@ -371,7 +373,7 @@ pub fn file_has_impeccable_hook_marker(file: &str) -> bool {
 /// `settings.json` allows them). The flag says comments were dropped, so a
 /// rewrite must keep a `.bak` of the original.
 fn read_manifest(file: &str) -> Option<(Value, bool)> {
-    if !util::exists(file) {
+    if !util::is_file(file) {
         return None;
     }
     parse_manifest_jsonc(&util::read_text(file).ok()?)
@@ -381,9 +383,42 @@ fn read_manifest(file: &str) -> Option<(Value, bool)> {
 /// save the original beside it.
 fn backup_commented(path: &str, had_comments: bool) -> Result<(), String> {
     if had_comments {
-        util::write_bytes(&format!("{path}.bak"), &util::read_bytes(path)?)?;
+        backup(path)?;
     }
     Ok(())
+}
+
+/// The copy is the engine's own file, so a link that a checkout holds in its place gives way to it (impeccable#148).
+fn backup(path: &str) -> Result<(), String> {
+    let copy = format!("{path}.bak");
+    if util::is_symlink(&copy) {
+        util::rm_rf(&copy);
+    }
+    util::write_bytes(&copy, &util::read_bytes(path)?)
+}
+
+/// What a step did to the hook manifests, and what it says of each that it left as it is because a link of the checkout leads
+/// from it to another file (impeccable#148).
+#[derive(Debug, Default)]
+pub struct HookWrites {
+    pub written: Vec<String>,
+    pub refused: Vec<String>,
+}
+
+impl HookWrites {
+    /// Whether `path`, a manifest below `root`, may be written. If not, that is noted.
+    fn may_write(&mut self, sys: &Sys, root: &str, path: &str) -> bool {
+        let link = install_link(path, root, &sys.env);
+        self.refused.extend(link.as_ref().map(install_link_message));
+        link.is_none()
+    }
+
+    fn prune(&mut self, sys: &Sys, root: &str, path: &str) -> Result<(), String> {
+        if file_has_impeccable_hook_marker(path) && self.may_write(sys, root, path) {
+            prune_impeccable_hook_from_manifest(path)?;
+        }
+        Ok(())
+    }
 }
 
 /// A provider whose hook manifest is the user's whole settings file (model,
@@ -397,6 +432,9 @@ fn manifest_is_user_settings(provider: &str, user_scope: bool) -> bool {
 pub fn hook_installed_for_provider(sys: &Sys, root: &str, provider: &str) -> bool {
     if provider == ".hermes" {
         return hermes_plugin_installed(sys);
+    }
+    if provider == ".claude" && user_wrapper_is_wired(&sys.cwd, &sys.env) {
+        return true;
     }
     let artifacts = provider_hook_artifacts(provider);
     if artifacts.is_empty() {
@@ -424,7 +462,7 @@ pub fn hook_installed_for_provider(sys: &Sys, root: &str, provider: &str) -> boo
 /// (#1098), so a repeat install must rewrite it rather than count it.
 pub fn hook_installed_for_provider_at_scope(sys: &Sys, root: &str, provider: &str, user_scope: bool) -> bool {
     if user_scope && provider == ".claude" {
-        return user_claude_hook_is_current(root);
+        return user_claude_hook_is_current(root) || user_wrapper_is_wired(&sys.cwd, &sys.env);
     }
     if user_scope && provider == ".github" && github_manifest_names_missing_project_skill(root) {
         return false;
@@ -634,17 +672,21 @@ fn json_parse_message(e: &serde_json::Error) -> String {
 }
 
 /// JS: copyProviderHooks(bundleDir, root, providers, {force, skillRoot}).
-/// Returns the manifest paths written (deduplicated, in write order).
-pub fn copy_provider_hooks(sys: &crate::providers::Sys, bundle_dir: &str, root: &str, providers: &[&'static str], force: bool, skill_root: Option<&str>, project_root: Option<&str>) -> Result<Vec<String>, String> {
+/// Returns the manifest paths written (deduplicated, in write order), and
+/// what is said of those that a link leads away from.
+pub fn copy_provider_hooks(sys: &crate::providers::Sys, bundle_dir: &str, root: &str, providers: &[&'static str], force: bool, skill_root: Option<&str>, project_root: Option<&str>) -> Result<HookWrites, String> {
     let skill_root = skill_root.unwrap_or(root);
     let user_scope = sys.is_home_dir(skill_root);
-    let mut written: Vec<String> = Vec::new();
+    let mut done = HookWrites::default();
     for provider in providers {
         if *provider == ".hermes" {
             let dest = hermes_plugin_dir(sys);
-            if copy_hermes_plugin(sys, bundle_dir)? && !written.contains(&dest) {
-                written.push(dest);
+            if copy_hermes_plugin(sys, bundle_dir)? && !done.written.contains(&dest) {
+                done.written.push(dest);
             }
+            continue;
+        }
+        if *provider == ".claude" && user_wrapper_is_wired(&sys.cwd, &sys.env) {
             continue;
         }
         let manifest_root = if user_scope && *provider == ".claude" { skill_root } else { root };
@@ -658,9 +700,12 @@ pub fn copy_provider_hooks(sys: &crate::providers::Sys, bundle_dir: &str, root: 
                     &(impeccable_context::hook_wiring::HOOK_MANIFEST_TARGETS.iter()
                         .find(|target| target.provider == ".claude").unwrap().manifest)(),
                 ) {
-                    prune_impeccable_hook_from_manifest(&artifact.dest)?;
+                    done.prune(sys, manifest_root, &artifact.dest)?;
                     continue;
                 }
+            }
+            if !done.may_write(sys, manifest_root, &artifact.dest) {
+                continue;
             }
             let fresh_manifest = read_json_file(&artifact.src, "Bundled hook manifest")?;
             // A project that ships its own Copilot skill keeps the portable,
@@ -682,7 +727,7 @@ pub fn copy_provider_hooks(sys: &crate::providers::Sys, bundle_dir: &str, root: 
                         if !force {
                             return Err(format!("Existing hook manifest is not valid JSON: {}. Re-run with --force to replace it.", artifact.dest));
                         }
-                        util::write_bytes(&format!("{}.bak", artifact.dest), &util::read_bytes(&artifact.dest)?)?;
+                        backup(&artifact.dest)?;
                         next = fresh;
                     }
                 }
@@ -696,15 +741,15 @@ pub fn copy_provider_hooks(sys: &crate::providers::Sys, bundle_dir: &str, root: 
             util::mkdir_p(&jsp::dirname(&artifact.dest))?;
             // Atomic: in user scope this is the user's whole Claude settings file.
             impeccable_common::fsx::write_atomic(&artifact.dest, format!("{}\n", util::json_pretty(&next)).as_bytes()).map_err(|e| util::node_error("open", &artifact.dest, &e))?;
-            if !written.contains(&artifact.dest) {
-                written.push(artifact.dest.clone());
+            if !done.written.contains(&artifact.dest) {
+                done.written.push(artifact.dest.clone());
             }
         }
         if user_scope && *provider == ".claude" {
-            prune_duplicate_claude_hooks(sys, skill_root, project_root.unwrap_or(root))?;
+            done.refused.extend(prune_duplicate_claude_hooks(sys, skill_root, project_root.unwrap_or(root))?);
         }
     }
-    Ok(written)
+    Ok(done)
 }
 
 /// The Hermes gateway loads plugins from its home dir, not from a project,
@@ -750,16 +795,18 @@ pub fn hermes_plugin_enabled(sys: &Sys) -> bool {
 /// loads, and the project's gitignored one) only make the hook fire twice.
 /// Prunes them, and only when the user hook is confirmed current: a legacy or
 /// dangling user entry does not count. Runs after a fresh hook write and on a
-/// repeat install whose user hook is already current.
-pub fn prune_duplicate_claude_hooks(sys: &crate::providers::Sys, home_root: &str, project_root: &str) -> Result<(), String> {
+/// repeat install whose user hook is already current. Returns what is said of
+/// one that a link leads away from.
+pub fn prune_duplicate_claude_hooks(sys: &crate::providers::Sys, home_root: &str, project_root: &str) -> Result<Vec<String>, String> {
+    let mut done = HookWrites::default();
     if !user_claude_hook_is_current(home_root) {
-        return Ok(());
+        return Ok(done.refused);
     }
-    prune_impeccable_hook_from_manifest(&jsp::join(&[home_root, ".claude", "settings.local.json"]))?;
+    done.prune(sys, home_root, &jsp::join(&[home_root, ".claude", "settings.local.json"]))?;
     if !sys.is_home_dir(project_root) {
-        prune_impeccable_hook_from_manifest(&jsp::join(&[project_root, ".claude", "settings.local.json"]))?;
+        done.prune(sys, project_root, &jsp::join(&[project_root, ".claude", "settings.local.json"]))?;
     }
-    Ok(())
+    Ok(done.refused)
 }
 
 /// Self-heal for the v3 -> launcher upgrade (triage E8): a present provider
@@ -778,11 +825,11 @@ pub fn prune_duplicate_claude_hooks(sys: &crate::providers::Sys, home_root: &str
 /// `preToolUse` before-edit gate is migrated here too (`migrate_cursor_gate`),
 /// in either spelling, so an update moves it to the post-edit hook whether or
 /// not the user re-consents to hooks. Returns the providers whose manifest
-/// changed.
-pub fn repair_stale_hook_manifests(sys: &Sys, root: &str, providers: &[&'static str], skill_root: Option<&str>) -> Result<Vec<&'static str>, String> {
+/// changed as `written`.
+pub fn repair_stale_hook_manifests(sys: &Sys, root: &str, providers: &[&'static str], skill_root: Option<&str>) -> Result<HookWrites, String> {
     let skill_root = skill_root.unwrap_or(root);
     let absolute = skill_root != root || sys.is_home_dir(root);
-    let mut repaired: Vec<&'static str> = Vec::new();
+    let mut done = HookWrites::default();
     for provider in providers {
         if launcher_path(skill_root, provider).is_none() {
             continue;
@@ -807,25 +854,29 @@ pub fn repair_stale_hook_manifests(sys: &Sys, root: &str, providers: &[&'static 
                 } else {
                     rewrite_hook_commands_for_skill_root(&parsed, provider, skill_root, absolute)
                 };
-                if rewritten != parsed {
+                if rewritten != parsed && done.may_write(sys, root, &path) {
                     util::write_bytes(&path, format!("{}\n", util::json_pretty(&rewritten)).as_bytes())?;
                     changed = true;
                 }
             }
         }
-        if changed && !repaired.contains(provider) {
-            repaired.push(*provider);
+        if changed && !done.written.iter().any(|p| p == provider) {
+            done.written.push(provider.to_string());
         }
     }
-    Ok(repaired)
+    Ok(done)
 }
 
 /// JS: HOOK_EXPLAINER
 pub const HOOK_EXPLAINER: &str = "\nImpeccable can install a design hook for this project. It checks UI files\nafter your agent edits them and feeds the findings back to the agent, so\ndesign slop gets caught as you build. Change it later with\n/impeccable hooks on|off.\n";
 
-/// JS: impeccable-config.mjs#setHookConsent(root, value)
-pub fn set_hook_consent(root: &str, value: &str) -> Result<String, String> {
+/// JS: impeccable-config.mjs#setHookConsent(root, value). An error if a link
+/// of the checkout is in the way (impeccable#148).
+pub fn set_hook_consent(sys: &Sys, root: &str, value: &str) -> Result<String, String> {
     let file_path = impeccable_detect::config::get_local_config_path(root);
+    if let Some(link) = install_link(&file_path, root, &sys.env) {
+        return Err(install_link_message(&link));
+    }
     let existing: Map<String, Value> = util::read_text(&file_path)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())

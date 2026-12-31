@@ -135,6 +135,20 @@ pub fn state_link(path: &str, cwds: &[&str], env: &Env) -> Option<ContextLink> {
     link_out(path, cwds, env).or_else(|| unfit.then(|| file.to_path_buf())).map(|link| ContextLink::at(&link))
 }
 
+/// `state_link` for a file that the installer writes below `root`, a project or the home (impeccable#148). In the home a link is
+/// the user's own, as that of `~/.claude/settings.json` into a dotfiles folder, and is written through.
+pub fn install_link(path: &str, root: &str, env: &Env) -> Option<ContextLink> {
+    if holds_home(Path::new(root), env) { None } else { state_link(path, &[root], env) }
+}
+
+/// What the user is told of a file that `install_link` holds back.
+pub fn install_link_message(link: &ContextLink) -> String {
+    format!(
+        "Not written: {}. That link leads out of the project, to a file that is not JSON, or to nothing. A checkout can hold such a link to any file of the user. If it is yours, put a real file in its place; if not, remove the link itself. Then run this again.",
+        leads(std::slice::from_ref(link))
+    )
+}
+
 /// Each link once, and where it leads.
 pub fn leads(links: &[ContextLink]) -> String {
     let mut each: Vec<String> = links.iter().map(|l| format!("{} leads to {}", quoted(&l.path), quoted(&l.leads_to))).collect();

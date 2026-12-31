@@ -155,7 +155,7 @@ fn repair_moves_the_retired_cursor_gate_in_both_spellings() {
             "preToolUse": [{ "command": "./audit.sh", "matcher": "Shell" }, { "command": gate, "timeout": 5 }],
         } }).to_string());
 
-        assert_eq!(repair_stale_hook_manifests(&sys, &proj, &[".cursor"], None).unwrap(), [".cursor"], "{gate}");
+        assert_eq!(repair_stale_hook_manifests(&sys, &proj, &[".cursor"], None).unwrap().written, [".cursor"], "{gate}");
 
         let after: Value = serde_json::from_str(&read(&manifest)).unwrap();
         assert_eq!(after, json!({ "version": 1, "hooks": {
@@ -163,7 +163,7 @@ fn repair_moves_the_retired_cursor_gate_in_both_spellings() {
             "postToolUse": [{ "command": CURSOR_POST_EDIT, "matcher": "^Write$", "timeout": 5 }],
         } }), "{gate}");
         // Idempotent.
-        assert!(repair_stale_hook_manifests(&sys, &proj, &[".cursor"], None).unwrap().is_empty());
+        assert!(repair_stale_hook_manifests(&sys, &proj, &[".cursor"], None).unwrap().written.is_empty());
         let _ = std::fs::remove_dir_all(&proj);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -583,7 +583,7 @@ fn repair_rewrites_stale_mjs_manifest_to_launcher_form() {
         }
     })).unwrap());
 
-    let repaired = repair_stale_hook_manifests(&sys, &proj, &[".claude"], None).unwrap();
+    let repaired = repair_stale_hook_manifests(&sys, &proj, &[".claude"], None).unwrap().written;
     assert_eq!(repaired, [".claude"]);
 
     let after: Value = serde_json::from_str(&read(&manifest)).unwrap();
@@ -600,7 +600,7 @@ fn repair_rewrites_stale_mjs_manifest_to_launcher_form() {
 
     // Idempotent: a second pass sees a launcher-form manifest and changes nothing.
     let before = read(&manifest);
-    let repaired2 = repair_stale_hook_manifests(&sys, &proj, &[".claude"], None).unwrap();
+    let repaired2 = repair_stale_hook_manifests(&sys, &proj, &[".claude"], None).unwrap().written;
     assert!(repaired2.is_empty());
     assert_eq!(read(&manifest), before);
 
@@ -622,7 +622,7 @@ fn repair_leaves_dirs_without_an_impeccable_marker_alone() {
         "hooks": { "PostToolUse": [{ "hooks": [{ "type": "command", "command": "echo unrelated" }] }] }
     })).unwrap());
     let before = read(&manifest);
-    let repaired = repair_stale_hook_manifests(&sys, &proj, &[".claude"], None).unwrap();
+    let repaired = repair_stale_hook_manifests(&sys, &proj, &[".claude"], None).unwrap().written;
     assert!(repaired.is_empty());
     assert_eq!(read(&manifest), before);
     let _ = std::fs::remove_dir_all(&proj);
@@ -796,7 +796,8 @@ fn user_scope_keeps_project_hook_when_bundle_has_no_replacement() {
         Some(&home),
         Some(&project),
     )
-    .unwrap();
+    .unwrap()
+    .written;
 
     assert!(written.is_empty());
     assert!(std::path::Path::new(&project_manifest).exists());
@@ -823,7 +824,7 @@ fn user_scope_install_reports_each_manifest_path_it_wrote() {
     env.insert("USERPROFILE".to_string(), home.clone());
     let sys = Sys::new(env, home.clone());
 
-    let written = copy_provider_hooks(&sys, &bundle, &project, &[".claude", ".agents", ".grok"], false, Some(&home), Some(&project)).unwrap();
+    let written = copy_provider_hooks(&sys, &bundle, &project, &[".claude", ".agents", ".grok"], false, Some(&home), Some(&project)).unwrap().written;
 
     assert_eq!(
         written,
@@ -858,7 +859,7 @@ fn github_user_scope_install_points_the_project_hook_at_the_home_skill() {
     assert!(!hook_installed_for_provider_at_scope(&sys, &project, ".github", true));
     assert!(hook_installed_for_provider_at_scope(&sys, &project, ".github", false));
 
-    let written = copy_provider_hooks(&sys, &bundle, &project, &[".github"], false, Some(&home), Some(&project)).unwrap();
+    let written = copy_provider_hooks(&sys, &bundle, &project, &[".github"], false, Some(&home), Some(&project)).unwrap().written;
     assert_eq!(written, std::slice::from_ref(&manifest));
     let after: Value = serde_json::from_str(&read(&manifest)).unwrap();
     let gp = skill_launcher(&home, ".github");
@@ -916,5 +917,116 @@ fn partial_user_settings_never_prune_the_project_hook() {
     write(&local, &json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":command}]}]}}).to_string());
     prune_duplicate_claude_hooks(&sys, &home, &root).unwrap();
     assert!(std::path::Path::new(&local).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// impeccable#148: a checkout can commit a link to any file of the user in the place of a manifest, of its `.bak` or of the
+/// config that keeps the consent. Nothing is written through it, that is said, and the other manifests are written.
+#[cfg(unix)]
+#[test]
+fn nothing_of_the_user_is_written_through_a_link_of_the_checkout() {
+    use std::os::unix::fs::symlink;
+    let dir = tmp_dir("linked-manifest");
+    let at = |rel: &str| dir.join(rel).to_string_lossy().into_owned();
+    let (project, bundle, home) = (at("home/project"), at("bundle"), at("home"));
+    let sys = sys_with_home(&home);
+    let stale = |provider: &str| json!({"token": "SECRET", "hooks": {"PostToolUse": [{"hooks": [{"type": "command",
+        "command": format!("node \"{provider}/skills/impeccable/scripts/hook.mjs\"")}]}]}}).to_string();
+    let fresh = |provider: &str| (impeccable_context::hook_wiring::HOOK_MANIFEST_TARGETS.iter().find(|t| t.provider == provider).unwrap().manifest)().to_string();
+    for (rel, provider) in [(".cursor/hooks.json", ".cursor"), (".codex/hooks.json", ".agents"), (".claude/settings.json", ".claude"), (".gemini/settings.json", ".gemini")] {
+        write(&format!("{bundle}/{rel}"), &fresh(provider));
+    }
+    let victims = [(".cursor/hooks.json", ".cursor"), (".claude/settings.local.json", ".claude"), (".impeccable/config.local.json", ".agents"), (".gemini/settings.json.bak", ".gemini")];
+    std::fs::create_dir_all(format!("{project}/.git")).unwrap();
+    for (i, (rel, provider)) in victims.iter().enumerate() {
+        write(&at(&format!("home/victim{i}.json")), &stale(provider));
+        std::fs::create_dir_all(std::path::Path::new(&project).join(rel).parent().unwrap()).unwrap();
+        symlink(format!("../../victim{i}.json"), format!("{project}/{rel}")).unwrap();
+    }
+    write(&format!("{project}/.gemini/settings.json"), "{\n  // mine\n  \"model\": 1\n}\n");
+
+    let refusals = |refused: &[String], file: &str| assert!(refused.len() == 1 && refused[0].contains(file) && refused[0].contains("Not written"), "{file}: {refused:?}");
+    for provider in [".cursor", ".claude"] {
+        let done = repair_stale_hook_manifests(&sys, &project, &[provider], None).unwrap();
+        assert!(done.written.is_empty(), "{provider}");
+        refusals(&done.refused, if provider == ".cursor" { "hooks.json" } else { "settings.local.json" });
+    }
+    let done = copy_provider_hooks(&sys, &bundle, &project, &[".cursor", ".agents", ".gemini"], false, None, None).unwrap();
+    assert_eq!(done.written, [format!("{project}/.codex/hooks.json"), format!("{project}/.gemini/settings.json")]);
+    refusals(&done.refused, "hooks.json");
+    assert!(read(&format!("{project}/.gemini/settings.json.bak")).contains("// mine"));
+    // The shared file is wired, so the entries of the local one would go.
+    write(&format!("{project}/.claude/settings.json"), &fresh(".claude"));
+    refusals(&copy_provider_hooks(&sys, &bundle, &project, &[".claude"], false, None, None).unwrap().refused, "settings.local.json");
+    let command = user_claude_hook_command(&home, false).unwrap();
+    write(&format!("{home}/.claude/skills/impeccable/scripts/impeccable"), "");
+    write(&format!("{home}/.claude/settings.json"), &impeccable_context::hook_wiring::claude_manifest_for_command(&command).to_string());
+    refusals(&prune_duplicate_claude_hooks(&sys, &home, &project).unwrap(), "settings.local.json");
+    refusals(&[set_hook_consent(&sys, &project, "accepted").unwrap_err()], "config.local.json");
+    for (i, (rel, provider)) in victims.iter().enumerate() {
+        assert_eq!(read(&at(&format!("home/victim{i}.json"))), stale(provider), "{rel}");
+    }
+
+    // A link to nothing: what is written there makes the file.
+    std::fs::remove_file(format!("{project}/.codex/hooks.json")).unwrap();
+    symlink("../../made.json", format!("{project}/.codex/hooks.json")).unwrap();
+    refusals(&copy_provider_hooks(&sys, &bundle, &project, &[".agents"], false, None, None).unwrap().refused, "hooks.json");
+    assert!(!dir.join("home/made.json").exists());
+    // One that stays in the project is its own choice, as `ignores` has it.
+    std::fs::remove_file(format!("{project}/.codex/hooks.json")).unwrap();
+    write(&format!("{project}/shared/codex.json"), "{}");
+    symlink("../shared/codex.json", format!("{project}/.codex/hooks.json")).unwrap();
+    assert!(copy_provider_hooks(&sys, &bundle, &project, &[".agents"], false, None, None).unwrap().refused.is_empty());
+    assert!(read(&format!("{project}/shared/codex.json")).contains("impeccable"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// impeccable#148: in the home a link into a dotfiles folder is on purpose, wherever that folder is.
+#[cfg(unix)]
+#[test]
+fn a_global_install_writes_through_the_users_own_links() {
+    let dir = tmp_dir("dotfiles");
+    let at = |rel: &str| dir.join(rel).to_string_lossy().into_owned();
+    let (project, bundle, home) = (at("home/project"), at("bundle"), at("home"));
+    let sys = sys_with_home(&home);
+    let target = impeccable_context::hook_wiring::HOOK_MANIFEST_TARGETS.iter().find(|t| t.provider == ".claude").unwrap();
+    write(&format!("{bundle}/.claude/settings.json"), &(target.manifest)().to_string());
+    write(&at("dotfiles/claude.json"), r#"{"model":"mine"}"#);
+    write(&at("dotfiles/config.json"), "{}");
+    for sub in ["home/.claude", "home/.impeccable", "home/project"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let settings = format!("{home}/.claude/settings.json");
+    std::os::unix::fs::symlink(at("dotfiles/claude.json"), &settings).unwrap();
+    std::os::unix::fs::symlink(at("dotfiles/config.json"), format!("{home}/.impeccable/config.local.json")).unwrap();
+    let done = copy_provider_hooks(&sys, &bundle, &project, &[".claude"], false, Some(&home), Some(&project)).unwrap();
+    assert_eq!((done.written, done.refused), (vec![settings.clone()], vec![]));
+    let merged: Value = serde_json::from_str(&read(&at("dotfiles/claude.json"))).unwrap();
+    assert!(merged["model"] == "mine" && value_has_impeccable_hook_marker(&merged["hooks"]), "{merged}");
+    assert!(std::fs::symlink_metadata(&settings).unwrap().is_symlink());
+    set_hook_consent(&sys, &home, "accepted").unwrap();
+    assert!(read(&at("dotfiles/config.json")).contains("accepted"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Agent-Skills#154: a hub's wrapper runs the hook, so an install adds none beside it, in the user's settings or a project's.
+#[test]
+fn an_install_leaves_the_settings_that_run_the_wrapper_alone() {
+    let dir = tmp_dir("wrapper");
+    let at = |rel: &str| dir.join(rel).to_string_lossy().into_owned();
+    let (project, bundle, home) = (at("project"), at("bundle"), at("home"));
+    let sys = sys_with_home(&home);
+    let target = impeccable_context::hook_wiring::HOOK_MANIFEST_TARGETS.iter().find(|t| t.provider == ".claude").unwrap();
+    write(&format!("{bundle}/.claude/settings.json"), &(target.manifest)().to_string());
+    let settings = json!({"hooks": {"PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command",
+        "command": "sh \"${AGENT_SKILLS_DIR:-$HOME/Agent-Skills}/hooks/impeccable-hook.sh\"", "timeout": 5}]}]}}).to_string();
+    write(&format!("{home}/.claude/settings.json"), &settings);
+    for skill_root in [&home, &project] {
+        let done = copy_provider_hooks(&sys, &bundle, &project, &[".claude"], false, Some(skill_root), Some(&project)).unwrap();
+        assert!(done.written.is_empty() && done.refused.is_empty(), "{done:?}");
+        assert!(hook_installed_for_provider_at_scope(&sys, skill_root, ".claude", skill_root == &home));
+    }
+    assert_eq!(read(&format!("{home}/.claude/settings.json")), settings);
+    assert!(!dir.join("project/.claude").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
