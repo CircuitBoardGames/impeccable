@@ -261,8 +261,10 @@ fn undo<'a>(edits: &[Edit], gone: &[(usize, usize)], old: Lines<'a>, new: Lines)
                 let is_blank = |line: &[u8]| line.trim_ascii().is_empty();
                 let range = at..at + was.len();
                 let is_cut = is.is_empty() && range.clone().any(is_removed) && range.clone().any(|line| !is_place(line) && !is_blank(old[line]));
-                // As many lines as before, or none: each for itself, as the user can have changed the one below.
-                let hunks: Vec<(usize, Lines, Lines)> = if !is_cut && (was.len() == is.len() || is.is_empty()) && !is_spread(&edits, at, was, is) {
+                // As many lines as before, or none: each for itself, as the user can have changed the one below. But where one of
+                // them was to go, as many as before are one more than the edits leave, and that one is somebody's (impeccable#171).
+                let is_one_for_one = was.len() == is.len() && !(was.len() > 1 && range.clone().any(is_removed));
+                let hunks: Vec<(usize, Lines, Lines)> = if !is_cut && (is_one_for_one || is.is_empty()) && !is_spread(&edits, at, was, is) {
                     (0..was.len()).map(|i| (at + i, &was[i..i + 1], is.get(i..i + 1).unwrap_or_default())).collect()
                 } else {
                     vec![(at, was, is)]
@@ -1002,6 +1004,19 @@ mod tests {
         }
         assert!(removals > 2_000 && not_yet > 2_000);
         assert_eq!(with_mine, 3_000, "a line that the user added is never taken away");
+    }
+
+    /// impeccable#171: as many lines as before were taken one for one, so the line of the user passed for the place of the second edit.
+    #[test]
+    fn a_line_of_the_user_beside_a_removed_element_stays() {
+        let ops = [removal_of("p", "Zero", 1), op("One", "Eins", "a.html", 2)];
+        let before = "<p>Zero</p>\n<p>One</p>\n";
+        assert_eq!(undone(&ops, before, "<p>Uno</p>\n<b>Mine</b>\n"), ("<p>Zero</p>\n<p>Uno</p>\n<b>Mine</b>\n".to_string(), true));
+        assert_eq!(undone(&ops, before, "<p>Eins</p>\n<b>Mine</b>\n"), (format!("{before}<b>Mine</b>\n"), true));
+        // The controls: the edits alone, the second one also with a wrong text.
+        for now in ["<p>Eins</p>\n", "<p>Uno</p>\n"] {
+            assert_eq!(undone(&ops, before, now), (before.to_string(), false), "{now}");
+        }
     }
 
     #[test]
