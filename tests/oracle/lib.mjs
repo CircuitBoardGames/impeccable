@@ -188,8 +188,8 @@ export function normalize(text, { ws, home = os.homedir() }) {
 
 /**
  * Case-scoped replacements: `c.normalize` is a list of [regexSource, flags,
- * replacement] applied after the global pass to stdout, stderr, files, and
- * daemon output of that case only. Keeps run-dependent values that only one
+ * replacement] applied after the global pass to stdout, stderr, files (their
+ * names too), and daemon output of that case only. Keeps run-dependent values that only one
  * flow produces (a dynamically chosen server port, lease deadlines) from
  * widening the global normalizer and masking real diffs elsewhere.
  */
@@ -304,7 +304,7 @@ export function runCase(c, { impl = 'js', bin = process.env.IMPECCABLE_BIN } = {
       signal: r.signal || null,
       ...(r.daemon ? { daemon: true } : {}),
     });
-    const filesNorm = Object.fromEntries(Object.entries(files).map(([k, v]) => [k, N(v)]));
+    const filesNorm = Object.fromEntries(Object.entries(files).map(([k, v]) => [applyCaseNormalizers(k, c.normalize), N(v)]));
     const daemonOut = daemons.length
       ? { daemon: daemons.map((d) => ({ stdout: N(d.stdout()), stderr: N(d.stderr()) })) }
       : {};
