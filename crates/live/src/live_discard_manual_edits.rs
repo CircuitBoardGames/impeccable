@@ -34,7 +34,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         }
         if let Some(answer) = asked.flatten() {
             let mut m = Map::new();
-            for key in ["discarded", "entries", "totalCount", "rollbackFailures", "keptIn", "unreadApply"] {
+            for key in ["discarded", "entries", "totalCount", "rollbackFailures", "keptIn", "beforeRollbackIn", "changedFiles", "unreadApply"] {
                 if let Some(value) = answer.get(key) {
                     m.insert(key.into(), value.clone());
                 }

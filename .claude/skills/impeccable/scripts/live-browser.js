@@ -4505,11 +4505,13 @@
     updatePendingCounter(count);
   }
 
-  // What a rollback could not write back, or '' if there is nothing.
+  // What a rollback could not write back, and what else it wrote over and where that is kept, or '' if there is nothing.
   function notRolledBackText(rollback) {
     const files = (rollback?.rollbackFailures || []).map((failure) => failure.file).join(', ');
-    if (!files) return '';
-    return 'Not rolled back: ' + files + (rollback.keptIn ? '. What could be read of the text from before is in ' + rollback.keptIn : '');
+    const said = [];
+    if (files) said.push('Not rolled back: ' + files + (rollback.keptIn ? '. What could be read of the text from before is in ' + rollback.keptIn : ''));
+    if (rollback?.beforeRollbackIn) said.push('What else was in ' + (rollback.changedFiles || []).join(', ') + ' is kept in ' + rollback.beforeRollbackIn);
+    return said.join('. ');
   }
 
   // The server has nothing (more) to roll back or to repair: says so and closes the decision. False for any other error.
@@ -4548,7 +4550,8 @@
       }
       const result = await res.json().catch(() => ({}));
       closeManualApplyDecision(numberOrNull(result.remainingCount) || 0);
-      showToast('Rolled back source; edits are still staged.', 3500);
+      const left = notRolledBackText(result.rollback);
+      showToast('Rolled back source; edits are still staged.' + (left ? ' ' + left : ''), left ? 12000 : 3500);
     } catch (err) {
       console.error('[impeccable] manual Apply rollback failed:', err);
       showToast('Rollback failed - see console', 4000);

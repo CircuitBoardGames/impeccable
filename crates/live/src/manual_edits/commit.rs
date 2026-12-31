@@ -2484,6 +2484,9 @@ mod tests {
         assert_eq!((now.as_str(), &result["changedFiles"]), (before, &json!(["index.html"])), "{result}");
         let kept = std::fs::read_to_string(std::path::Path::new(&cwd).join(result["beforeRollbackIn"].as_str().unwrap())).unwrap();
         assert!(kept.contains("mine, and typed now"), "{kept}");
+        // Also on the very line of an edit.
+        let (result, now) = fail_with("<p>Eins hier, and a sentence of mine</p>\n<p>mine</p>\n");
+        assert_eq!((now.as_str(), &result["changedFiles"]), (before, &json!(["index.html"])), "{result}");
         // Where it cannot be kept, it is not written over.
         let cache = std::path::Path::new(&cwd).join(".impeccable/live/cache");
         std::fs::remove_dir_all(&cache).unwrap();

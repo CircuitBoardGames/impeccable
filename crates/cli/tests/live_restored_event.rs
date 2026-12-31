@@ -1327,6 +1327,18 @@ fn a_late_answer_to_a_repair_leaves_a_later_one_alone() {
     late_answer("later repair");
 }
 
+/// impeccable#151: the apply fails after the user wrote in the file, once on the very line of an edit. The file goes back whole, and
+/// what was in it is kept and named. Where it cannot be kept, nothing is written over, and the text from before stays too.
+#[test]
+fn a_failed_apply_keeps_what_the_user_wrote() {
+    late_answer("failed, and the user wrote");
+}
+
+#[test]
+fn a_failed_apply_that_cannot_keep_it_writes_nothing_over() {
+    late_answer("failed, and it cannot be kept");
+}
+
 fn late_answer(case: &str) {
     let mut p = Project::html(&format!("late-{}", case.replace(' ', "-")));
     let page = "<h1>One</h1>\n<p>Two</p>\n";
@@ -1335,7 +1347,7 @@ fn late_answer(case: &str) {
     let edit = |id: &str, ops: &[Value]| json!({ "id": id, "pageUrl": "/", "ops": ops });
     let (one, two) = (op(1, "h1", "One", "Eins"), op(2, "p", "Two", "Zwei"));
     // An edit in two chunks fails as a whole. Of two edits the first can stay.
-    let whole = ["undone", "undone, and the user wrote", "another apply", "discard", "discard by the command", "discard of all pages", "second try", "two applies"].contains(&case);
+    let whole = ["undone", "undone, and the user wrote", "another apply", "discard", "discard by the command", "discard of all pages", "second try", "two applies"].contains(&case) || case.starts_with("failed, ");
     let entries = if whole { vec![edit("e1", &[one, two])] } else { vec![edit("e1", &[one]), edit("e2", &[two])] };
     let list = p.app(".impeccable/live/pending-manual-edits.json");
     put(&list, &json!({ "version": 1, "entries": entries }).to_string());
@@ -1414,6 +1426,32 @@ fn late_answer(case: &str) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             panic!("{}", on_disk());
+        }
+        "failed, and the user wrote" | "failed, and it cannot be kept" => {
+            let theirs = half.replace("Eins", "Eins, and a sentence of mine");
+            write(&theirs);
+            let cannot = case.ends_with("be kept");
+            if cannot {
+                let _ = std::fs::remove_dir_all(p.app(".impeccable/live/cache"));
+                put(&p.app(".impeccable/live/cache"), "in the way");
+            }
+            let data = json!({ "status": "error", "appliedEntryIds": [], "failed": [{ "entryId": "e1", "reason": "no" }], "files": [], "notes": [] });
+            let answer = p.request("POST", "/poll", &json!({ "id": second["id"], "type": "done", "data": data }));
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            ended("manual_edit_commit_done");
+            let status = p.request("GET", "/status", &json!({}));
+            if cannot {
+                assert_eq!(on_disk(), theirs, "{status}");
+                assert!(status.contains("present_text_not_kept") && status.contains("\"keptIn\""), "{status}");
+                let transaction = std::fs::read_to_string(p.app(".impeccable/live/manual-edit-apply-transaction.json")).unwrap();
+                assert!(transaction.contains("<h1>One</h1>"), "{transaction}");
+                return;
+            }
+            assert_eq!(on_disk(), page, "{status}");
+            assert!(status.contains("\"changedFiles\":[\"index.html\"]"), "{status}");
+            let place = status.split("\"beforeRollbackIn\":\"").nth(1).expect(&status).split('"').next().unwrap().to_string();
+            assert!(std::fs::read_to_string(p.app(&place)).unwrap().contains("a sentence of mine"), "{place}");
+            return;
         }
         "discard in the check" | "passing, discard in the check" => {
             write(&half.replace("Two", "Zwei"));

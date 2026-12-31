@@ -2456,8 +2456,10 @@ fn handle_manual_edit_route(
                 {
                     t.insert("rollbackFailures".into(), rf);
                 }
-                if let Some(s) = tr.get("skipped") {
-                    t.insert("skipped".into(), s.clone());
+                for key in ["skipped", "beforeRollbackIn", "changedFiles"] {
+                    if let Some(value) = tr.get(key) {
+                        t.insert(key.into(), value.clone());
+                    }
                 }
                 details.insert("transactionRollback".into(), Value::Object(t));
             }
@@ -2465,6 +2467,11 @@ fn handle_manual_edit_route(
             st.record_manual_edit_activity("manual_edit_discarded", details);
             drop(st);
             let mut answer = json!({ "discarded": discarded, "entries": discarded_entries, "canceledApplyEvents": canceled, "totalCount": total, "perPage": per_page });
+            for key in ["beforeRollbackIn", "changedFiles"] {
+                if let Some(value) = transaction_rollback.as_ref().and_then(|r| r.get(key)) {
+                    answer[key] = value.clone();
+                }
+            }
             // The edits are gone, and the source is not as it was before them.
             let undone = transaction_rollback.as_ref().filter(|r| r["rollbackFailures"].as_array().is_some_and(|f| !f.is_empty()));
             if let Some(rollback) = undone {
@@ -2910,7 +2917,7 @@ fn handle_manual_edit_commit(
         {
             details.insert("rollbackFailures".into(), rf);
         }
-        for key in ["keptIn", "setAside", "beforeRollbackIn"] {
+        for key in ["keptIn", "setAside", "beforeRollbackIn", "changedFiles"] {
             if let Some(file) = result.get(key) {
                 details.insert(key.into(), file.clone());
             }

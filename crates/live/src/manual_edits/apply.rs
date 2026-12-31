@@ -1247,28 +1247,51 @@ fn about_to_change(files: &[Value], cwd: &str) -> AboutToChange {
     found
 }
 
-/// Of what a rollback is about to write over, what the edits do not explain: half of an apply, or what the user or an apply of another
-/// page wrote in the same file since (impeccable#151). A file that was not there before is that too.
+/// Of what a rollback is about to write over, what is not the old text with edits in it: half of an apply, an edit that the agent wrote
+/// in its own way, or what the user or an apply of another page wrote in the same file since (impeccable#151). A file that was not
+/// there before is that too. `late::without_the_edits` does not say it: what the user wrote on the line of an edit counts as the edit there.
 fn not_of_the_edits(changing: Vec<(String, Vec<u8>)>, files: &[Value], ops: &[Value], cwd: &str) -> Vec<(String, Vec<u8>)> {
     let before = |rel: &String| {
         let item = files.iter().find(|item| normalize_project_file(item.get("file"), cwd).as_ref() == Some(rel))?;
         truthy(item.get("exists")).then(|| super::content_to_restore(item))?
     };
-    changing.into_iter().filter(|(rel, now)| before(rel).is_none_or(|before| super::late::without_the_edits(ops, rel, &before, now).1)).collect()
+    changing.into_iter().filter(|(rel, now)| !before(rel).is_some_and(|before| is_only_edited(ops, &before, now))).collect()
+}
+
+/// Whether `now` is `before` with some of the edits in its lines, and nothing else.
+fn is_only_edited(ops: &[Value], before: &[u8], now: &[u8]) -> bool {
+    let (Ok(before), Ok(now)) = (std::str::from_utf8(before), std::str::from_utf8(now)) else { return false };
+    let text = |op: &Value, name: &str| op.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+    let edits: Vec<(String, String)> = ops.iter().map(|op| (text(op, "originalText"), text(op, "newText"))).filter(|(from, _)| !from.is_empty()).collect();
+    let is_edited = |old: &str, new: &str| {
+        let mut line = old.to_string();
+        old == new
+            || edits.iter().any(|(from, to)| {
+                let alone = old.replacen(from, to, 1);
+                line = line.replacen(from, to, 1);
+                alone == new || line == new
+            })
+    };
+    before.split('\n').count() == now.split('\n').count() && before.split('\n').zip(now.split('\n')).all(|(old, new)| is_edited(old, new))
 }
 
 /// Before `files` are written back whole: keeps what else is in them. Returns where and of which, and those whose text cannot be kept
 /// and why: these are not to be written over.
 #[allow(clippy::type_complexity)]
 pub fn keep_what_is_not_of_the_edits(files: &[Value], ops: &[Value], transaction: &Value, cwd: &str, env: &Env) -> (Option<(String, Vec<String>)>, Vec<Value>) {
-    let keep = not_of_the_edits(about_to_change(files, cwd).keep, files, ops, cwd);
+    let about = about_to_change(files, cwd);
+    let mut not_kept: Vec<Value> = about.unread.iter().map(|(rel, e)| present_text_not_kept(rel, e)).collect();
+    let keep = not_of_the_edits(about.keep, files, ops, cwd);
     if keep.is_empty() {
-        return (None, Vec::new());
+        return (None, not_kept);
     }
     let names = keep.iter().map(|(rel, _)| rel.clone());
     match keep_before_rollback(&keep, transaction, cwd, env) {
-        Ok(place) => (Some((place, names.collect())), Vec::new()),
-        Err(e) => (None, names.map(|rel| present_text_not_kept(&rel, &e)).collect()),
+        Ok(place) => (Some((place, names.collect())), not_kept),
+        Err(e) => {
+            not_kept.extend(names.map(|rel| present_text_not_kept(&rel, &e)));
+            (None, not_kept)
+        }
     }
 }
 
@@ -1561,7 +1584,8 @@ pub fn rollback_manual_apply_transaction(
     if !of_before {
         let of_apply = |entry: &&Value| entry.get("id").is_some_and(|id| entry_ids.contains(id));
         let ops: Vec<Value> = buffer.entries.iter().filter(of_apply).flat_map(|entry| arr(entry.get("ops")).to_vec()).collect();
-        about = AboutToChange { keep: not_of_the_edits(about.keep, files, &ops, cwd), ..Default::default() };
+        about.keep = not_of_the_edits(about.keep, files, &ops, cwd);
+        about.gone.clear();
     }
     let AboutToChange { keep, unread: mut not_kept, gone } = about;
     let mut before_rollback = None;
@@ -1582,7 +1606,10 @@ pub fn rollback_manual_apply_transaction(
     failures.extend(changed_beside_the_project(&transaction, cwd));
     let mut activity = Map::new();
     opt_insert(&mut activity, "keptIn", kept.clone().map(Value::String));
-    opt_insert(&mut activity, "beforeRollbackIn", before_rollback.clone().map(Value::String));
+    if let Some(place) = &before_rollback {
+        activity.insert("beforeRollbackIn".into(), json!(place));
+        activity.insert("changedFiles".into(), json!(keep.iter().map(|(rel, _)| rel).collect::<Vec<_>>()));
+    }
     activity.insert("id".into(), tid.clone());
     activity.insert(
         "pageUrl".into(),
