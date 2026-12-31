@@ -220,14 +220,28 @@ fn a_long_list_with_many_declarations_is_read() {
 /// The findings of a page that took minutes, or the memory of the machine: some loop went over all of it again for each selector,
 /// declaration, element or text (impeccable#165, impeccable#171). What it has to find is counted, so none is lost for the time.
 fn in_time(css: &str, body: &str) -> Vec<impeccable_core::findings::Finding> {
+    let (found, took) = timed(css, body);
+    // A debug build on a slow machine takes up to a minute for one of these; the loops that this is about took more than two.
+    assert!(took.as_secs() < 120, "{took:?}");
+    found
+}
+
+/// The same for a loop that takes less than those minutes: a page as large that has no need of the loop is timed first, and the
+/// page itself may take 2.5 times as long and a second. So a slow machine is slow for both.
+fn in_time_beside(plain: (&str, &str), page: (&str, &str)) -> Vec<impeccable_core::findings::Finding> {
+    let (_, plain) = timed(plain.0, plain.1);
+    let (found, took) = timed(page.0, page.1);
+    assert!(took < plain.mul_f64(2.5) + std::time::Duration::from_secs(1), "{took:?}, and {plain:?} without the loop");
+    found
+}
+
+fn timed(css: &str, body: &str) -> (Vec<impeccable_core::findings::Finding>, std::time::Duration) {
     let html = format!("<!doctype html><html><head><style>{css}</style></head><body>{body}</body></html>");
     let start = std::time::Instant::now();
     let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &DetectHtmlOptions::default());
     let took = start.elapsed();
     eprintln!("{took:?} for {} KB", html.len() / 1024);
-    // A debug build on a slow machine takes up to a minute for one of these; the loops that this is about took more than two.
-    assert!(took.as_secs() < 120, "{took:?}");
-    found
+    (found, took)
 }
 
 fn many(n: usize, one: impl Fn(usize) -> String) -> String {
@@ -332,7 +346,7 @@ fn many_children_of_one_flex_box() {
 fn many_fields_with_a_pale_placeholder() {
     let css = "input{background-color:#fff}input::placeholder{color:#ddd}";
     let severe = |body: String| {
-        let found = in_time(css, &body);
+        let found = in_time_beside(("input{background-color:#fff}input::placeholder{color:#222}", &body), (css, &body));
         let low = found.iter().filter(|finding| finding.antipattern == "low-contrast");
         low.map(|finding| (finding.severity.clone(), 1 + split_more_count(&finding.snippet).1)).collect::<Vec<_>>()
     };
@@ -345,24 +359,25 @@ fn many_fields_with_a_pale_placeholder() {
 #[test]
 fn many_cards_in_one_card() {
     let card = "<div class='shadow-lg rounded-lg bg-white border'>";
-    let body = |dialog: &str| format!("<div {dialog}>{}{card}{}", "<div>".repeat(450), format!("{card}text of an inner card</div>").repeat(5_000));
-    assert_eq!(times("nested-cards", &in_time("", &body(""))), 5_000);
-    assert_eq!(times("nested-cards", &in_time("", &body("role=dialog"))), 0);
+    let body = |dialog: &str, outer: &str| format!("<div {dialog}>{}{outer}{}", "<div>".repeat(450), format!("{card}text of an inner card</div>").repeat(5_000));
+    let found = |dialog: &str| times("nested-cards", &in_time_beside(("", &body(dialog, "<div>")), ("", &body(dialog, card))));
+    assert_eq!((found(""), found("role=dialog")), (5_000, 0));
 }
 
 #[test]
 fn many_controls_in_nested_drawings() {
-    // One of them is beside the drawings.
+    // One of them is beside the drawings. Only a card with a caption is asked for its drawings.
     let card = "<div class='shadow-lg rounded-lg bg-white border'>";
     let control = "<g role=button></g>";
-    let figure = format!("<figure>{}{}{}{control}caption of it</figure>", "<svg>".repeat(450), control.repeat(20_000), "</svg>".repeat(450));
-    assert_eq!(times("nested-cards", &in_time("", &format!("{card}{card}{figure}"))), 1);
+    let page = |tag: &str| format!("{card}{card}<figure>{}{}{}{control}<{tag}>caption of it</{tag}></figure>", "<svg>".repeat(450), control.repeat(20_000), "</svg>".repeat(450));
+    assert_eq!(times("nested-cards", &in_time_beside(("", &page("p")), ("", &page("figcaption")))), 1);
 }
 
 #[test]
 fn many_rules_for_the_same_rows() {
-    let found = in_time(&".row{border-left:3px solid #d0342c}".repeat(2_000), &"<div class=row>text</div>".repeat(2_000));
-    assert_eq!(found.iter().filter(|finding| finding.snippet.contains("stripe on a row or cell")).count(), 2_000);
+    let (plain, stripe, rows) = (".row{border-left:3px solid #d5d5d5}".repeat(1_500), ".row{border-left:3px solid #d0342c}".repeat(1_500), "<div class=row>text</div>".repeat(1_500));
+    let found = in_time_beside((&plain, &rows), (&stripe, &rows));
+    assert_eq!(found.iter().filter(|finding| finding.snippet.contains("stripe on a row or cell")).count(), 1_500);
 }
 
 #[test]
@@ -377,6 +392,7 @@ fn many_texts_over_a_long_gradient_and_many_fills() {
 fn many_sizes_of_text_over_many_fills() {
     // The dark strip is as high as a text of 15px: the larger ones are on the page, which the fills leave light.
     let css = "body{background:linear-gradient(#111,#121212) no-repeat 0 100% / 100% 15px}div{background:rgba(0,0,0,.001)}b{color:#222}";
-    let found = in_time(css, &format!("{}{}", "<div>".repeat(480), many(5_000, |i| format!("<b style='font-size:{}px'>some text that is long enough</b>", 13.0 + i as f64 / 1_000.0))));
+    let page = |step: f64| format!("{}{}", "<div>".repeat(480), many(5_000, |i| format!("<b style='font-size:{}px'>some text that is long enough</b>", 13.0 + i as f64 * step)));
+    let found = in_time_beside((css, &page(0.0)), (css, &page(0.001)));
     assert_eq!(times("low-contrast", &found), 2_001);
 }

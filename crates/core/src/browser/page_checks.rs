@@ -4423,7 +4423,8 @@ fn draws_inside_latin_band(text: &str) -> bool {
 /// line and the capture recorded no line rects of it.
 ///
 /// The recorded lines are those of all text in `el`, a larger icon that is
-/// positioned over it included: only a line within `rect` is one of its own.
+/// positioned over it included, and such a line is higher than the text's own.
+/// So the lowest one beside `rect` counts, and none is higher than `rect`.
 pub(super) fn glyph_ink_band(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<Rect> {
     if !draws_inside_latin_band(&direct_text(dom, el)) {
         return None;
@@ -4432,30 +4433,20 @@ pub(super) fn glyph_ink_band(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<Rec
     if !(font_size.is_finite() && font_size > 0.0) {
         return None;
     }
-    let mut lines = dom
+    let lines = dom
         .text_line_rects(el)
         .filter(|l| l.iter().all(|r| r.all_finite()))
         .unwrap_or_default();
-    lines.retain(|l| l.top >= rect.top - 0.5 && l.bottom <= rect.bottom + 0.5);
-    let (first_height, last_height) = match &lines {
-        l if !l.is_empty() => {
-            let first = l.iter().fold(None::<&Rect>, |a, r| match a {
-                Some(a) if a.top <= r.top => Some(a),
-                _ => Some(r),
-            })?;
-            let last = l.iter().fold(None::<&Rect>, |a, r| match a {
-                Some(a) if a.bottom >= r.bottom => Some(a),
-                _ => Some(r),
-            })?;
-            (first.height, last.height)
-        }
-        _ if rect.height < font_size * 2.0 => (rect.height, rect.height),
-        _ => return None,
+    let own = lines.iter().filter(|l| l.top < rect.bottom && l.bottom > rect.top).map(|l| l.height);
+    let line_height = match own.reduce(f64::min) {
+        Some(height) => height.min(rect.height),
+        None if rect.height < font_size * 2.0 => rect.height,
+        None => return None,
     };
-    let top_inset = math_max(0.0, first_height * INK_ASCENT_SHARE_MIN - font_size * INK_ASCENDER_EM);
+    let top_inset = math_max(0.0, line_height * INK_ASCENT_SHARE_MIN - font_size * INK_ASCENDER_EM);
     let bottom_inset = math_max(
         0.0,
-        last_height * (1.0 - INK_ASCENT_SHARE_MAX) - font_size * INK_DESCENDER_EM,
+        line_height * (1.0 - INK_ASCENT_SHARE_MAX) - font_size * INK_DESCENDER_EM,
     );
     let height = rect.height - top_inset - bottom_inset;
     if height.is_nan() || height <= 0.0 {
@@ -8091,6 +8082,15 @@ mod tests {
         assert!(glyph_ink_band(&d, el, &Rect::from_xywh(0.0, 0.0, 60.0, 60.0)).is_none());
         d.set_text_lines(el, &[(0.0, 0.0, 60.0, 19.0), (0.0, 22.0, 40.0, 19.0), (0.0, 44.0, 50.0, 19.0)]);
         assert!(glyph_ink_band(&d, el, &Rect::from_xywh(0.0, 0.0, 60.0, 63.0)).is_some());
+        // An icon laid inside the text makes one line higher, and a taller child makes each of them so (impeccable#176).
+        d.set_style(el, "fontSize", "12px");
+        d.set_text_lines(el, &[(0.0, 620.0, 60.0, 29.8), (0.0, 635.0, 60.0, 14.0), (0.0, 650.0, 50.0, 14.0)]);
+        let band = glyph_ink_band(&d, el, &Rect::from_xywh(0.0, 620.0, 60.0, 44.0)).expect("band");
+        assert!((band.top - 620.9).abs() < 1e-9, "{band:?}");
+        d.set_style(el, "fontSize", "40px");
+        d.set_text_lines(el, &[(0.0, 443.0, 60.0, 61.0), (0.0, 487.0, 60.0, 61.0)]);
+        let band = glyph_ink_band(&d, el, &Rect::from_xywh(0.0, 445.0, 60.0, 101.0)).expect("band");
+        assert!((band.top - 458.75).abs() < 1e-9, "{band:?}");
         d.set_style(el, "fontSize", "");
         assert!(glyph_ink_band(&d, el, &Rect::from_xywh(0.0, 0.0, 60.0, 19.0)).is_none());
         let cjk = d.add(Some(body), "div");

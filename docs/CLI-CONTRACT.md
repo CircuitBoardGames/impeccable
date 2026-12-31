@@ -239,6 +239,7 @@ reports no findings and prints `stderr> Error: the page is ...`.
   - text: `stderr> formatFindings(all,false) + '\n'`.
   - `exit(hadOperationalFailure ? 1 : (primary.length > 0 ? 2 : 0))`.
 - no findings: json → `stdout> []\n`; text/quiet → nothing. `exit(hadOperationalFailure ? 1 : 0)`.
+- A URL scan that skipped values or selectors for their length or depth says so on stderr in every mode, with the notice of the file scan (impeccable#158).
 - Text mode (not `--json`, `--quiet` or `--github`) prints scan notes after the findings, or alone when there are none, one line each in first-seen order: the DESIGN.md purple note; for a URL scan that hid consent banners `Hid the <names> consent banner(s) on <url> before scanning. Pass --no-consent-hiding to scan it.` (`<names>` joined `A, B and C`); for one that hid tours or preloaders `Hid <items> on <url> before scanning. Pass --no-overlay-hiding to scan it.`, each item `the <library> tour`, `the <builder> badge`, `the preloader <name>`, `the intro <name>` or `the splash <name>`, joined the same way (a site's own cookie notice is named `cookie notice` among the consent banners); and for a URL scan whose capture held sliders that never started, the capture note under `content-hidden-at-rest` below.
 - Exit 1 takes precedence over exit 2: findings from the targets that did scan
   do not turn a partial scan into a complete one (#711).

@@ -1041,8 +1041,12 @@ fn scan_targets(
                 Ok(scan) => {
                     ctx.note_scanned(&url_options);
                     all.extend(scan.findings);
+                    let refused = refusal_notice(target);
                     for note in scan.notes {
-                        if !ctx.design_notes.contains(&note) {
+                        // What was not looked at is said in every mode, as for a file.
+                        if note == refused.trim_end() {
+                            ctx.io.err(&refused);
+                        } else if !ctx.design_notes.contains(&note) {
                             ctx.design_notes.push(note);
                         }
                     }
@@ -1227,7 +1231,7 @@ fn stderr_is_tty() -> bool {
 #[cfg(test)]
 mod design_note_tests {
     use super::*;
-    use crate::engines::{HtmlEngine, MissingHtmlEngine};
+    use crate::engines::{HtmlEngine, MissingHtmlEngine, UrlEngine, UrlScan};
 
     struct CleanHtml;
     impl HtmlEngine for CleanHtml {
@@ -1273,6 +1277,28 @@ mod design_note_tests {
         let (_, err) = run(&dir, &page, &CleanHtml);
         assert!(err.contains("purple/violet check is off"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// impeccable#158: what a budget kept from the scan of a page is said in every mode, as for a file. Other notes are for the text.
+    #[test]
+    fn what_a_url_scan_skipped_is_said_in_every_mode() {
+        struct Skipping;
+        impl UrlEngine for Skipping {
+            fn detect_url(&self, _url: &str, _options: &ScanOptions) -> Result<Vec<Finding>, EngineError> {
+                Ok(Vec::new())
+            }
+            fn detect_url_scan(&self, url: &str, _options: &ScanOptions) -> Result<UrlScan, EngineError> {
+                Ok(UrlScan { findings: Vec::new(), notes: vec!["Hid a tour.".to_string(), refusal_notice(url).trim_end().to_string()] })
+            }
+        }
+        for mode in [None, Some("--json"), Some("--github"), Some("--quiet")] {
+            let (mut io, captured) = Io::captured_reader(Box::new(std::io::empty()), std::env::temp_dir(), std::collections::HashMap::new());
+            let args: Vec<String> = mode.into_iter().chain(["https://x.test/"]).map(String::from).collect();
+            run_detect(&args, &mut io, &Engines { html: &CleanHtml, url: Some(&Skipping) });
+            let err = String::from_utf8(captured.stderr.borrow().clone()).unwrap();
+            assert_eq!(err.matches("some were skipped").count(), 1, "{mode:?} {err}");
+            assert_eq!(err.contains("Hid a tour."), mode.is_none(), "{mode:?} {err}");
+        }
     }
 }
 
