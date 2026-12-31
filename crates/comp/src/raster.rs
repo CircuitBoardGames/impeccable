@@ -18,9 +18,11 @@ pub struct Image {
 }
 
 impl Image {
+    /// Panics on a size whose bytes `usize` cannot count: a product that wrapped would leave `data` shorter than the size says.
     #[inline]
     pub fn new(width: usize, height: usize) -> Self {
-        Image { width, height, data: vec![0u8; width * height * 4] }
+        let len = width.checked_mul(height).and_then(|n| n.checked_mul(4)).expect("image size is out of range");
+        Image { width, height, data: vec![0u8; len] }
     }
 }
 
@@ -78,6 +80,10 @@ pub fn resize(img: &Image, width: f64, height: f64) -> Image {
         return img.clone();
     }
     let mut out = Image::new(width, height);
+    // Nothing to sample: the asked size, transparent.
+    if img.width == 0 || img.height == 0 {
+        return out;
+    }
     let sx = img.width as f64 / width as f64;
     let sy = img.height as f64 / height as f64;
     if sx >= 1.0 && sy >= 1.0 {
@@ -136,6 +142,10 @@ pub fn resize(img: &Image, width: f64, height: f64) -> Image {
 
 /// JS: fit(img, maxW, maxH, allowUpscale=false).
 pub fn fit(img: &Image, max_w: f64, max_h: f64, allow_upscale: bool) -> Image {
+    // No scale fits an empty image into a box.
+    if img.width == 0 || img.height == 0 {
+        return img.clone();
+    }
     let s = (max_w / img.width as f64).min(max_h / img.height as f64);
     if s >= 1.0 && !allow_upscale {
         return img.clone();

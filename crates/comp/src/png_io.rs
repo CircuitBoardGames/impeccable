@@ -142,6 +142,10 @@ pub fn decode_source(bytes: &[u8]) -> Result<Image, String> {
     }
     let rgba = image::load_from_memory(bytes).map_err(|e| format!("not a decodable image: {e}"))?.to_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    // The GIF decoder takes a zero-sized screen, which every measurement divides by; the other decoders refuse one themselves.
+    if width == 0 || height == 0 {
+        return Err(format!("not a decodable image: it is {width}x{height} pixels"));
+    }
     Ok(Image { width, height, data: rgba.into_raw() })
 }
 
