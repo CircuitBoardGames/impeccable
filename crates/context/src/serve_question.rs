@@ -1680,28 +1680,9 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         let origin = request.request.header("Origin").map(str::to_string);
         let mut st = state.lock().unwrap();
         if method == "GET" && path == "/" {
-            if let Some(pending) = st.next_file() {
-                if exists(&pending) {
-                    if let Some(text) = safe_read(&pending) {
-                        let _ = st.load_round(&text);
-                    }
-                    let _ = std::fs::remove_file(&pending);
-                    st.last_claim_at = now_ms();
-                    if let Some(k) = st.detached_key.clone() {
-                        if let Some(mut s) = read_state(&st.qdir, &k) {
-                            s.insert("claimedAt".into(), Value::from(st.last_claim_at as i64));
-                            let comps = declared_comps(&st.payload);
-                            if comps.is_empty() {
-                                s.remove("comps");
-                            } else {
-                                s.insert("comps".into(), json!(comps));
-                            }
-                            let _ = impeccable_common::fsx::write_atomic(state_file(&st.qdir, &k), json_compact(&Value::Object(s)).as_bytes());
-                        }
-                    }
-                }
-            }
-            let html = st.page(st.awaiting_next);
+            // Any site can have the browser send this, so it changes nothing (impeccable#27): with a delivered round waiting, the
+            // page comes up as one that waits, and takes the round with its key.
+            let html = st.page(st.awaiting_next || st.next_file().is_some_and(|p| exists(&p)));
             request.respond(&Response::new(200).header("content-type", "text/html; charset=utf-8").text(&html));
             continue;
         }
@@ -1724,8 +1705,39 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             }
             continue;
         }
+        if method == "POST" && path == "/next-round" {
+            if let Some(code) = reject_detached_post(st.detached_key.as_deref(), origin.as_deref(), &query, actual_port) {
+                request.respond(&Response::new(code));
+                continue;
+            }
+            // With none there, another page of the user has taken it.
+            let Some(pending) = st.next_file().filter(|p| exists(p)) else {
+                request.respond(&Response::new(204));
+                continue;
+            };
+            if let Some(text) = safe_read(&pending) {
+                let _ = st.load_round(&text);
+            }
+            let _ = std::fs::remove_file(&pending);
+            st.last_claim_at = now_ms();
+            if let Some(k) = st.detached_key.clone() {
+                if let Some(mut s) = read_state(&st.qdir, &k) {
+                    s.insert("claimedAt".into(), Value::from(st.last_claim_at as i64));
+                    let comps = declared_comps(&st.payload);
+                    if comps.is_empty() {
+                        s.remove("comps");
+                    } else {
+                        s.insert("comps".into(), json!(comps));
+                    }
+                    let _ = impeccable_common::fsx::write_atomic(state_file(&st.qdir, &k), json_compact(&Value::Object(s)).as_bytes());
+                }
+            }
+            request.respond(&Response::new(204));
+            continue;
+        }
         if method == "GET" && path == "/next-status" {
-            let ready = st.next_file().map(|p| exists(&p)).unwrap_or(false);
+            let is_behind = query_param(&query, "round").is_some_and(|r| r != st.round.to_string());
+            let ready = is_behind || st.next_file().map(|p| exists(&p)).unwrap_or(false);
             request.respond(&Response::new(200).header("content-type", "application/json").text(&format!("{{\"ready\":{}}}", ready)));
             continue;
         }
@@ -2108,6 +2120,8 @@ struct ServerState {
     last_beat_seen: Option<f64>,
     last_beat_write: Option<f64>,
     last_claim_at: f64,
+    /// Which round this server shows, from 1: a page says which one it has, and hears of a newer one also where another page took it.
+    round: u64,
 }
 
 /// The skeleton treatment the decision page draws a sketch in: once fonts and
@@ -2179,6 +2193,7 @@ impl ServerState {
             last_beat_seen: None,
             last_beat_write: None,
             last_claim_at: 0.0,
+            round: 0,
         }
     }
 
@@ -2274,12 +2289,14 @@ impl ServerState {
         });
         self.live_build_path = self.build_path_default.as_ref().map(|b| b.0.clone());
         self.awaiting_next = false;
+        self.round += 1;
         Ok(())
     }
 
     /// JS: page(waiting)
     fn page(&self, waiting: bool) -> String {
-        let wait_budget_ms = if waiting { (self.awaiting_next_since + self.idle_grace_ms - now_ms()).max(0.0) } else { self.idle_grace_ms };
+        // A page that waits for a round already delivered, with no answer before it, has the whole grace.
+        let wait_budget_ms = if waiting && self.awaiting_next { (self.awaiting_next_since + self.idle_grace_ms - now_ms()).max(0.0) } else { self.idle_grace_ms };
         let flip_chip = |label: &str| format!("<button type=\"button\" class=\"chip flip\" aria-label=\"Flip the card\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M12 4a8 8 0 1 1-8 8\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/><path d=\"M4 5.5V12h6.5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg><span>{}</span></button>", label);
         let expand_chip = "<button type=\"button\" class=\"chip expand\" aria-label=\"Expand the image\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M4 9V4h5M20 15v5h-5M20 9V4h-5M4 15v5h5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg></button>";
         let fact = |label: &str, value: Option<&Value>, cls: &str| -> String {
@@ -2583,7 +2600,7 @@ impl ServerState {
         let await_next = if waiting { format!("awaitNextRound(false, {});", crate::util::js_number_to_string(wait_budget_ms)) } else { String::new() };
         // JS: const KEY = ${JSON.stringify(detachedKey || '')};
         let key_json = serde_json::to_string(self.detached_key.as_deref().unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
-        let subs: [(&str, String); 15] = [
+        let subs: [(&str, String); 16] = [
             ("@@1@@", title_default("impeccable · decision")),
             ("@@2@@", expand_chip.to_string()),
             ("@@3@@", bp_confirm),
@@ -2599,9 +2616,10 @@ impl ServerState {
             ("@@13@@", crate::util::js_number_to_string(self.idle_grace_ms)),
             ("@@14@@", await_next),
             ("@@15@@", key_json),
+            ("@@16@@", self.round.to_string()),
         ];
         let mut html = PAGE.to_string();
-        // Replace higher numbers first so @@1@@ does not clobber @@10@@..@@15@@.
+        // Replace higher numbers first so @@1@@ does not clobber @@10@@..@@16@@.
         for (k, v) in subs.iter().rev() {
             html = html.replace(k, v);
         }
