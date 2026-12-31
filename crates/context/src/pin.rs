@@ -196,7 +196,7 @@ fn write_pinned_opencode_command(
         }
     }
     let written = std::fs::create_dir_all(commands_dir)
-        .and_then(|()| std::fs::write(&command_file, generate_pinned_opencode_command(command, metadata)));
+        .and_then(|()| impeccable_common::fsx::write_atomic(&command_file, generate_pinned_opencode_command(command, metadata).as_bytes()));
     told(written, '+', &command_file, io)
 }
 
@@ -286,7 +286,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                     }
                 }
             }
-            let written = std::fs::create_dir_all(&skill_dir).and_then(|()| std::fs::write(jsp::join(&[&skill_dir, "SKILL.md"]), content));
+            // Atomic: an empty file that a failed write left would be somebody else's skill to the next run.
+            let written = std::fs::create_dir_all(&skill_dir)
+                .and_then(|()| impeccable_common::fsx::write_atomic(jsp::join(&[&skill_dir, "SKILL.md"]), content.as_bytes()));
             match told(written, '+', &skill_dir, io) {
                 Some(_) => created += 1,
                 None => failed = true,
@@ -327,8 +329,14 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 io.out(&format!("  SKIP: {} (not a pinned skill)\n", skill_dir));
                 continue;
             }
-            match told(std::fs::remove_dir_all(&skill_dir), '-', &skill_dir, io) {
-                Some(_) => removed += 1,
+            // The pin is its SKILL.md: once that is gone, what stays of the folder is none.
+            match told(std::fs::remove_file(&md), '-', &skill_dir, io) {
+                Some(_) => {
+                    removed += 1;
+                    if let Err(e) = std::fs::remove_dir_all(&skill_dir) {
+                        io.out(&format!("  LEFT: {skill_dir} (no longer a pin, but the folder could not be removed: {e})\n"));
+                    }
+                }
                 None => failed = true,
             }
         }

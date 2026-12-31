@@ -111,7 +111,8 @@ pub fn keep(io: &Io, comp: &str) -> Result<Option<Value>, String> {
 /// against the comp of the old one.
 pub fn forget(io: &Io) -> Result<(), String> {
     match std::fs::remove_file(resolve(io, RECORD_PATH)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("cannot remove {RECORD_PATH}: {e}")),
+        // Where the build folder is a file there is no record either, and saving the state says what is wrong.
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Err(format!("cannot remove {RECORD_PATH}: {e}")),
         _ => Ok(()),
     }
 }

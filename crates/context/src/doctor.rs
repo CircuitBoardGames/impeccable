@@ -196,10 +196,10 @@ fn apply_fixes(report: &Report, env: &Env) -> Fixes {
             match migrated {
                 Some(next) => {
                     let body = format!("{}\n", json_pretty(&next));
-                    if std::fs::write(&abs, body).is_ok() {
-                        applied.push(format!("Moved the design hook in {} from preToolUse to postToolUse.", rel(&abs, &report.project_root)));
-                    } else {
-                        skipped.push((entry.id.clone(), format!("could not write {}", rel(&abs, &report.project_root))));
+                    let file = rel(&abs, &report.project_root);
+                    match impeccable_common::fsx::rewrite(&abs, body.as_bytes()) {
+                        Ok(()) => applied.push(format!("Moved the design hook in {file} from preToolUse to postToolUse.")),
+                        Err(e) => skipped.push((entry.id.clone(), format!("could not write {file}: {e}"))),
                     }
                 }
                 None => skipped.push((entry.id.clone(), "the gate entry is not in the launcher form; run `impeccable hooks on`".to_string())),
@@ -218,7 +218,7 @@ fn apply_fixes(report: &Report, env: &Env) -> Fixes {
             && !report.findings.iter().any(|f| f.id == "product-schema-legacy")
         {
             let file = rel(pp, &report.project_root);
-            match std::fs::write(pp, stamp_product_schema(product, PRODUCT_SCHEMA_VERSION)) {
+            match impeccable_common::fsx::rewrite(pp, stamp_product_schema(product, PRODUCT_SCHEMA_VERSION).as_bytes()) {
                 Ok(()) => applied.push(format!("Stamped {file} as product-schema {PRODUCT_SCHEMA_VERSION}.")),
                 Err(e) => skipped.push(("product-schema-stamp".to_string(), format!("could not write {file}: {e}"))),
             }

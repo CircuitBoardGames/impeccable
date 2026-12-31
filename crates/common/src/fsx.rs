@@ -41,6 +41,13 @@ pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()>
     result
 }
 
+/// [`write_atomic`] for a file that is there: a failed write leaves it whole, and one that its owner made read-only is not replaced
+/// (impeccable#190).
+pub fn rewrite(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).open(&path)?;
+    write_atomic(path, bytes)
+}
+
 /// The file a write to `path` should land in. An existing target resolves
 /// through `canonicalize`. A symlink whose destination does not exist yet
 /// (a dotfiles link to a file not created) cannot be canonicalized, so its

@@ -438,6 +438,24 @@ fn what_could_not_be_written_is_not_said_to_be_done() {
     }
     let (code, said) = run(&home, &repo, &["pin", "pin", "audit"]);
     assert!(code == 0 && said.contains("in 3 location"), "control: {code} {said}");
+
+    if can_write {
+        eprintln!("SKIPPED, not passed: root removes a pin from a read-only folder");
+        return;
+    }
+    let unpin = |locked: &str| {
+        let lock = |mode| std::fs::set_permissions(repo.join(locked), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        lock(0o555);
+        let answer = run(&home, &repo, &["pin", "unpin", "audit"]);
+        lock(0o755);
+        answer
+    };
+    let (code, said) = unpin(".claude/skills/audit");
+    assert!(code == 1 && said.contains("audit could not be removed") && said.contains("from 2 location"), "{code} {said}");
+    // The pin goes and its folder stays, so the next run has none to find.
+    let (code, said) = unpin(".claude/skills");
+    assert!(code == 0 && said.contains("LEFT: ") && said.contains("from 1 location"), "{code} {said}");
+    assert!(repo.join(".claude/skills/audit").exists() && !repo.join(".claude/skills/audit/SKILL.md").exists());
 }
 
 /// impeccable#163: it names files to delete, and writes the manifest of a harness anew.

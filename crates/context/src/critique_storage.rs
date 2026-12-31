@@ -348,7 +348,7 @@ fn close_snapshot(snapshot_file: &str, cwd: &str, env: &Env) -> Result<Option<St
     if closed_body == snapshot.body {
         return Err(format!("Cannot close snapshot without frontmatter: {}", snapshot.path));
     }
-    std::fs::write(&snapshot.path, closed_body).map_err(|e| format!("Cannot close {}, it is still open: {e}", snapshot.path))?;
+    impeccable_common::fsx::rewrite(&snapshot.path, closed_body.as_bytes()).map_err(|e| format!("Cannot close {}, it is still open: {e}", snapshot.path))?;
     Ok(Some(snapshot.path))
 }
 
@@ -548,7 +548,13 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 match std::fs::OpenOptions::new().write(true).create_new(true).open(&file_path) {
                     Ok(mut f) => {
                         use std::io::Write;
-                        let _ = f.write_all(contents.as_bytes());
+                        if let Err(e) = f.write_all(contents.as_bytes()) {
+                            // What is there of it would be the latest critique.
+                            drop(f);
+                            let _ = std::fs::remove_file(&file_path);
+                            io.err(&format!("Cannot write {file_path}: {e}\n"));
+                            return 1;
+                        }
                         written = Some(file_path);
                         break;
                     }
@@ -625,13 +631,11 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 // undefined/null on either side always differ.
                 let differ = !matches!((&recorded_fp, &target_fingerprint), (Some(a), Some(b)) if a == b);
                 if differ {
-                    return match close_snapshot(&latest.path, &cwd, &env) {
-                        Err(e) => {
-                            io.err(&format!("{}\n", uncaught(&e)));
-                            1
-                        }
-                        _ => 2,
-                    };
+                    // The page has changed, so there is no current critique, also where the old one cannot be closed.
+                    if let Err(e) = close_snapshot(&latest.path, &cwd, &env) {
+                        io.err(&format!("{e}\n"));
+                    }
+                    return 2;
                 }
             }
             if format_is_json {
@@ -912,6 +916,12 @@ mod tests_660 {
         if std::fs::OpenOptions::new().write(true).open(&file).is_err() {
             let (code, out, err) = run_capture(&cwd, &["close", "App.tsx", name]);
             assert!(code == 1 && out.is_empty() && err.contains("it is still open"), "{code} {out} {err}");
+            // Its page is another one now, so there is no current critique, and why this one stays open is said.
+            std::fs::write(jsp::join(&[&cwd, "App.tsx"]), "x").unwrap();
+            let (code, out, err) = run_capture(&cwd, &["latest", "App.tsx"]);
+            assert!(code == 2 && out.is_empty() && err.contains("it is still open"), "{code} {out} {err}");
+        } else {
+            eprintln!("SKIPPED, not passed: root writes a read-only snapshot");
         }
         read_only(false);
 
