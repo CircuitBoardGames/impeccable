@@ -747,6 +747,7 @@ fn detect_cli(
         io,
         engines,
         cwd: cwd.clone(),
+        tokens: ProjectTokens::new(&home),
         home,
         config: detection_config,
         json_mode,
@@ -761,7 +762,6 @@ fn detect_cli(
         regex_only_exts: BTreeSet::new(),
         dev_server_ports: BTreeSet::new(),
         design_notes: Vec::new(),
-        tokens: ProjectTokens::default(),
     };
 
     let mut all: Vec<Finding> = Vec::new();
