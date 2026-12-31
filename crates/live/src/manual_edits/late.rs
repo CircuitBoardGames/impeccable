@@ -86,12 +86,14 @@ fn without_the_edits_in(mut cells: usize, ops: &[Value], file: &str, before: &[u
     }
     // The agent can be half done. An element with its text still there explains what is gone of the next one like it, so it is the last.
     let (seen, seen_now) = (visible(&old), visible(&new));
-    removals.sort_by_key(|(edit, _)| places(&seen_now, &edit.from).len() >= places(&seen, &edit.from).len());
+    let still_stands = |edit: &Edit| places(&seen_now, &edit.from).len() >= places(&seen, &edit.from).len();
+    removals.sort_by_cached_key(|(edit, _)| still_stands(edit));
+    let of_gone = removals.iter().take_while(|(edit, _)| !still_stands(edit)).count();
     let removed: Vec<(usize, usize)> = removals.iter().map(|(_, place)| *place).collect();
     let nothing = || (now.to_vec(), true);
-    // A pair of lines with the text of an edit is read letter by letter.
-    let has_text = |line: &&[u8]| edits.iter().any(|edit| edit.times_in(&plain(line)) > 0);
-    let with_text: Vec<bool> = old.iter().map(has_text).collect();
+    // A pair of lines with the text of an edit is read letter by letter, if the edit can be there.
+    let has_text = |(i, line): (usize, &&[u8])| edits.iter().any(|edit| edit.may_be_at(i) && edit.times_in(&plain(line)) > 0);
+    let with_text: Vec<bool> = old.iter().enumerate().map(has_text).collect();
     // By what is compared in this try: where nobody removed the element, all from it to the next change differs (impeccable#171).
     let cost = |gone: &[(usize, usize)]| {
         let left: Vec<usize> = (0..old.len()).filter(|line| !is_in(gone, *line)).collect();
@@ -138,7 +140,7 @@ fn without_the_edits_in(mut cells: usize, ops: &[Value], file: &str, before: &[u
     let mut gone: Vec<(usize, usize)> = Vec::new();
     // First each for itself: what is around two of them explains the lines of both, and can still be there.
     for is_wide in [false, true] {
-        for (place, around) in removed.iter().zip(&around) {
+        for (nth, (place, around)) in removed.iter().zip(&around).enumerate() {
             if best.unexplained == 0 || !is_wide && is_in(&gone, place.0) {
                 continue;
             }
@@ -148,8 +150,12 @@ fn without_the_edits_in(mut cells: usize, ops: &[Value], file: &str, before: &[u
                     continue;
                 }
                 let with_it = joined(others.iter().copied().chain([*element]));
-                // Not the best of some: the one that was not tried can be the one around this.
-                let Some(undone) = try_without(&with_it) else { return nothing() };
+                let Some(undone) = try_without(&with_it) else {
+                    // Not the best of some: the one that was not tried can be the one around this. But where all that are gone were
+                    // found, and this one still stands, what was found is right.
+                    let is_right = nth >= of_gone && removed[..of_gone].iter().all(|place| is_in(&gone, place.0)) && !best.is_unclear;
+                    return if is_right { (best.text, true) } else { nothing() };
+                };
                 // With more in it, it is not the one to remove. It is only if that explains all: the user can have changed the rest.
                 if undone.unexplained < best.unexplained && (undone.unexplained == 0 || !has_more(&[*element], &widest, &widest)) {
                     (best, gone) = (undone, with_it);
@@ -963,18 +969,19 @@ mod tests {
         assert_eq!(within(0), (now.clone(), true), "nothing was found yet");
     }
 
-    /// Many removals that nobody did, and one line of the user at the end: each try compared nearly the whole file, and was counted as
-    /// one line (impeccable#171).
+    /// Many removals that nobody did, or that one was done of, and one line of the user at the end: each try compared nearly the whole
+    /// file, and was counted as one line (impeccable#171).
     #[test]
-    fn removals_that_nobody_did_are_counted_as_what_they_cost() {
-        let before = (0..475).map(|i| CARD.replace("Fast builds", &format!("Fast builds {i}"))).collect::<String>() + "<p>The end</p>\n";
-        let now = before.replace("The end", "Mine");
+    fn many_removals_that_are_not_done_yet() {
+        let card = |i: u64| CARD.replace("Fast builds", &format!("Fast builds {i}"));
+        let page = |first: u64, end: &str| (first..475).map(card).collect::<String>() + &format!("<p>{end}</p>\n");
         let ops: Vec<Value> = (0..60).map(|i| removal(&format!("Fast builds {i}"), i * 4 + 3)).collect();
-        let start = std::time::Instant::now();
-        let (text, others) = without_the_edits_in(TRIES / 10, &ops, "a.html", before.as_bytes(), now.as_bytes());
-        assert_eq!((String::from_utf8(text).unwrap(), others), (now, true));
-        // Seconds; without the count it is many minutes.
-        assert!(start.elapsed().as_secs() < 120, "{:?}", start.elapsed());
+        for first in [0, 1] {
+            let start = std::time::Instant::now();
+            assert_eq!(undone(&ops, &page(0, "The end"), &page(first, "Mine")), (page(0, "Mine"), true), "{first}");
+            // Seconds; without the count it is many minutes.
+            assert!(start.elapsed().as_secs() < 120, "{:?}", start.elapsed());
+        }
     }
 
     /// Whatever stands beside it, and whatever else the agent changed: the edits alone go without a trace, and a line of the user stays.
