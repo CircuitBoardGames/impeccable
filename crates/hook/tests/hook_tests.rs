@@ -4036,6 +4036,48 @@ fn context_restores_a_missing_user_claude_manifest_with_local_consent() {
     assert!(home.join(".claude/settings.json").exists());
 }
 
+/// Agent-Skills#154: the hub's settings run the hook through `impeccable-hook.sh`, which never fetches an engine. The launcher's
+/// own entry beside it was a second hook on each edit, and one that can fetch.
+#[test]
+fn settings_that_run_the_wrapper_get_no_second_hook() {
+    let run = |command: &str, project_skill: bool| {
+        let t = Tmp::new();
+        let cwd = t.path();
+        let home = t.0.join("home");
+        let skill = if project_skill { t.0.join(".claude/skills/impeccable") } else { home.join(".claude/skills/impeccable") };
+        std::fs::create_dir_all(skill.join("scripts")).unwrap();
+        std::fs::write(skill.join("scripts/impeccable"), "#!/bin/sh\n").unwrap();
+        let settings = json!({"model": "mine", "hooks": {"PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": command, "timeout": 5}]}]}}).to_string();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/settings.json"), &settings).unwrap();
+        let home_text = home.to_string_lossy().to_string();
+        let r = rt_with(&cwd, env(&[("HOME", &home_text), ("USERPROFILE", &home_text), ("IMPECCABLE_PROVIDER_ID", "claude-code")]));
+        t.write(".impeccable/config.local.json", r#"{"hook":{"consent":"accepted"},"updateCheck":false}"#);
+        let repaired = admin::repair_for_context(&r, &cwd).unwrap();
+        let (out, err, code) = admin_run(&r, &["on"]);
+        assert_eq!(code, 0, "{err}");
+        let (status, _, _) = admin_run(&r, &["status"]);
+        let (mut io, cap) = Io::captured("", PathBuf::from(&cwd), r.env.clone());
+        impeccable_hook::run_context(&[], &mut io);
+        let context = String::from_utf8(cap.stdout.borrow().clone()).unwrap();
+        let is_as_before = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap() == settings && !t.exists(".claude/settings.local.json");
+        (repaired, is_as_before, out, status, context)
+    };
+    for project_skill in [false, true] {
+        for command in ["sh \"${AGENT_SKILLS_DIR:-$HOME/Agent-Skills}/hooks/impeccable-hook.sh\"", "/opt/hub/hooks/impeccable-hook.sh", "sh '/a b/impeccable-hook.sh' || true"] {
+            let (repaired, is_as_before, out, status, context) = run(command, project_skill);
+            assert!(repaired.is_none() && is_as_before, "{command}: {repaired:?}");
+            assert!(out.contains("already installed for: .claude"), "{out}");
+            assert!(status.contains("wiring .claude: wired"), "{status}");
+            // The wrapper has no Stop pass, so the detector run is still asked for, but not `hooks on`.
+            assert!(context.contains("MANUAL_DETECTOR_REQUIRED") && !context.contains("repair with impeccable hooks on"), "{context}");
+        }
+        for other in ["sh /opt/hub/hooks/my-impeccable-hook.sh", "sh impeccable-hook.sh.old", "echo hello"] {
+            assert!(run(other, project_skill).0.is_some(), "{other} is not the wrapper");
+        }
+    }
+}
+
 #[test]
 fn context_repairs_consented_manifest_at_the_enclosing_repository_root() {
     let t = Tmp::new();
