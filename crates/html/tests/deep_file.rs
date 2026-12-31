@@ -225,7 +225,8 @@ fn in_time(css: &str, body: &str) -> Vec<impeccable_core::findings::Finding> {
     let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &DetectHtmlOptions::default());
     let took = start.elapsed();
     eprintln!("{took:?} for {} KB", html.len() / 1024);
-    assert!(took.as_secs() < 30, "{took:?}");
+    // A debug build on a slow machine takes up to 43 s for one of these; the loops that this is about took minutes.
+    assert!(took.as_secs() < 120, "{took:?}");
     found
 }
 
