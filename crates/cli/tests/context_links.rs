@@ -1159,12 +1159,13 @@ fn installs_stay_in_the_project() {
     // Nothing left to install.
     let (code, said) = install(&["install", "-y", "--project", "--no-hooks", "--providers=claude"]);
     assert!(code == 1 && said.contains("is a link that leads out"), "{said}");
-    // Without `--force`, what lies behind the link does not count as installed.
+    // Without `--force` or a named provider, what lies behind the link does not count as installed.
     std::fs::remove_dir_all(repo.join(".cursor")).unwrap();
+    std::fs::create_dir_all(repo.join(".cursor")).unwrap();
     std::fs::remove_file(repo.join(".claude/agents")).unwrap();
     reset();
     link(home.join("shared/skills"), &repo.join(".claude/skills"));
-    let (code, said) = install(&["install", "-y", "--project", "--no-hooks", "--providers=claude,cursor"]);
+    let (code, said) = install(&["install", "-y", "--project", "--no-hooks"]);
     assert!(code == 0 && repo.join(".cursor/skills/impeccable/SKILL.md").exists(), "{said}");
     // A folder that the engine does not write to may be anywhere; that of the commands may not.
     link(home.join("shared"), &repo.join(".cursor/commands"));
