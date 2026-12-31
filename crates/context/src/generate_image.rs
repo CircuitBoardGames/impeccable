@@ -806,6 +806,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The embed writes the image a second time. When that fails, the image of the first write is whole and the line says what is there.
+    #[test]
+    fn a_failed_embed_leaves_the_image_whole_and_is_said() {
+        let _proxy_lock = crate::http::PROXY_ENV_LOCK.lock().unwrap();
+        let dir = temp("no-embed");
+        // The name fits, and so does its sidecar's; the temporary file beside it has a longer one and cannot be made.
+        let out = format!("{}.png", "x".repeat(245));
+        let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAYAAAD5PA/NAAAAGklEQVR4nGP4////f7mAigYGBgaG/////wMAUdQJXhk2RAEAAAAASUVORK5CYII=";
+        let image = base64_decode(b64);
+        let answer = format!(r#"{{"data":[{{"b64_json":"{b64}"}}]}}"#);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let handle = std::thread::spawn(move || server.recv_timeout(Duration::from_secs(10)).unwrap().expect("a request").respond(tiny_http::Response::from_string(answer)).unwrap());
+        let (mut io, captured) = Io::captured("", dir.clone(), Env::from([("OPENAI_API_KEY".into(), "test-key".into())]));
+        let exit = run_with_api_base(&["--prompt", "p", "--out", &out].map(String::from), &mut io, &base);
+        handle.join().unwrap();
+        let text = |b: &std::cell::RefCell<Vec<u8>>| String::from_utf8(b.borrow().clone()).unwrap();
+        assert_eq!(exit, 0, "{}", text(&captured.stderr));
+        assert!(text(&captured.stderr).contains("failed to embed prompt"), "{}", text(&captured.stderr));
+        assert!(!text(&captured.stdout).contains("prompt embedded"), "{}", text(&captured.stdout));
+        assert_eq!(std::fs::read(dir.join(&out)).unwrap(), image);
+
+        let (mut io, captured) = Io::captured("", dir.clone(), Env::new());
+        assert_eq!(crate::embed_prompt::run(&[out.clone(), "--prompt".into(), "p".into()], &mut io), 1);
+        assert_eq!(text(&captured.stdout), "");
+        assert!(text(&captured.stderr).starts_with("Error: "), "{}", text(&captured.stderr));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn fake_mode_never_requests_a_url_ref() {
         let _proxy_lock = crate::http::PROXY_ENV_LOCK.lock().unwrap();

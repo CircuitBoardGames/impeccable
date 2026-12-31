@@ -23,7 +23,7 @@ use crate::comp_spec::{load_spec, prepare_plate_reference, PlateReference, BUILD
 use crate::displacement::{Displacement, Rect as DRect};
 use crate::font_match::choice_stamped;
 use crate::entry_capture::{CapturedEntry, EntryRenderer, EntryRequest, EntryStage};
-use crate::markup::{css_name, css_string, html_escape};
+use crate::markup::{css_name, css_string, html_escape, path_url};
 use crate::util::{self, arg, flag, round, to_fixed};
 
 pub const PHASES: [&str; 8] =
@@ -988,10 +988,12 @@ fn organic_clip_regions(io: &Io, artifact_file: &str, spec: &Value, scan: Organi
 
 // ---- scaffold --------------------------------------------------------------
 
-/// A font weight that is one CSS token. The spec can hold any text there, and anything else counts as the regular weight.
+/// A font weight that is a number, as CSS and the font link both take it: the link answers 400 for every face when one weight is
+/// another word. The spec can hold any text there, or none, and that counts as the regular weight.
 fn weight_token(chosen: &Value) -> String {
     let weight = util::fmt_value(chosen.get("weight").unwrap_or(&Value::Null));
-    if !weight.is_empty() && weight.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') { weight } else { "400".into() }
+    let number = weight.parse::<f64>().ok().filter(|_| weight.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    if number.is_some_and(|n| (1. ..=1000.).contains(&n)) { weight } else { "400".into() }
 }
 
 fn relpath(from_dir: &str, to: &str) -> String {
@@ -1084,11 +1086,11 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
         let medium = rr.get("medium").and_then(Value::as_str).unwrap_or("");
         let plate = rr.get("plate").and_then(Value::as_str).unwrap_or("");
         if medium == "raster" && kind != "texture" {
-            let src = if !plate.is_empty() { relpath(&dir, plate) } else { String::new() };
+            let src = if !plate.is_empty() { path_url(&relpath(&dir, plate)) } else { String::new() };
             let object_pos = if kind == "image" { "center" } else { "top left" };
             body_parts.push(format!("  <figure class=\"r-{id} region plate\" data-region=\"{id_html}\"><img src=\"{}\" alt=\"\" style=\"width:100%;height:100%;object-fit:contain;object-position:{object_pos}\"></figure>", html_escape(&src)));
         } else if kind == "texture" {
-            let src = if !plate.is_empty() { relpath(&dir, plate) } else { String::new() };
+            let src = if !plate.is_empty() { path_url(&relpath(&dir, plate)) } else { String::new() };
             body_parts.push(format!("  <div class=\"r-{id} region texture\" data-region=\"{id_html}\" style=\"background-image:url('{}');background-repeat:repeat\"></div>", html_escape(&css_string(&src))));
         } else if kind == "text" {
             let style = [
@@ -3612,7 +3614,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 format!("{w}x{h}")
             });
             io.out(&format!("SCAFFOLD {}\n", out.dir));
-            io.out(&format!("  {}   one custom property set per region (--r-<id>-x/y/w/h in % of the comp; --r-<id>-cap, --r-<id>-font, --r-<id>-weight where measured); bind these to your own markup\n", out.css));
+            io.out(&format!("  {}   one custom property set per region (--r-<id>-x/y/w/h in % of the comp; --r-<id>-cap, --r-<id>-font, --r-<id>-weight where measured; a character of the id other than a letter, digit, - or _ is written as _ and its hex code); bind these to your own markup\n", out.css));
             io.out(&format!("  {}  a reference page: every region positioned at its box inside a {bp} frame, plates placed with object-fit: contain, text slots at the measured cap height in the ranked face\n", out.html));
             io.out("  The reference is a check, not the page: keep your own semantic structure and bind the numbers to it (an element per region, its box from the properties). Overlapping boxes are overlapping boxes. What the gate reads is pixels; a page that lands each region at its box passes whatever markup it uses.\n");
             0

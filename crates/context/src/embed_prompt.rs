@@ -2,11 +2,16 @@
 
 use crate::jsp;
 use crate::util::{exists, iso_now, json_pretty, read_dir_names, utf16_len};
-use impeccable_common::Io;
+use impeccable_common::{fsx::write_atomic, Io};
 use serde_json::{Map, Value};
 use std::io::Read;
 
 const KEYWORD: &[u8] = b"impeccable:prompt";
+
+fn not_written(io: &mut Io, file: &str, e: &std::io::Error) -> i32 {
+    io.err(&format!("Error: {}\n", crate::util::node_read_error(file, e)));
+    1
+}
 
 fn crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
@@ -310,7 +315,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 o.extend_from_slice(&buf[iend..]);
                 o
             };
-            let _ = std::fs::write(&file_abs, out);
+            // Beside the image and then in its place: a write that fails half way must not cut off an image that was paid for.
+            if let Err(e) = write_atomic(&file_abs, &out) {
+                return not_written(io, &file, &e);
+            }
             io.out(&format!("EMBEDDED: {} (png tEXt, {} chars)\n", file, plen));
             0
         } else if jpeg {
@@ -327,14 +335,18 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             let mut out = buf[..2].to_vec();
             out.extend_from_slice(&com);
             out.extend_from_slice(&buf[2..]);
-            let _ = std::fs::write(&file_abs, out);
+            if let Err(e) = write_atomic(&file_abs, &out) {
+                return not_written(io, &file, &e);
+            }
             io.out(&format!("EMBEDDED: {} (jpeg COM, {} chars)\n", file, plen));
             0
         } else {
             let mut m = Map::new();
             m.insert("prompt".into(), Value::String(prompt));
             m.insert("createdAt".into(), Value::String(iso_now()));
-            let _ = std::fs::write(&sidecar_abs, json_pretty(&Value::Object(m)));
+            if let Err(e) = std::fs::write(&sidecar_abs, json_pretty(&Value::Object(m))) {
+                return not_written(io, &sidecar, &e);
+            }
             io.out(&format!("EMBEDDED: {} (sidecar fallback for this format)\n", sidecar));
             0
         }

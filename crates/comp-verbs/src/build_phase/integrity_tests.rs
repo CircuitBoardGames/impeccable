@@ -2077,7 +2077,10 @@ fn a_scaffold_holds_the_values_of_a_committed_spec_as_text_only() {
 
 #[test]
 fn a_scaffold_positions_a_region_whose_id_is_no_slug() {
-    let (html, css) = scaffold_of("Hero title v1.2", "words", "a.png", "Inter", json!(400), "#fff000");
+    let (html, css) = scaffold_of("Hero title v1.2", "words", "a/50% #1.png", "Inter", Value::Null, "#fff000");
+    // Its plate's name is a path to the browser, and a face with no weight does not break the link the faces share.
+    assert_eq!(html.matches("a/50%25 %231.png").count(), 2, "{html}");
+    assert!(html.contains("family=Inter:wght@400&display=swap") && css.contains("-weight: 400;"), "{html}\n{css}");
     let class = html.split("<div class=\"").nth(1).unwrap().split(' ').next().unwrap();
     assert_eq!(class, "r-Hero_20title_20v1_2e2");
     assert!(html.contains("data-region=\"Hero title v1.2\"") && css.contains(&format!(".{class} {{ position: absolute; left: var(--{class}-x);")) && css.contains(&format!("  --{class}-x: 10.000%;")), "{html}\n{css}");
