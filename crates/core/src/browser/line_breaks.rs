@@ -18,7 +18,7 @@
 use super::dom::{ancestors_inclusive, matches_or_false, renders_no_text, tag_lower, Dom, DomChild, ElId, Rect};
 use super::quality::{is_atomic_inline, is_visually_hidden, rendered_text_len};
 use super::text_geometry::{holds_only_phrasing, phrasing_holds_break};
-use crate::checks::css_scan::enclosing_css_selector;
+use crate::checks::css_scan::EnclosingSelectors;
 use crate::checks::rules::{is_heading_tag, RuleHit};
 use crate::checks::text_rules::is_cjk_text;
 use crate::js::{self, math_round, number_to_string};
@@ -181,7 +181,7 @@ fn winning_decl(decls: &[WrapDecl]) -> Option<WrapDecl> {
 /// The `text-wrap` declarations of the page's `<style>` rules with the
 /// selector of each, in source order, read once per scan and only when a
 /// straggler candidate first asks in a browser that dropped `pretty`. Each
-/// declaration's rule is the one [`enclosing_css_selector`] names: a rule
+/// declaration's rule is the one [`EnclosingSelectors`] names: a rule
 /// under a grouping at-rule counts (its condition is not evaluated), a rule
 /// nested in a style rule does not.
 #[derive(Debug, Default)]
@@ -203,11 +203,13 @@ impl TextWrapRules {
 /// removed first so a commented-out declaration names no rule.
 fn text_wrap_rules(css: &str) -> Vec<(String, WrapDecl)> {
     let css = CSS_COMMENT_RE.replace_all(css, "");
+    let selectors = std::cell::OnceCell::new();
     PRETTY_WRAP_RE
         .captures_iter(&css)
         .filter_map(|c| {
             let value = c.get(1).unwrap();
-            Some((enclosing_css_selector(&css, value.start())?, wrap_decl(value.as_str())))
+            let selector = selectors.get_or_init(|| EnclosingSelectors::new(&css)).at(value.start())?;
+            Some((selector, wrap_decl(value.as_str())))
         })
         .collect()
 }

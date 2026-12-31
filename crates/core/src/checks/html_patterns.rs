@@ -3,11 +3,11 @@
 //! `checkHtmlPatterns` (the browser / static shared pattern pass).
 
 use crate::checks::css_scan::{
-    enclosing_css_selector, scan_css_text_for_buried_raster, scan_css_text_for_glow_with,
+    scan_css_text_for_buried_raster, scan_css_text_for_glow_with,
     scan_css_text_for_inset_stripe, scan_css_text_for_marquee,
     scan_css_text_for_organic_clip_path, scan_css_text_for_pseudo_stripe,
     scan_css_text_for_pulsing_dot, scan_css_text_for_radial_halo_with,
-    PatternFinding,
+    EnclosingSelectors, PatternFinding,
 };
 use crate::checks::rules::{RuleHit, ANY, B, BEZIER_RE, D, DOT, W};
 use crate::js::{self, ci, math_round, number_to_string, parse_float, parse_int, WS, WS_CHARS};
@@ -719,6 +719,9 @@ pub fn check_html_patterns_picking(
     let style_text = corpora.style_text.as_str();
     let class_text = corpora.class_text.as_str();
     let mut findings: Vec<PatternFinding> = Vec::new();
+    // Read once, and only for a page with a finding that has a place.
+    let selectors = std::cell::OnceCell::new();
+    let enclosing = |index: usize| selectors.get_or_init(|| EnclosingSelectors::new(style_text)).at(index);
 
     // --- Color ---
     if PURPLE_HEX_RE.is_match(style_text) {
@@ -727,7 +730,7 @@ pub fn check_html_patterns_picking(
             findings.push(pf(
                 "ai-color-palette",
                 "Purple/violet accent colors detected".to_string(),
-                enclosing_css_selector(style_text, idx),
+                enclosing(idx),
             ));
         }
     }
@@ -740,7 +743,7 @@ pub fn check_html_patterns_picking(
             findings.push(pf(
                 "gradient-text",
                 "background-clip: text + gradient".to_string(),
-                enclosing_css_selector(style_text, gm.start()),
+                enclosing(gm.start()),
             ));
             break;
         }
@@ -857,7 +860,7 @@ pub fn check_html_patterns_picking(
         let finding = pf(
             "bounce-easing",
             format!("animation: {}", label),
-            enclosing_css_selector(style_text, bm.get(0).unwrap().start()),
+            enclosing(bm.get(0).unwrap().start()),
         );
         offered += 1;
         if stands(&finding) {
@@ -883,7 +886,7 @@ pub fn check_html_patterns_picking(
                     "cubic-bezier({}, {}, {}, {})",
                     &bm[1], &bm[2], &bm[3], &bm[4]
                 ),
-                enclosing_css_selector(style_text, bm.get(0).unwrap().start()),
+                enclosing(bm.get(0).unwrap().start()),
             );
             offered += 1;
             if stands(&finding) {
@@ -911,7 +914,7 @@ pub fn check_html_patterns_picking(
     findings.extend(
         glow_hits
             .iter()
-            .map(|h| pf("dark-glow", h.snippet.clone(), enclosing_css_selector(style_text, h.index)))
+            .map(|h| pf("dark-glow", h.snippet.clone(), enclosing(h.index)))
             .take(PICK_MAX_CANDIDATES)
             .find(|f| stands(f)),
     );
@@ -919,7 +922,7 @@ pub fn check_html_patterns_picking(
     findings.extend(
         halo_hits
             .iter()
-            .map(|h| pf("radial-halo", h.snippet.clone(), enclosing_css_selector(style_text, h.index)))
+            .map(|h| pf("radial-halo", h.snippet.clone(), enclosing(h.index)))
             .take(PICK_MAX_CANDIDATES)
             .find(|f| stands(f)),
     );
@@ -936,7 +939,7 @@ pub fn check_html_patterns_picking(
                 pf(
                     "repeating-stripes-gradient",
                     "repeating-gradient decorative stripes".to_string(),
-                    enclosing_css_selector(style_text, sm.start()),
+                    enclosing(sm.start()),
                 )
             })
             .take(PICK_MAX_CANDIDATES)
@@ -946,7 +949,7 @@ pub fn check_html_patterns_picking(
     // --- Generated-UI tells: two-axis grid-line background ---
     findings.extend(
         crate::checks::css_scan::grid_background_hits(style_text)
-            .map(|h| pf("codex-grid-background", h.snippet.clone(), enclosing_css_selector(style_text, h.index)))
+            .map(|h| pf("codex-grid-background", h.snippet.clone(), enclosing(h.index)))
             .take(PICK_MAX_CANDIDATES)
             .find(|f| stands(f)),
     );

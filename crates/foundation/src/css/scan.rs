@@ -5,13 +5,15 @@
 use crate::css::measures::{resolve_var_refs_within, Budget, VarValue};
 use crate::js::{self, ci, math_max, math_min, parse_float, WS, WS_CHARS};
 use crate::js_ext_a::{
-    is_word_byte, last_index_of_byte, split_commas_outside_parens, split_ws, JsMap,
+    is_word_byte, split_commas_outside_parens, split_ws, JsMap,
 };
 use crate::rules::types::{ANY, B};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
@@ -27,6 +29,8 @@ pub struct CustomProps {
     /// In the order of the text.
     names: Vec<String>,
     budget: Budget,
+    /// Where a name is looked up that is not here.
+    wider: Option<Rc<CustomProps>>,
 }
 
 impl Default for CustomProps {
@@ -37,10 +41,15 @@ impl Default for CustomProps {
 
 impl CustomProps {
     pub fn new() -> Self {
-        CustomProps { values: HashMap::new(), names: Vec::new(), budget: Budget::new(4 << 20) }
+        CustomProps { values: HashMap::new(), names: Vec::new(), budget: Budget::new(4 << 20), wider: None }
+    }
+    /// These over `wider`, for `get` and what resolves a value. The others know nothing of it. It is shared, as the properties of a
+    /// checkout are under those of each of its packages (impeccable#171).
+    pub fn over(&self, wider: Rc<CustomProps>) -> Self {
+        CustomProps { wider: Some(wider), ..self.clone() }
     }
     pub fn get(&self, name: &str) -> Option<&String> {
-        self.values.get(name)
+        self.values.get(name).or_else(|| self.wider.as_ref()?.get(name))
     }
     pub fn has(&self, name: &str) -> bool {
         self.values.contains_key(name)
@@ -92,10 +101,6 @@ pub struct PatternFinding {
     /// Byte offset into the scanned CSS text.
     pub index: Option<usize>,
     pub severity: Option<String>,
-}
-
-fn u8_at(s: &str, i: usize) -> Option<u8> {
-    s.as_bytes().get(i).copied()
 }
 
 /// The vendor prefixes a property token may carry and still be the property.
@@ -162,39 +167,134 @@ re!(
 );
 
 /// JS: checks.mjs#enclosingCssSelector. `index` is a byte offset into
-/// `css_text` (JS passes a UTF-16 index; callers here convert).
+/// `css_text` (JS passes a UTF-16 index; callers here convert). For more than
+/// one place of a text there is [`EnclosingSelectors`].
 pub fn enclosing_css_selector(css_text: &str, index: usize) -> Option<String> {
-    if css_text.is_empty() {
-        return None;
+    EnclosingSelectors::new(css_text).at(index)
+}
+
+/// [`enclosing_css_selector`] for all places of a text. What is before a place decides, so for thousands of them the text was read
+/// thousands of times (impeccable#165): here it is read once.
+pub struct EnclosingSelectors<'a> {
+    css: &'a str,
+    /// One for each `{`, in order.
+    opens: Vec<Open>,
+    /// The last `{` that was asked for, with its selector: one rule can have thousands of places.
+    last: RefCell<Option<(usize, Option<String>)>>,
+}
+
+struct Open {
+    at: usize,
+    /// The first `}` after it, or `usize::MAX`.
+    close: usize,
+    /// Where its selector starts: after the last `}`, `;` or `{` before it, as the first rule inside `@media (...) {` or
+    /// `@supports (...) {` follows the at-rule's own brace, not a declaration. None where another block than a grouping at-rule
+    /// (`@media`, `@supports`, `@layer`, …) encloses it: inside a style rule (`.card { & > .stripe { … } }`, CSS nesting) the
+    /// selector means nothing without its parent, so the match stays unscoped as before.
+    selector: Option<usize>,
+}
+
+/// Where [`EnclosingSelectors`] is in the text. A brace or semicolon in a quoted string (`[data-template*="{"]`, an at-rule header's
+/// `@supports (content: "a;b")`) or escaped (`\{`) opens, closes and ends nothing.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    quote: Option<char>,
+    escaped: bool,
+    /// The start of what can be a selector or the header of an at-rule.
+    head: usize,
+    /// Whether that begins with `@`, once there is something of it.
+    at_rule: Option<bool>,
+    /// How many of the open blocks are no at-rule.
+    rules: usize,
+}
+
+impl<'a> EnclosingSelectors<'a> {
+    pub fn new(css: &'a str) -> Self {
+        let mut all = EnclosingSelectors { css, opens: Vec::new(), last: RefCell::new(None) };
+        let (mut place, mut blocks, mut at) = (Place::default(), Vec::new(), 0);
+        for comment in SELECTOR_COMMENT_RE.find_iter(css) {
+            all.read(at..comment.start(), &mut place, &mut blocks);
+            // Delimiters inside comments are ignored, but a comment ends after a `{` that is in it: for that one it is text.
+            let (mut inside, open) = (place, blocks.len());
+            let closed = all.read(comment.range(), &mut inside, &mut blocks);
+            blocks.truncate(open - closed.len());
+            blocks.extend(closed.into_iter().rev());
+            place.escaped = false;
+            at = comment.end();
+        }
+        all.read(at..css.len(), &mut place, &mut blocks);
+        let (mut close, mut before) = (usize::MAX, css.len());
+        for open in all.opens.iter_mut().rev() {
+            close = css[open.at..before].find('}').map_or(close, |i| open.at + i);
+            (open.close, before) = (close, open.at);
+        }
+        all
     }
-    let open = last_index_of_byte(css_text, b'{', index)?;
-    // A match inside an inline style fragment (`style="…"` appended to the
-    // corpus by buildHtmlPatternCorpora) has no enclosing rule; the previous
-    // `{` belongs to some other selector.
-    if let Some(close_before_index) = last_index_of_byte(css_text, b'}', index) {
-        if close_before_index > open {
+
+    /// Goes on over `range`. `blocks` are the open ones, true for an at-rule. Gives those that were there before and that it closed, the
+    /// innermost first.
+    fn read(&mut self, range: std::ops::Range<usize>, place: &mut Place, blocks: &mut Vec<bool>) -> Vec<bool> {
+        let (mut closed, mut kept) = (Vec::new(), blocks.len());
+        let css = self.css;
+        for (i, c) in css[range.clone()].char_indices() {
+            let i = range.start + i;
+            if c == '{' {
+                self.opens.push(Open { at: i, close: 0, selector: (place.rules == 0).then_some(place.head) });
+            }
+            if place.at_rule.is_none() && !js::is_js_whitespace(c) {
+                place.at_rule = Some(c == '@');
+            }
+            if std::mem::take(&mut place.escaped) {
+                continue;
+            }
+            match (place.quote, c) {
+                (_, '\\') => place.escaped = true,
+                // A newline ends an unterminated string in CSS, so one stray
+                // quote cannot swallow the rest of the sheet.
+                (Some(quote), _) => place.quote = Some(quote).filter(|quote| c != *quote && c != '\n'),
+                (None, '"' | '\'') => place.quote = Some(c),
+                (None, '{' | '}' | ';') => {
+                    if c == '{' {
+                        let at_rule = place.at_rule == Some(true);
+                        place.rules += usize::from(!at_rule);
+                        blocks.push(at_rule);
+                    } else if c == '}' {
+                        if let Some(at_rule) = blocks.pop() {
+                            place.rules -= usize::from(!at_rule);
+                            if blocks.len() < kept {
+                                closed.push(at_rule);
+                                kept = blocks.len();
+                            }
+                        }
+                    }
+                    (place.head, place.at_rule) = (i + 1, None);
+                }
+                _ => {}
+            }
+        }
+        closed
+    }
+
+    /// The selector of the rule around the byte `index`.
+    pub fn at(&self, index: usize) -> Option<String> {
+        let open = &self.opens[self.opens.partition_point(|open| open.at <= index).checked_sub(1)?];
+        // A match inside an inline style fragment (`style="…"` appended to the
+        // corpus by buildHtmlPatternCorpora) has no enclosing rule; the previous
+        // `{` belongs to some other selector.
+        if open.close <= index {
             return None;
         }
+        let mut last = self.last.borrow_mut();
+        if last.as_ref().is_none_or(|(at, _)| *at != open.at) {
+            *last = Some((open.at, open.selector.and_then(|start| selector_text(&self.css[start..open.at]))));
+        }
+        last.as_ref()?.1.clone()
     }
-    // Ignore delimiters inside comments when locating the previous
-    // declaration. Blanking each comment to its own length keeps every index
-    // into the original source valid (#709).
-    let before_open = SELECTOR_COMMENT_RE.replace_all(&css_text[..open], |c: &regex::Captures| {
-        " ".repeat(c[0].len())
-    });
-    // The selector starts after the last `}`, `;` or `{` before its block:
-    // the first rule inside `@media (...) {` or `@supports (...) {` follows
-    // the at-rule's own brace, not a declaration.
-    // A delimiter in a quoted string (`[data-template*="{"]`) or escaped
-    // (`\{`) bounds nothing.
-    let slice_start = last_unquoted_delimiter(&before_open, b"{};").map(|p| p + 1).unwrap_or(0);
-    // Only a grouping at-rule may enclose the rule. Inside a style rule
-    // (`.card { & > .stripe { … } }`, CSS nesting) the selector means
-    // nothing without its parent, so the match stays unscoped as before.
-    if !enclosed_only_by_at_rules(&before_open[..slice_start]) {
-        return None;
-    }
-    let no_comments = SELECTOR_COMMENT_RE.replace_all(&css_text[slice_start..open], "");
+}
+
+/// What stands before a `{`, where it is the selector of a style rule.
+fn selector_text(before_open: &str) -> Option<String> {
+    let no_comments = SELECTOR_COMMENT_RE.replace_all(before_open, "");
     let raw_trim = js::trim(&no_comments);
     let raw = WS_RUN_RE.replace_all(raw_trim, " ").into_owned();
     if raw.is_empty()
@@ -235,49 +335,6 @@ fn last_unquoted_delimiter(css: &str, delims: &[u8]) -> Option<usize> {
         i += 1;
     }
     last
-}
-
-/// Whether every block still open at the end of `css` (comments already
-/// blanked) is a grouping at-rule (`@media`, `@supports`, `@layer`, …):
-/// the header before each unclosed `{` starts with `@`.
-fn enclosed_only_by_at_rules(css: &str) -> bool {
-    let bytes = css.as_bytes();
-    // Each open block as (where its header starts, its `{`).
-    let mut open: Vec<(usize, usize)> = Vec::new();
-    // A brace or semicolon in a quoted string (`content: "{"`, an at-rule
-    // header's `@supports (content: "a;b")`) or escaped (`\{`) opens,
-    // closes and ends nothing.
-    let mut quote: Option<u8> = None;
-    let mut head_start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 2;
-            continue;
-        }
-        match quote {
-            // A newline ends an unterminated string, as in
-            // [`last_unquoted_delimiter`].
-            Some(q) if b == q || b == b'\n' => quote = None,
-            Some(_) => {}
-            None => match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'{' => {
-                    open.push((head_start, i));
-                    head_start = i + 1;
-                }
-                b'}' => {
-                    open.pop();
-                    head_start = i + 1;
-                }
-                b';' => head_start = i + 1,
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-    open.iter().all(|&(start, brace)| js::trim(&css[start..brace]).starts_with('@'))
 }
 
 // ─── Rule-block helpers ─────────────────────────────────────────────────────
@@ -409,6 +466,7 @@ re!(
 /// JS: checks.mjs#collectMarqueeKeyframes (a Set, in insertion order)
 pub fn collect_marquee_keyframes(content: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut pos = 0usize;
     while let Some(m) = KEYFRAMES_RE.captures_at(content, pos) {
         let after = m.get(0).unwrap().end();
@@ -437,9 +495,9 @@ pub fn collect_marquee_keyframes(content: &str) -> Vec<String> {
             pct[0].abs()
         };
         if travel_pct >= 20.0 {
-            let name = m[1].to_string();
-            if !names.contains(&name) {
-                names.push(name);
+            let name = m.get(1).unwrap().as_str();
+            if seen.insert(name) {
+                names.push(name.to_string());
             }
         }
     }
@@ -908,151 +966,175 @@ re!(ID_TOKEN_RE, r"#([A-Za-z_][A-Za-z0-9_-]*)");
 
 re!(CLASS_TOKEN_RE, r"\.([A-Za-z_][A-Za-z0-9_-]*)");
 
-/// Iterate JS `/<[a-zA-Z][^>]*\b<attr>\s*=\s*["']…["']/gi` matches. With
-/// `exact` the value must equal `needle` (ASCII case-insensitive); otherwise
-/// the value is the run of non-quote chars and must contain `needle` as a
-/// `[\w-]`-delimited token. Yields match start offsets in scan order,
-/// advancing past each match the way `lastIndex` does.
-fn attr_tag_match_starts(content: &str, attr: &str, needle: &str, exact: bool) -> Vec<usize> {
-    let bytes = content.as_bytes();
-    let n = bytes.len();
-    let mut starts = Vec::new();
-    let mut pos = 0usize;
-    let is_quote = |b: u8| b == b'"' || b == b'\'';
-    // Linear, not quadratic (impeccable#36). Every tag start between two `>` shares one `tag_end`, and whether a
-    // position q is a matching attribute does not depend on the start. So a span's backward scan, run for its
-    // FIRST start, already finds the greatest matching q in the span. If there is one, that start matches and pos
-    // jumps past q, so no later start in the span can match; if there is none, a later start (a narrower range)
-    // cannot match either. Every later start in an already-scanned span therefore fails without a scan, which is
-    // what the per-start scan used to recompute from scratch. `<a<a<a…` with no `>` was O(n^2) here (deepsec), and
-    // the JS regex this mirrors is no better.
-    let mut tag_end_cache: Option<usize> = None;
-    let mut scanned_span: Option<usize> = None; // the tag_end of the span whose backward scan has run
-    while pos < n {
-        // Next `<` followed by an ASCII letter.
-        let start = match (pos..n)
-            .find(|&i| bytes[i] == b'<' && i + 1 < n && bytes[i + 1].is_ascii_alphabetic())
-        {
-            Some(s) => s,
-            None => break,
-        };
-        // Starts only move forward, so the first `>` after an earlier start is still the first after this one
-        // until this start reaches it.
-        let tag_end = match tag_end_cache {
-            Some(t) if start < t => t,
-            _ => {
-                let t = (start + 1..n).find(|&i| bytes[i] == b'>').unwrap_or(n);
-                tag_end_cache = Some(t);
-                t
+/// The attributes of one name in a page's markup by their values. JS reads the page again for each value, and a style sheet can ask for
+/// thousands (impeccable#165): `/<[a-zA-Z][^>]*\b<attr>\s*=\s*["']…["']/gi`, where the value is an id (ASCII case-insensitive) or holds
+/// a class as a `[\w-]`-delimited token.
+struct Attributes {
+    /// Where each tag starts: a `<` before an ASCII letter.
+    tags: Vec<usize>,
+    all: Vec<Attribute>,
+    /// The places in `all`, by the values in lower case.
+    by_value: HashMap<String, Vec<usize>>,
+}
+
+struct Attribute {
+    at: usize,
+    /// After the quote that closes its value.
+    end: usize,
+    /// Between which `>` it is.
+    tag: (usize, usize),
+}
+
+impl Attributes {
+    /// `tokens`: a value is looked up by each of its tokens, and not as a whole.
+    fn read(content: &str, attr: &str, tokens: bool) -> Self {
+        let bytes = content.as_bytes();
+        let n = bytes.len();
+        let mut read = Attributes { tags: Vec::new(), all: Vec::new(), by_value: HashMap::new() };
+        let (mut from, mut unclosed) = (0, 0);
+        for q in 0..n {
+            match bytes[q] {
+                b'>' => {
+                    read.all[unclosed..].iter_mut().for_each(|a| a.tag.1 = q);
+                    (from, unclosed) = (q + 1, read.all.len());
+                    continue;
+                }
+                b'<' if bytes.get(q + 1).is_some_and(u8::is_ascii_alphabetic) => {
+                    read.tags.push(q);
+                    continue;
+                }
+                _ => {}
             }
-        };
-        if scanned_span == Some(tag_end) {
-            pos = start + 1;
-            continue;
-        }
-        scanned_span = Some(tag_end);
-        // Candidate attribute positions q in (start+1, tag_end], last first
-        // (greedy `[^>]*` backtracks from the longest prefix).
-        let mut found: Option<usize> = None;
-        let mut q = tag_end;
-        while q > start + 2 {
-            q -= 1;
-            if q + attr.len() > n || is_word_byte(bytes[q - 1]) {
-                continue;
-            }
-            if !bytes[q..q + attr.len()].eq_ignore_ascii_case(attr.as_bytes()) {
+            if q == 0 || q + attr.len() > n || is_word_byte(bytes[q - 1]) || !bytes[q..q + attr.len()].eq_ignore_ascii_case(attr.as_bytes()) {
                 continue;
             }
             // `\s*=\s*["']`
-            let mut k = q + attr.len();
-            k += content.len() - k - js::trim_start(&content[k..]).len();
-            if u8_at(content, k) != Some(b'=') {
-                continue;
+            let Some(value) = js::trim_start(&content[q + attr.len()..]).strip_prefix('=').map(js::trim_start) else { continue };
+            let Some(value) = value.strip_prefix(['"', '\'']) else { continue };
+            // Without a closing quote it is none.
+            let Some(len) = value.find(['"', '\'']) else { continue };
+            for one in value[..len].split(|c: char| tokens && !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))) {
+                let places = read.by_value.entry(one.to_ascii_lowercase()).or_default();
+                if places.last() != Some(&read.all.len()) {
+                    places.push(read.all.len());
+                }
             }
-            k += 1;
-            k += content.len() - k - js::trim_start(&content[k..]).len();
-            if !u8_at(content, k).is_some_and(is_quote) {
-                continue;
-            }
-            k += 1;
-            let value_start = k;
-            let mut value_end = value_start;
-            while value_end < n && !is_quote(bytes[value_end]) {
-                value_end += 1;
-            }
-            if value_end >= n {
-                continue; // no closing quote
-            }
-            let value = &content[value_start..value_end];
-            let ok = if exact {
-                value.eq_ignore_ascii_case(needle)
-            } else {
-                value_contains_token(value, needle)
-            };
-            if ok {
-                found = Some(value_end + 1);
-                break;
-            }
+            read.all.push(Attribute { at: q, end: n - value.len() + len + 1, tag: (from, n) });
         }
-        match found {
-            Some(end) => {
-                starts.push(start);
-                pos = end.max(start + 1);
-            }
-            None => pos = start + 1,
-        }
+        read
     }
-    starts
+
+    /// Where the tags start that JS finds for this value, one after the other: it goes on behind the last such attribute of a tag.
+    fn tag_starts(&self, value: &str) -> Vec<usize> {
+        let places = self.by_value.get(&value.to_ascii_lowercase()).map_or(&[][..], Vec::as_slice);
+        let (mut starts, mut pos, mut i) = (Vec::new(), 0, 0);
+        while let Some(attribute) = places.get(i).map(|place| &self.all[*place]) {
+            let from = attribute.tag.0.max(pos);
+            let start = self.tags.get(self.tags.partition_point(|tag| *tag < from));
+            i += 1;
+            if let Some(start) = start.filter(|start| **start + 2 <= attribute.at) {
+                i += places[i..].partition_point(|place| self.all[*place].at < attribute.tag.1);
+                starts.push(*start);
+                pos = self.all[places[i - 1]].end;
+            }
+        }
+        starts
+    }
 }
 
-/// `[^"']*(?<![\w-])NEEDLE(?![\w-])[^"']*` over a quote-free value, ASCII
-/// case-insensitive.
-fn value_contains_token(value: &str, needle: &str) -> bool {
-    let vb = value.as_bytes();
-    let nl = needle.len();
-    if nl == 0 || vb.len() < nl {
-        return false;
-    }
-    for t in 0..=vb.len() - nl {
-        if !vb[t..t + nl].eq_ignore_ascii_case(needle.as_bytes()) {
-            continue;
+/// The `header` and `nav` elements of a page's markup, for all selectors that are looked up in them.
+pub struct Landmarks<'a> {
+    content: &'a str,
+    /// In order, and none in another.
+    ranges: Vec<(usize, usize)>,
+    ids: OnceCell<Attributes>,
+    classes: OnceCell<Attributes>,
+    /// The answers, by the id (`#x`) or the class (`.x`): many selectors end with the same.
+    known: RefCell<HashMap<String, bool>>,
+}
+
+impl<'a> Landmarks<'a> {
+    /// `ranges` as [`landmark_source_ranges`] gives them.
+    pub fn new(content: &'a str, ranges: &[(usize, usize)]) -> Self {
+        let mut sorted = ranges.to_vec();
+        sorted.sort_unstable();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in sorted {
+            match ranges.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => ranges.push((start, end)),
+            }
         }
-        let before_ok = t == 0 || !is_word_or_dash(vb[t - 1]);
-        let after_ok = t + nl == vb.len() || !is_word_or_dash(vb[t + nl]);
-        if before_ok && after_ok {
-            return true;
-        }
+        Landmarks { content, ranges, ids: OnceCell::new(), classes: OnceCell::new(), known: RefCell::default() }
     }
-    false
+
+    /// JS: checks.mjs#indexInSourceRanges
+    pub fn hold(&self, index: usize) -> bool {
+        self.ranges[..self.ranges.partition_point(|(start, _)| *start <= index)].last().is_some_and(|(_, end)| index < *end)
+    }
+
+    /// JS: checks.mjs#selectorHitsLandmark
+    pub fn hit_by(&self, selector: &str) -> bool {
+        if self.ranges.is_empty() {
+            return false;
+        }
+        let last = SELECTOR_COMBINATOR_RE
+            .split(selector)
+            .filter(|s| !s.is_empty())
+            .last()
+            .unwrap_or("");
+        let Some(token) = ID_TOKEN_RE.find(last).or_else(|| CLASS_TOKEN_RE.find(last)).map(|m| m.as_str()) else {
+            return false;
+        };
+        if let Some(known) = self.known.borrow().get(token) {
+            return *known;
+        }
+        let (kind, name) = token.split_at(1);
+        let attributes = if kind == "#" {
+            self.ids.get_or_init(|| Attributes::read(self.content, "id", false))
+        } else {
+            self.classes.get_or_init(|| Attributes::read(self.content, "class", true))
+        };
+        let hit = attributes.tag_starts(name).into_iter().any(|start| self.hold(start));
+        self.known.borrow_mut().insert(token.to_string(), hit);
+        hit
+    }
 }
 
 /// JS: checks.mjs#selectorHitsLandmark
 pub fn selector_hits_landmark(content: &str, selector: &str, ranges: &[(usize, usize)]) -> bool {
-    if ranges.is_empty() {
-        return false;
-    }
-    let last = SELECTOR_COMBINATOR_RE
-        .split(selector)
-        .filter(|s| !s.is_empty())
-        .last()
-        .unwrap_or("");
-    let id_match = ID_TOKEN_RE.captures(last).map(|m| m[1].to_string());
-    let class_match = CLASS_TOKEN_RE.captures(last).map(|m| m[1].to_string());
-    let starts = if let Some(id) = id_match {
-        attr_tag_match_starts(content, "id", &id, true)
-    } else if let Some(cls) = class_match {
-        attr_tag_match_starts(content, "class", &cls, false)
-    } else {
-        return false;
-    };
-    starts
-        .into_iter()
-        .any(|s| index_in_source_ranges(s, ranges))
+    Landmarks::new(content, ranges).hit_by(selector)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::js_ext_a::last_index_of_byte;
+
+    fn u8_at(s: &str, i: usize) -> Option<u8> {
+        s.as_bytes().get(i).copied()
+    }
+
+    /// `[^"']*(?<![\w-])NEEDLE(?![\w-])[^"']*` over a quote-free value, ASCII
+    /// case-insensitive.
+    fn value_contains_token(value: &str, needle: &str) -> bool {
+        let vb = value.as_bytes();
+        let nl = needle.len();
+        if nl == 0 || vb.len() < nl {
+            return false;
+        }
+        for t in 0..=vb.len() - nl {
+            if !vb[t..t + nl].eq_ignore_ascii_case(needle.as_bytes()) {
+                continue;
+            }
+            let before_ok = t == 0 || !is_word_or_dash(vb[t - 1]);
+            let after_ok = t + nl == vb.len() || !is_word_or_dash(vb[t + nl]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        false
+    }
 
     // The function as it was before impeccable#36, kept as the oracle: the linear rewrite must return exactly
     // what the quadratic original did, on every input.
@@ -1130,6 +1212,124 @@ mod tests {
         starts
     }
 
+    // As it was before impeccable#165, when it read all that is before each place.
+    fn reference_enclosing_css_selector(css_text: &str, index: usize) -> Option<String> {
+        if css_text.is_empty() {
+            return None;
+        }
+        let open = last_index_of_byte(css_text, b'{', index)?;
+        // A match inside an inline style fragment (`style="…"` appended to the
+        // corpus by buildHtmlPatternCorpora) has no enclosing rule; the previous
+        // `{` belongs to some other selector.
+        if let Some(close_before_index) = last_index_of_byte(css_text, b'}', index) {
+            if close_before_index > open {
+                return None;
+            }
+        }
+        // Ignore delimiters inside comments when locating the previous
+        // declaration. Blanking each comment to its own length keeps every index
+        // into the original source valid (#709).
+        let before_open = SELECTOR_COMMENT_RE.replace_all(&css_text[..open], |c: &regex::Captures| {
+            " ".repeat(c[0].len())
+        });
+        // The selector starts after the last `}`, `;` or `{` before its block:
+        // the first rule inside `@media (...) {` or `@supports (...) {` follows
+        // the at-rule's own brace, not a declaration.
+        // A delimiter in a quoted string (`[data-template*="{"]`) or escaped
+        // (`\{`) bounds nothing.
+        let slice_start = last_unquoted_delimiter(&before_open, b"{};").map(|p| p + 1).unwrap_or(0);
+        // Only a grouping at-rule may enclose the rule. Inside a style rule
+        // (`.card { & > .stripe { … } }`, CSS nesting) the selector means
+        // nothing without its parent, so the match stays unscoped as before.
+        if !enclosed_only_by_at_rules(&before_open[..slice_start]) {
+            return None;
+        }
+        let no_comments = SELECTOR_COMMENT_RE.replace_all(&css_text[slice_start..open], "");
+        let raw_trim = js::trim(&no_comments);
+        let raw = WS_RUN_RE.replace_all(raw_trim, " ").into_owned();
+        if raw.is_empty()
+            || raw.starts_with('@')
+            || raw.as_bytes()[0].is_ascii_digit()
+            || last_unquoted_delimiter(&raw, b"{}<").is_some()
+        {
+            return None;
+        }
+        if KEYFRAME_STEP_RE.is_match(&raw) || raw.contains('&') {
+            return None;
+        }
+        Some(raw)
+    }
+
+    /// Whether every block still open at the end of `css` (comments already
+    /// blanked) is a grouping at-rule (`@media`, `@supports`, `@layer`, …):
+    /// the header before each unclosed `{` starts with `@`.
+    fn enclosed_only_by_at_rules(css: &str) -> bool {
+        let bytes = css.as_bytes();
+        // Each open block as (where its header starts, its `{`).
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        // A brace or semicolon in a quoted string (`content: "{"`, an at-rule
+        // header's `@supports (content: "a;b")`) or escaped (`\{`) opens,
+        // closes and ends nothing.
+        let mut quote: Option<u8> = None;
+        let mut head_start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            match quote {
+                // A newline ends an unterminated string, as in
+                // [`last_unquoted_delimiter`].
+                Some(q) if b == q || b == b'\n' => quote = None,
+                Some(_) => {}
+                None => match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'{' => {
+                        open.push((head_start, i));
+                        head_start = i + 1;
+                    }
+                    b'}' => {
+                        open.pop();
+                        head_start = i + 1;
+                    }
+                    b';' => head_start = i + 1,
+                    _ => {}
+                },
+            }
+            i += 1;
+        }
+        open.iter().all(|&(start, brace)| js::trim(&css[start..brace]).starts_with('@'))
+    }
+
+    #[test]
+    fn enclosing_selectors_match_the_original_everywhere() {
+        // Comments, quotes and escapes that hide or cut a delimiter, white space that is no ASCII, and nothing that is closed for sure.
+        const PARTS: [&str; 22] = [
+            "{", "}", ";", "{", "}", "/*", "*/", "/", "*", "\"", "'", "\\", "\n", " ", "\u{a0}", "é", "@media x", "@", ".a", "b,", "&", "from",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut some = 0;
+        for _ in 0..20_000 {
+            let len = (next() % 24) as usize;
+            let css: String = (0..len).map(|_| PARTS[(next() % PARTS.len() as u64) as usize]).collect();
+            let all = EnclosingSelectors::new(&css);
+            for index in 0..css.len() + 2 {
+                let found = all.at(index);
+                assert_eq!(found, reference_enclosing_css_selector(&css, index), "{css:?} at {index}");
+                some += usize::from(found.is_some());
+            }
+        }
+        assert!(some > 1_000, "{some}");
+    }
+
     #[test]
     fn attr_tag_match_starts_matches_the_quadratic_original() {
         // A small alphabet that makes tags, attributes, quotes and `>` collide often.
@@ -1165,9 +1365,9 @@ mod tests {
             let content: String = (0..len)
                 .map(|_| PARTS[(next() % PARTS.len() as u64) as usize])
                 .collect();
-            for (attr, needle, exact) in [("id", "x", true), ("class", "x", false)] {
+            for (attr, needle, exact) in [("id", "x", true), ("class", "x", false), ("class", "Y", false)] {
                 assert_eq!(
-                    attr_tag_match_starts(&content, attr, needle, exact),
+                    Attributes::read(&content, attr, !exact).tag_starts(needle),
                     reference_attr_tag_match_starts(&content, attr, needle, exact),
                     "content {content:?}, attr {attr}"
                 );
@@ -1182,8 +1382,7 @@ mod tests {
         // as this test running for minutes and then failing the bound.
         let content = "<a id=\"q\" ".repeat(20_000) + &"<a".repeat(80_000);
         let t = std::time::Instant::now();
-        let hits = attr_tag_match_starts(&content, "id", "x", true);
-        assert!(hits.is_empty());
+        assert!(Attributes::read(&content, "id", false).tag_starts("x").is_empty());
         assert!(t.elapsed().as_secs() < 5, "took {:?}", t.elapsed());
     }
 }
