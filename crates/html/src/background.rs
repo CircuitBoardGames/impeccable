@@ -229,7 +229,7 @@ pub struct FromAbove {
     painted: HashMap<NodeId, Option<NodeId>>,
     /// The surfaces that an element which paints something gives to a text in it, by the bits of `min_fill_alpha`: one for all font sizes,
     /// or one for each range of them between which the gradients around it differ.
-    surfaces: HashMap<(NodeId, u64), Vec<(Sizes, Rc<TextSurface>)>>,
+    surfaces: HashMap<(NodeId, u64), Vec<SurfaceOfSizes>>,
     /// The stops of the gradient under an element that paints something, by the bits of `min_fill_alpha`, and how many there are.
     stops: Stops,
     stops_kept: usize,
@@ -243,6 +243,7 @@ pub struct FromAbove {
     faded: HashMap<NodeId, Option<NodeId>>,
 }
 
+type SurfaceOfSizes = (Sizes, Rc<TextSurface>);
 type Stops = HashMap<(NodeId, u64), Option<Rc<Vec<Rgba>>>>;
 
 impl FromAbove {
