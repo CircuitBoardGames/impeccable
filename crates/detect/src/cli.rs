@@ -1041,11 +1041,13 @@ fn scan_targets(
                 Ok(scan) => {
                     ctx.note_scanned(&url_options);
                     all.extend(scan.findings);
-                    let refused = refusal_notice(target);
+                    // The engine names the page without the credentials of its URL, so the note is known by the text around that.
+                    let any = refusal_notice("\0");
+                    let (head, tail) = any.trim_end().split_once('\0').unwrap_or_default();
                     for note in scan.notes {
                         // What was not looked at is said in every mode, as for a file.
-                        if note == refused.trim_end() {
-                            ctx.io.err(&refused);
+                        if note.starts_with(head) && note.ends_with(tail) {
+                            ctx.io.err(&format!("{note}\n"));
                         } else if !ctx.design_notes.contains(&note) {
                             ctx.design_notes.push(note);
                         }
@@ -1287,16 +1289,17 @@ mod design_note_tests {
             fn detect_url(&self, _url: &str, _options: &ScanOptions) -> Result<Vec<Finding>, EngineError> {
                 Ok(Vec::new())
             }
-            fn detect_url_scan(&self, url: &str, _options: &ScanOptions) -> Result<UrlScan, EngineError> {
-                Ok(UrlScan { findings: Vec::new(), notes: vec!["Hid a tour.".to_string(), refusal_notice(url).trim_end().to_string()] })
+            fn detect_url_scan(&self, _url: &str, _options: &ScanOptions) -> Result<UrlScan, EngineError> {
+                Ok(UrlScan { findings: Vec::new(), notes: vec!["Hid a tour.".to_string(), refusal_notice("https://x.test/").trim_end().to_string()] })
             }
         }
         for mode in [None, Some("--json"), Some("--github"), Some("--quiet")] {
             let (mut io, captured) = Io::captured_reader(Box::new(std::io::empty()), std::env::temp_dir(), std::collections::HashMap::new());
-            let args: Vec<String> = mode.into_iter().chain(["https://x.test/"]).map(String::from).collect();
+            let args: Vec<String> = mode.into_iter().chain(["https://user:word@x.test/"]).map(String::from).collect();
             run_detect(&args, &mut io, &Engines { html: &CleanHtml, url: Some(&Skipping) });
             let err = String::from_utf8(captured.stderr.borrow().clone()).unwrap();
             assert_eq!(err.matches("some were skipped").count(), 1, "{mode:?} {err}");
+            assert!(err.contains(" in https://x.test/ are") && !err.contains("user:word"), "{mode:?} {err}");
             assert_eq!(err.contains("Hid a tour."), mode.is_none(), "{mode:?} {err}");
         }
     }
