@@ -90,11 +90,18 @@ fn without_the_edits_in(mut cells: usize, ops: &[Value], file: &str, before: &[u
     let removed: Vec<(usize, usize)> = removals.iter().map(|(_, place)| *place).collect();
     let nothing = || (now.to_vec(), true);
     // A pair of lines with the text of an edit is read letter by letter.
-    let has_text = |line: &&&[u8]| edits.iter().any(|edit| edit.times_in(&plain(line)) > 0);
-    let size = differing(&old, &new);
-    let cost = size.saturating_add(size.min(old.iter().filter(has_text).count().saturating_mul(new.len())).saturating_mul(200));
+    let has_text = |line: &&[u8]| edits.iter().any(|edit| edit.times_in(&plain(line)) > 0);
+    let with_text: Vec<bool> = old.iter().map(has_text).collect();
+    // By what is compared in this try: where nobody removed the element, all from it to the next change differs (impeccable#171).
+    let cost = |gone: &[(usize, usize)]| {
+        let left: Vec<usize> = (0..old.len()).filter(|line| !is_in(gone, *line)).collect();
+        let size = differing(&left.iter().map(|line| old[*line]).collect::<Vec<_>>(), &new);
+        let texts = left.iter().filter(|line| with_text[**line]).count();
+        // More than PAIRS is not compared at all.
+        if size > PAIRS { old.len() + new.len() } else { size + size.min(texts * new.len()) * 200 }
+    };
     let mut try_without = |gone: &[(usize, usize)]| {
-        cells = cells.checked_sub(cost)?;
+        cells = cells.checked_sub(cost(gone))?;
         Some(undo(&edits, gone, &old, &new)).filter(|undone| !undone.is_unclear)
     };
     let lines: Vec<String> = old.iter().map(|line| String::from_utf8_lossy(line).into_owned()).collect();
@@ -954,6 +961,20 @@ mod tests {
         assert_eq!(within(TRIES), (page("Mine", CARD, "Read more", "Mine too"), true));
         assert_eq!(within(20_000), within(TRIES));
         assert_eq!(within(0), (now.clone(), true), "nothing was found yet");
+    }
+
+    /// Many removals that nobody did, and one line of the user at the end: each try compared nearly the whole file, and was counted as
+    /// one line (impeccable#171).
+    #[test]
+    fn removals_that_nobody_did_are_counted_as_what_they_cost() {
+        let before = (0..475).map(|i| CARD.replace("Fast builds", &format!("Fast builds {i}"))).collect::<String>() + "<p>The end</p>\n";
+        let now = before.replace("The end", "Mine");
+        let ops: Vec<Value> = (0..60).map(|i| removal(&format!("Fast builds {i}"), i * 4 + 3)).collect();
+        let start = std::time::Instant::now();
+        let (text, others) = without_the_edits_in(TRIES / 10, &ops, "a.html", before.as_bytes(), now.as_bytes());
+        assert_eq!((String::from_utf8(text).unwrap(), others), (now, true));
+        // Seconds; without the count it is many minutes.
+        assert!(start.elapsed().as_secs() < 120, "{:?}", start.elapsed());
     }
 
     /// Whatever stands beside it, and whatever else the agent changed: the edits alone go without a trace, and a line of the user stays.
