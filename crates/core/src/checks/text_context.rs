@@ -59,6 +59,13 @@ pub trait ContextNode: Clone {
     fn parent(&self) -> Option<Self>;
     /// Element children, in order.
     fn children(&self) -> Vec<Self>;
+    /// The element before this one under its parent, and the one after it. Many elements ask, so without a list of them all.
+    fn beside(&self) -> [Option<Self>; 2];
+    /// The answer to `ask`, which depends on this element alone. An engine can keep it by `what`: each text in a box asks the box.
+    fn kept(&self, what: &'static str, ask: impl FnOnce() -> bool) -> bool {
+        let _ = what;
+        ask()
+    }
     /// `textContent`.
     fn text(&self) -> String;
     /// The element's own text nodes, joined.
@@ -709,6 +716,10 @@ fn bar_leads_with_traffic_lights<N: ContextNode>(bar: &N) -> Option<bool> {
 /// A box whose first child is a title bar carrying three dots at its left,
 /// or a preview caption (then the box must be drawn as a frame).
 fn is_demo_window<N: ContextNode>(c: &N) -> bool {
+    c.kept("demo window", || reads_as_demo_window(c))
+}
+
+fn reads_as_demo_window<N: ContextNode>(c: &N) -> bool {
     let Some(bar) = title_bar(c) else { return false };
     if let Some(leads) = bar_leads_with_traffic_lights(&bar) {
         if leads && !holds_code_sample(c) {
@@ -734,9 +745,11 @@ fn is_demo_window<N: ContextNode>(c: &N) -> bool {
 /// its box, its bar and the dots all have rects, so the bar's size and
 /// place and the dots' leading edge are read, not assumed.
 fn is_traffic_light_window<N: ContextNode>(c: &N) -> bool {
+    if c.rect().is_none() {
+        return false;
+    }
     let Some(bar) = title_bar(c) else { return false };
-    let measured = c.rect().is_some()
-        && bar.rect().is_some()
+    let measured = bar.rect().is_some()
         && find_dot_trio(&bar).is_some_and(|trio| trio.iter().all(|d| d.rect().is_some()));
     measured
         && bar_leads_with_traffic_lights(&bar) == Some(true)
@@ -1415,12 +1428,7 @@ pub fn fine_print<N: ContextNode>(el: &N) -> FinePrint {
         check(k) || (depth > 0 && k.children().iter().any(|c| wraps_check(c, check, depth - 1)))
     }
     let check_beside = |k: &N| check(k) || (collapse(&k.text()).is_empty() && wraps_check(k, &check, 3));
-    let beside = el.parent().is_some_and(|p| {
-        let kids = p.children();
-        kids.iter().position(|k| k.key() == el.key()).is_some_and(|i| {
-            (i > 0 && check_beside(&kids[i - 1])) || kids.get(i + 1).is_some_and(check_beside)
-        })
-    });
+    let beside = el.beside().iter().flatten().any(check_beside);
     if el.children().iter().any(control) || beside {
         return FinePrint::No;
     }
@@ -1604,8 +1612,7 @@ fn is_unit_marker<N: ContextNode>(el: &N, text: &str) -> bool {
         return false;
     }
     let label_px = el.font_size();
-    let (prev, next, _) = siblings(el);
-    [prev, next].into_iter().flatten().any(|s| {
+    el.beside().into_iter().flatten().any(|s| {
         NUMBER_RE.is_match(&collapse(&s.text())) && s.font_size() >= label_px * UNIT_NUMBER_SCALE
     })
 }
@@ -1646,8 +1653,8 @@ fn is_chart_label<N: ContextNode>(el: &N, text: &str) -> bool {
         }
         cur = c.parent();
     }
-    let (_, _, all) = siblings(el);
     let Some(own) = el.rect() else { return false };
+    let (_, _, all) = siblings(el);
     let over_plot = all.iter().any(|s| {
         matches!(s.tag().as_str(), "canvas" | "svg")
             && s.rect().is_some_and(|r| {
@@ -1817,6 +1824,10 @@ mod tests {
         }
         fn children(&self) -> Vec<Self> {
             (self.0).0.borrow()[self.1].children.iter().map(|c| N(self.0.clone(), *c)).collect()
+        }
+        fn beside(&self) -> [Option<Self>; 2] {
+            let (prev, next, _) = siblings(self);
+            [prev, next]
         }
         fn text(&self) -> String {
             let (own, tail) = {

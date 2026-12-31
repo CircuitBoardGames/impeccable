@@ -96,6 +96,8 @@ pub struct StaticDocument {
     pub(crate) trapped: OnceCell<HashMap<NodeId, NodeId>>,
     /// Whether an element holds more text than a control does.
     pub(crate) long_texts: RefCell<HashMap<NodeId, bool>>,
+    /// What a box is, by the question.
+    pub(crate) kept: RefCell<HashMap<(NodeId, &'static str), bool>>,
     pub(crate) labels: crate::field_label::Labels,
 }
 
@@ -274,6 +276,7 @@ impl StaticDocument {
             closest: RefCell::default(),
             trapped: OnceCell::new(),
             long_texts: RefCell::default(),
+            kept: RefCell::default(),
             labels: Default::default(),
         }
     }
@@ -457,6 +460,7 @@ impl StaticDocument {
     pub fn set_style(&mut self, node: NodeId, style: StyleValues) {
         *self.from_above.get_mut() = Default::default();
         self.trapped = OnceCell::new();
+        self.kept = RefCell::default();
         self.labels = Default::default();
         self.styles.insert(node, style);
     }
