@@ -360,7 +360,7 @@ mod tests {
         assert!(!dir.join(RECORD_PATH).exists(), "a spec at another path never pins the reference");
         assert_eq!(build_issue(&io, &spec, "impeccable"), None);
         assert!(dir.join(RECORD_PATH).exists() && dir.join(".impeccable/build/approved-comp.png").exists());
-        forget(&io);
+        forget(&io).unwrap();
         std::fs::write(dir.join(COMP), png([1, 2, 3, 255])).unwrap();
         let why = issue(&io, &spec, "impeccable").unwrap();
         assert!(why.contains("No intact engine copy"), "{why}");
