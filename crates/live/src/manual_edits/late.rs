@@ -23,6 +23,16 @@ const PAIRS: usize = 4_000_000;
 /// A shorter text counts as an edit's only at its place: `3` can be anywhere.
 const LONG_ENOUGH: usize = 4;
 
+pub fn is_long_enough(text: &str) -> bool {
+    text.chars().filter(|c| !c.is_whitespace()).count() >= LONG_ENOUGH
+}
+
+/// The line of the file, from 0, that the edit is said to be on.
+pub fn hinted_line(op: &Value) -> Option<usize> {
+    let line = &op["sourceHint"]["line"];
+    line.as_u64().or_else(|| line.as_str()?.parse().ok()).and_then(|line| (line as usize).checked_sub(1))
+}
+
 /// An edit, its texts without gaps, and the lines of the file, from 0, that have its text. None if that is not known: the text is in
 /// more than one place, or it is an edit of another file.
 #[derive(Clone)]
@@ -327,7 +337,7 @@ fn edits(ops: &[Value], file: &str, old: Lines) -> Vec<Edit> {
         if found.is_empty() && hint["file"].is_string() {
             found = places(&seen, &to);
         }
-        let hinted = hint["line"].as_u64().or_else(|| hint["line"].as_str()?.parse().ok()).and_then(|line| (line as usize).checked_sub(1));
+        let hinted = hinted_line(op);
         let removes = op["removeElement"] == true;
         // The hint can be the line of the tag, with the text some lines below.
         let near = |line: usize| {

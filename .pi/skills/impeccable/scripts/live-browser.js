@@ -4505,12 +4505,12 @@
     updatePendingCounter(count);
   }
 
-  // What a rollback could not write back, and what else it wrote over and where that is kept, or '' if there is nothing.
+  // What a rollback could not write back, and where what it wrote over is kept, or '' if there is nothing.
   function notRolledBackText(rollback) {
     const files = (rollback?.rollbackFailures || []).map((failure) => failure.file).join(', ');
     const said = [];
     if (files) said.push('Not rolled back: ' + files + (rollback.keptIn ? '. What could be read of the text from before is in ' + rollback.keptIn : ''));
-    if (rollback?.beforeRollbackIn) said.push('What else was in ' + (rollback.changedFiles || []).join(', ') + ' is kept in ' + rollback.beforeRollbackIn);
+    if (rollback?.beforeRollbackIn) said.push('What was in ' + (rollback.changedFiles || []).join(', ') + ' until now (the edits, and maybe more) is kept in ' + rollback.beforeRollbackIn);
     return said.join('. ');
   }
 
@@ -4592,6 +4592,16 @@
       if (!msg.repairOnly && pendingCount !== null && pendingCount > 0) resetManualApplyProgress(pendingCount);
       if (msg.repairOnly) updateManualApplyRepairState({ attempt: 1, maxAttempts: 3 }, 'repairing');
       setPendingApplyLoading(true, pendingCount || undefined);
+      // An earlier apply was undone first.
+      const left = notRolledBackText(msg.recoveredTransaction);
+      if (left) showToast(left, 12000);
+      return;
+    }
+
+    // The answer to an apply that had ended: its edits were taken out again.
+    if (msg.type === 'manual_edit_apply_stale_reply_rejected') {
+      const left = notRolledBackText(msg);
+      if (left) showToast(left, 12000);
       return;
     }
 
@@ -4653,7 +4663,8 @@
     if (msg.type === 'manual_edit_commit_failed') {
       if (pendingApplyInFlight) {
         console.error('[impeccable] apply failed:', msg);
-        showToast('Apply failed' + (msg.message ? ': ' + msg.message : ' - see console'), 12000);
+        const left = notRolledBackText(msg);
+        showToast('Apply failed' + (msg.message ? ': ' + msg.message : ' - see console') + (left ? '. ' + left : ''), 12000);
       }
       setPendingApplyLoading(false);
       fetchPendingCount();

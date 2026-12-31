@@ -1791,6 +1791,11 @@ fn handle_poll_post(
                     .map(|a| a.len())
                     .unwrap_or(0)),
             );
+            for key in manual_apply::KEPT_KEYS {
+                if let Some(value) = rollback.get(key) {
+                    details.insert(key.into(), value.clone());
+                }
+            }
             st.record_manual_edit_activity("manual_edit_apply_stale_reply_rejected", details);
             let mut body = Map::new();
             body.insert("error".into(), json!("stale_manual_edit_apply_reply"));
@@ -2456,21 +2461,21 @@ fn handle_manual_edit_route(
                 {
                     t.insert("rollbackFailures".into(), rf);
                 }
-                for key in ["skipped", "beforeRollbackIn", "changedFiles"] {
-                    if let Some(value) = tr.get(key) {
-                        t.insert(key.into(), value.clone());
-                    }
+                if let Some(skipped) = tr.get("skipped") {
+                    t.insert("skipped".into(), skipped.clone());
                 }
                 details.insert("transactionRollback".into(), Value::Object(t));
             }
+            // Where the transaction gave the files back, the events of its apply find nothing to undo.
+            let of_a_copy = transaction_rollback.iter().chain(&canceled).find(|r| r["beforeRollbackIn"].is_string());
+            let of_a_copy: Vec<(&str, Value)> = of_a_copy.map(|r| manual_apply::KEPT_KEYS.map(|key| (key, r[key].clone()))).into_iter().flatten().collect();
+            details.extend(of_a_copy.iter().map(|(key, value)| (key.to_string(), value.clone())));
             details.insert("totalCount".into(), json!(total));
             st.record_manual_edit_activity("manual_edit_discarded", details);
             drop(st);
             let mut answer = json!({ "discarded": discarded, "entries": discarded_entries, "canceledApplyEvents": canceled, "totalCount": total, "perPage": per_page });
-            for key in ["beforeRollbackIn", "changedFiles"] {
-                if let Some(value) = transaction_rollback.as_ref().and_then(|r| r.get(key)) {
-                    answer[key] = value.clone();
-                }
+            for (key, value) in of_a_copy {
+                answer[key] = value;
             }
             // The edits are gone, and the source is not as it was before them.
             let undone = transaction_rollback.as_ref().filter(|r| r["rollbackFailures"].as_array().is_some_and(|f| !f.is_empty()));
@@ -2578,6 +2583,11 @@ fn handle_manual_edit_commit(
                     manual_apply::summarize_manual_diagnostics(r.get("rollbackFailures"), cwd)
                 {
                     m.insert("rollbackFailures".into(), rf);
+                }
+                for key in ["keptIn", "beforeRollbackIn", "changedFiles"] {
+                    if let Some(value) = r.get(key) {
+                        m.insert(key.into(), value.clone());
+                    }
                 }
                 Value::Object(m)
             }
@@ -2748,14 +2758,18 @@ fn handle_manual_edit_commit(
         Ok(r) => r,
         Err(message) => {
             let mut st = lock(shared);
-            if transaction.is_some() {
-                manual_apply::rollback_transaction(
-                    &mut st,
-                    page_url.as_deref(),
-                    "manual_edit_commit_exception",
-                );
-            }
+            let undone = transaction.as_ref().and_then(|_| manual_apply::rollback_transaction(&mut st, page_url.as_deref(), "manual_edit_commit_exception"));
             let mut details = Map::new();
+            if let Some(undone) = &undone {
+                if let Some(failures) = manual_apply::summarize_manual_diagnostics(undone.get("rollbackFailures"), cwd) {
+                    details.insert("rollbackFailures".into(), failures);
+                }
+                for key in ["keptIn", "beforeRollbackIn", "changedFiles"] {
+                    if let Some(value) = undone.get(key) {
+                        details.insert(key.into(), value.clone());
+                    }
+                }
+            }
             details.insert("pageUrl".into(), page_url_val.clone());
             details.insert("provider".into(), json!(routed_provider));
             details.insert("error".into(), json!("manual_edit_commit_failed"));

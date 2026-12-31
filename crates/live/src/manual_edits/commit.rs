@@ -1989,7 +1989,11 @@ fn run_commit(
             let ops: Vec<Value> = get_arr(&batch, "entries").iter().flat_map(|e| get_arr(e, "ops")).collect();
             let files = transaction.map(|t| arr(t.get("files"))).unwrap_or_default();
             let given_back = message == DISCARDED;
-            super::apply::take_edits_back(if given_back { &[] } else { &files }, &files, named, &ops, cwd)
+            let (rolled, failures, place) = super::apply::take_edits_back(if given_back { &[] } else { &files }, &files, named, &ops, &json!(transaction_id), cwd, env);
+            if place.is_some() {
+                kept.replace(place);
+            }
+            (rolled, failures)
         } else {
             give_back(&[], &base_rollback_scope)
         };

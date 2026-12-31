@@ -1880,6 +1880,7 @@ describe('Pending dock after Rollback', () => {
     const failed = { rollbackFailures: [{ file: 'web/index.html' }], keptIn: kept };
     for (const [status, body, says] of [
       [200, { remainingCount: 2 }, /^Rolled back source/],
+      [200, { remainingCount: 2, rollback: { beforeRollbackIn: kept, changedFiles: ['web/index.html'] } }, /^Rolled back source.*web\/index\.html.*cache\/x\.json/],
       [409, { error: 'manual_edit_rollback_incomplete', rollback: failed, remainingCount: 2 }, /^Not rolled back: web\/index\.html\..*cache\/x\.json/],
       [409, { error: 'manual_edit_transaction_missing', rollback: null, keptApplies: [kept], remainingCount: 2 }, /^Nothing was rolled back.*cache\/x\.json/],
       [409, { error: 'manual_edit_transaction_not_read', file: 'the-file' }, /^Nothing was rolled back: the-file/],

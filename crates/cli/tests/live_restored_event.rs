@@ -1337,6 +1337,23 @@ fn a_failed_apply_keeps_what_the_user_wrote() {
     late_answer("failed, and the user wrote");
 }
 
+/// The same where the edits are taken out line by line: the user wrote on the very line, and it went with the edit without a word.
+#[test]
+fn a_late_answer_keeps_what_the_user_wrote_on_the_line() {
+    late_answer("kept first, late answer");
+}
+
+#[test]
+fn a_discard_says_where_the_line_is_kept() {
+    late_answer("kept first, discard");
+}
+
+/// The rollback of the transaction left the file alone, and then the event of the same apply wrote over it.
+#[test]
+fn a_discard_that_cannot_keep_the_line_writes_nothing_over() {
+    late_answer("kept first, discard that cannot");
+}
+
 #[test]
 fn a_failed_apply_that_cannot_keep_it_writes_nothing_over() {
     late_answer("failed, and it cannot be kept");
@@ -1350,7 +1367,7 @@ fn late_answer(case: &str) {
     let edit = |id: &str, ops: &[Value]| json!({ "id": id, "pageUrl": "/", "ops": ops });
     let (one, two) = (op(1, "h1", "One", "Eins"), op(2, "p", "Two", "Zwei"));
     // An edit in two chunks fails as a whole. Of two edits the first can stay.
-    let whole = ["undone", "undone, and the user wrote", "another apply", "discard", "discard by the command", "discard of all pages", "second try", "two applies"].contains(&case) || case.starts_with("failed, ");
+    let whole = ["undone", "undone, and the user wrote", "another apply", "discard", "discard by the command", "discard of all pages", "second try", "two applies"].contains(&case) || case.starts_with("failed, ") || case.starts_with("kept first, ");
     let entries = if whole { vec![edit("e1", &[one, two])] } else { vec![edit("e1", &[one]), edit("e2", &[two])] };
     let list = p.app(".impeccable/live/pending-manual-edits.json");
     put(&list, &json!({ "version": 1, "entries": entries }).to_string());
@@ -1429,6 +1446,33 @@ fn late_answer(case: &str) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             panic!("{}", on_disk());
+        }
+        "kept first, late answer" | "kept first, discard" | "kept first, discard that cannot" => {
+            let is_late = case.ends_with("answer");
+            if is_late {
+                ended("manual_edit_commit_done");
+                assert_eq!(on_disk(), page, "control");
+            }
+            let theirs = page.replace("One", "One, and a sentence of mine");
+            write(&theirs);
+            if case.ends_with("cannot") {
+                let _ = std::fs::remove_dir_all(p.app(".impeccable/live/cache"));
+                put(&p.app(".impeccable/live/cache"), "in the way");
+                let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
+                assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("present_text_not_kept") && !answer.contains("beforeRollbackIn"), "{answer}");
+                ended("manual_edit_commit_done");
+                assert_eq!(on_disk(), theirs);
+                return;
+            }
+            let answer = if is_late { reply(&second["id"], "e1") } else { p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({})) };
+            assert!(answer.starts_with(if is_late { "HTTP/1.1 409" } else { "HTTP/1.1 200" }), "{answer}");
+            let body: Value = serde_json::from_str(answer.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!((on_disk().as_str(), &body["changedFiles"]), (page, &json!(["index.html"])), "{answer}");
+            let place = body["beforeRollbackIn"].as_str().unwrap();
+            assert!(std::fs::read_to_string(p.app(place)).unwrap().contains("a sentence of mine"), "{place}");
+            // The page is told by the activity.
+            assert!(p.request("GET", "/status", &json!({})).contains(place), "{place}");
+            return;
         }
         "failed, and the user wrote" | "failed, and it cannot be kept" => {
             let theirs = half.replace("Eins", "Eins, and a sentence of mine");
@@ -1516,6 +1560,8 @@ fn late_answer(case: &str) {
             }
             let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
             assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"canceledApplyEvents\":[{"), "{answer}");
+            // The agent did not write the edit as it was given, so what it wrote is kept.
+            assert!(answer.contains("\"beforeRollbackIn\""), "{answer}");
             ended("manual_edit_commit_done");
             // Where not all is as it was, the only copy of the text from before stays.
             let left = if case == "discard that cannot write" { (1, half) } else { (usize::from(!the_users.is_empty()), format!("{page}{the_users}")) };
