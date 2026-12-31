@@ -6,6 +6,7 @@ use crate::util::{base64_decode, base64_encode, encode_uri_component};
 use markup5ever::data::NAMED_ENTITIES;
 use once_cell::sync::Lazy;
 use regex::{Regex, RegexBuilder};
+use std::collections::HashSet;
 
 pub const MARKER_OPEN_TEXT: &str = "impeccable-live-start";
 pub const MARKER_CLOSE_TEXT: &str = "impeccable-live-end";
@@ -524,10 +525,15 @@ fn is_patched_policy(now: &Attr, original: &str) -> bool {
         csp.split(';').map(|part| part.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|part| !part.is_empty()).collect()
     };
     let is = parts(&now.value);
-    is == parts(original) || LIVE_ORIGIN_RE.find_iter(&now.value).any(|origin| {
-        [true, false].into_iter().any(|wasm| parts(&patched_policy(original, origin.as_str(), &now.quote, wasm)) == is)
+    // Each port is a policy to write and to read, and a page can name thousands (impeccable#171, L5). Past these the policy stays.
+    let mut asked = HashSet::new();
+    let origins = LIVE_ORIGIN_RE.find_iter(&now.value).map(|origin| origin.as_str()).filter(|origin| asked.insert(*origin));
+    is == parts(original) || origins.take(MAX_LIVE_ORIGINS).any(|origin| {
+        [true, false].into_iter().any(|wasm| parts(&patched_policy(original, origin, &now.quote, wasm)) == is)
     })
 }
+
+const MAX_LIVE_ORIGINS: usize = 32;
 
 static LIVE_ORIGIN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"http://localhost:\d+").unwrap());
 
@@ -961,5 +967,22 @@ mod tests {
             );
             assert_eq!(unpatch_tag_file(&injected), html, "unpatch: {csp}");
         }
+    }
+
+    /// impeccable#171, L5: the undo wrote the policy again for each port that the page names, so its time was the square of the page.
+    #[test]
+    fn a_policy_with_thousands_of_ports_is_left_as_it_is_in_time() {
+        let before = format!("default-src {}", "https://example.com ".repeat(2_000));
+        let ports = |n: usize| (0..n).map(|i| format!(" http://localhost:{}", 10_000 + i)).collect::<String>();
+        let page = |policy: &str| {
+            format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\" {CSP_MARKER_ATTR}=\"{}\">", base64_encode(before.as_bytes()))
+        };
+        let html = page(&format!("script-src{}", ports(5_000)));
+        let start = std::time::Instant::now();
+        assert_eq!(revert_csp_meta(&html), html);
+        assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+        // The ports of the user do not hide the one of live mode, which stands after them.
+        let html = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'{}\">", ports(30));
+        assert_eq!(revert_csp_meta(&patch_csp_meta(&html, 8412)), html);
     }
 }
