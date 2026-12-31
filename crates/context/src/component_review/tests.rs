@@ -1090,6 +1090,27 @@ fn plan_writes_nothing_through_a_linked_review_folder() {
     assert!(code == 1 && err.contains("nothing is written through one"), "{code} {err}");
 }
 
+/// impeccable#171, S5: `--out` was written through a folder of the checkout that leads out of the project.
+#[cfg(unix)]
+#[test]
+fn plan_writes_an_output_through_no_link_out_of_the_project() {
+    let f = Fixture::new();
+    f.plan_project();
+    f.plates();
+    let elsewhere = f.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(f.project.join("notes")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, f.project.join("docs")).unwrap();
+    std::os::unix::fs::symlink("notes", f.project.join("kept")).unwrap();
+    for out in ["docs/x.json", "docs/new/x.json"] {
+        let (code, _, err) = f.cli(&["plan", "--out", out]);
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "{out}");
+        assert!(code == 1 && err.contains(&format!("nothing written there: \"{out}\" is a link")), "{code} {err}");
+    }
+    let (code, _, err) = f.cli(&["plan", "--out", "kept/x.json"]);
+    assert!(code == 0 && f.project.join("notes/x.json").is_file(), "a link that stays in the project: {code} {err}");
+}
+
 #[test]
 fn plan_capture_needs_no_browser_and_approval_verifies_against_the_pinned_spec() {
     let f = Fixture::new();

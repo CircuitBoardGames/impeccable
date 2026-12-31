@@ -77,7 +77,7 @@ pub fn run_with_capturer(
             }
             Some("plan") => {
                 let out = arg(args, "--out").unwrap_or_else(|| plan::DEFAULT_OUT.into());
-                let packet = plan::write(&io.cwd, &out)?;
+                let packet = plan::write(io, &out)?;
                 let components = packet["components"].as_array().unwrap();
                 let count = |role: &str| components.iter().filter(|c| c["role"] == role).count();
                 let flagged = components.iter().filter(|c| c["role"] == "plan" && (c["flags"].is_array() || c["codeDrawn"] == true)).count();

@@ -2060,7 +2060,9 @@ documented in [`ui/component-review/README.md`](../ui/component-review/README.md
   and a `NEXT` line naming `capture` then `serve`. It exits 1 without writing
   when any raster region's plate file is missing (every missing plate is
   listed as `  - <id> (<kind>): <path>`), when there is no spec, or when the
-  spec has nothing to review (no raster region and no plan item).
+  spec has nothing to review (no raster region and no plan item). `--out` is
+  refused the same way when it lies below a linked `.impeccable` folder, behind
+  a link that leads out of the project, or is itself a link (impeccable#171).
 - `prepare` / `capture` accept `schemaVersion` 1 (legacy), 2 with stage `hero`,
   and 3 with stage `components`. A `schemaVersion: 2` component manifest is
   refused with a message naming `component-review plan`. A v3 packet must match

@@ -3,6 +3,7 @@
 //! that need a human decision are reviewed as comp crops, the rest are listed.
 use super::manifest::{digest, relative, valid_box};
 use serde_json::{json, Value};
+use impeccable_common::Io;
 use std::path::Path;
 
 pub const SPEC: &str = ".impeccable/build/spec.json";
@@ -163,13 +164,17 @@ pub fn build(cwd: &Path) -> Result<Value, String> {
         "components":components,"codeRegions":code}))
 }
 
-/// Write the packet to `out` (project-relative) and return it.
-pub fn write(project: &Path, out: &str) -> Result<Value, String> {
+/// Write the packet to `out` (relative to the project, the folder that `io` works in) and return it.
+pub fn write(io: &Io, out: &str) -> Result<Value, String> {
     let rel = relative(out)?;
-    let packet = build(project)?;
-    let full = project.canonicalize().map_err(|e| e.to_string())?.join(rel);
+    let packet = build(&io.cwd)?;
+    let full = io.cwd.canonicalize().map_err(|e| e.to_string())?.join(rel);
     if impeccable_common::git::through_a_link(&full) {
         return Err(format!("{out} is a link or lies behind one, and nothing is written through one; tell the user which link it is"));
+    }
+    // Below `.impeccable` no link is followed; elsewhere (`docs/x.json`) one that stays in the project is its own layout.
+    if let Some(why) = crate::links::steered(io, out) {
+        return Err(why);
     }
     super::store::write(&full, &packet)?;
     Ok(packet)
