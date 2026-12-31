@@ -172,10 +172,14 @@ mod tests {
         if std::env::var_os(IN_CHILD).is_none() {
             return;
         }
+        // The main thread has 1 MiB on Windows. A debug build needs more of it for a selector that is just not too deep.
+        const STACK: usize = if cfg!(debug_assertions) { 2 } else { 1 } * 1024 * 1024;
         let deep = |is: &str, n: usize| format!("{}p{}", is.repeat(n), ")".repeat(n));
         let row = |n: usize| format!("i{}", "+i".repeat(n));
         let stripes = |selector: &str| format!("{selector}{{background:repeating-linear-gradient(45deg,red,red 1px,blue 2px)}}");
         let scan = move |css: String| {
+            // An overflow says nothing itself: the last of these lines is the one that did it.
+            println!("{} bytes of {}", css.len(), &css[..css.len().min(12)]);
             const SIBLINGS: u32 = 5_001;
             let ids: Vec<String> = (3..4 + SIBLINGS).map(|id| id.to_string()).collect();
             let html = serde_json::json!(format!("<html><head><style>{css}</style></head><body></body></html>"));
@@ -188,7 +192,7 @@ mod tests {
                 let d = SnapshotDom::from_json(&json).expect("snapshot json");
                 crate::browser::driver::scoped_html_pattern_findings(&d).iter().filter(|f| f.type_ == "repeating-stripes-gradient").count()
             };
-            std::thread::Builder::new().stack_size(1024 * 1024).spawn(walk).expect("spawn").join().expect("walk finished")
+            std::thread::Builder::new().stack_size(STACK).spawn(walk).expect("spawn").join().expect("walk finished")
         };
         // What is not too deep and not too long is still asked.
         for selector in [deep(":is(", 64), row(128)] {
@@ -213,7 +217,8 @@ mod tests {
             add(format!(r#"{{"t":"P","s":[0,3,5],"c":["{more}"]}}"#));
             let ids: Vec<String> = (3..=els.len()).map(|id| id.to_string()).collect();
             els[0] = r#"{"t":"HTML","c":[2]}"#.to_string();
-            els[1] = format!(r#"{{"t":"BODY","c":[{}]}}"#, ids.join(","));
+            // Without an opacity of its own the body counts as hidden, and all that is in it.
+            els[1] = format!(r#"{{"t":"BODY","s":[0,3,5],"c":[{}]}}"#, ids.join(","));
             let json = format!(
                 r#"{{"innerWidth":100,"innerHeight":100,"styleProps":["opacity","position","visibility"],"strings":["1","0","fixed","static","hidden","visible"],"documentElement":1,"body":2,"els":[{}]}}"#,
                 els.join(",")

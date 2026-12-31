@@ -2993,7 +2993,7 @@ export const Square = styled.div`\n  position: relative;\n  border-radius: 0;\n 
     fn many_rules_with_a_radius_are_read_in_time() {
         let card = |class: &str, radius: &str| format!(".card{class}{{border-radius:{radius};border-left:4px solid red}}\n");
         assert_eq!(side_tabs(card("", "2px").repeat(10_000)), 0);
-        assert_eq!(side_tabs(format!("{}{}", card("", "12px").repeat(2), card("", "2px").repeat(10))), 2, "control: a rounded one");
+        assert_eq!(side_tabs(format!("{}{}", (card("", "12px") + "\n\n\n").repeat(2), card("", "2px").repeat(10))), 2, "control: the rounded ones, too far apart to be one finding");
     }
 
     #[test]
