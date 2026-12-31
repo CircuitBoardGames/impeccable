@@ -550,7 +550,8 @@ pub fn collect_manual_apply_files(batch: &Value, extra_files: &[Value], cwd: &st
             continue;
         }
         seen.push(f.clone());
-        if let Some(rel) = normalize_project_file(Some(&f), cwd) {
+        // One file can be named in two ways: from the project on, and by its whole path (impeccable#151).
+        if let Some(rel) = normalize_project_file(Some(&f), cwd).filter(|rel| !out.contains(rel)) {
             out.push(rel);
         }
     }
@@ -1274,7 +1275,6 @@ fn not_of_the_edits(changing: Vec<(String, Vec<u8>)>, files: &[Value], ops: &[Va
 fn is_only_edited(ops: &[Value], file: &str, before: &[u8], now: &[u8], cwd: &str) -> bool {
     let text = |op: &Value, name: &str| op.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
     // The hint is as the page gave it: Astro names a file by its whole path, or by that from the root of the project on.
-    // By its whole path, or as Astro names it, from the root of the project on.
     let is_the_file = |hint: &str| {
         let of_the_root = || hint.strip_prefix('/').is_some_and(|hint| hint == file.replace('\\', "/"));
         hint.is_empty() || hint.trim_start_matches("./") == file || of_the_root() || normalize_project_file(Some(&json!(hint)), cwd).as_deref() == Some(file)
@@ -2788,6 +2788,8 @@ mod link_tests {
             assert_eq!(result["beforeRollbackIn"].is_string(), is_kept, "{result}");
             assert_eq!(kept_line(&result).is_some_and(|line| line.contains("index.html")), is_kept, "{result}");
         }
+        let twice = ["index.html", page.to_str().unwrap()].map(|file| json!({ "ops": [{ "sourceHint": { "file": file } }] }));
+        assert_eq!(collect_manual_apply_files(&json!({ "entries": twice }), &[], cwd), ["index.html"]);
         // A short text is an edit only on its line, and an edit of another file is none.
         let op = |file: &str, line: usize| [json!({ "originalText": "3", "newText": "4", "sourceHint": { "file": file, "line": line } })];
         let here = format!("{cwd}/a.html");
