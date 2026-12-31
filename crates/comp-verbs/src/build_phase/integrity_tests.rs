@@ -49,6 +49,13 @@ fn status_next_step_tracks_the_recorded_finish_and_later_entry_edits() {
     // Reporting status does not reopen phases or silently sign the new bytes.
     assert_eq!(state["phases"]["review"]["status"], "closed");
     assert_ne!(state["finish"]["artifactSha256"], json!(crate::completion::artifact_hash(&ws.path, &state)));
+    // impeccable#171, D9: too much to read, so no Stop hook will remind of an edit. Sparse, so it takes no room.
+    ws.write("index.html", b"<main>Finished</main>");
+    std::fs::File::create(ws.path.join("large.mp4")).unwrap().set_len(256 * 1024 * 1024 + 1).unwrap();
+    let mut large = state.clone();
+    large["finish"]["captureInputs"] = json!([{"path":"index.html", "sha256":"0"}, {"path":"large.mp4", "sha256":"0"}]);
+    let unread = next_instruction(&io, &large);
+    assert!(unread.contains("no reminder will come") && unread.contains("build-phase finish --disposition ship again"), "{unread}");
     std::fs::remove_file(ws.path.join("index.html")).unwrap();
     assert!(next_instruction(&io, &state).contains("cannot be verified"));
 }

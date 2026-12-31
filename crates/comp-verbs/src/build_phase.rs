@@ -2998,6 +2998,7 @@ fn next_instruction(io: &Io, state: &Value) -> String {
                 let changed = if changed.is_empty() { String::new() } else { format!(" ({changed})") };
                 return format!("A file the final check bound changed after finish{changed}, so the recorded ship no longer covers the build. Repeat final review if the change goes beyond a fix it asked for, then run {s} build-phase finish --disposition ship again; {}.", ship_recheck(io, state));
             }
+            Some("unverified") if crate::completion::is_too_much(&io.cwd, state) => return format!("Finish is recorded, but the files that the final check bound are more than 256 MiB, or more than 10,000: too much to read at each stop. So nothing notices a later edit, and no reminder will come. After any edit to one of them (the page, what it loads, the spec, the comp) run {s} build-phase finish --disposition ship again yourself before you stop; {}.", ship_recheck(io, state)),
             Some("unverified") => return format!("The recorded finish cannot be verified against the entry. Check the artifact path and repeat final review before {s} build-phase finish --disposition <word>."),
             _ => {}
         }
