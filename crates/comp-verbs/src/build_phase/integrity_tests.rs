@@ -2039,3 +2039,46 @@ fn a_code_region_the_accepted_first_viewport_lacks_carries_to_desktop_width() {
     let (removed, _) = run_reviewed_desktop(&ws, &without, Some(&current), 0.1);
     assert!(removed.reasons.iter().any(|r| r == "at desktop width, region headline is missing"), "{:?}", removed.reasons);
 }
+
+/// Both files of a scaffold over one region of each shape, all with this id, text, plate, font and colour.
+fn scaffold_of(id: &str, words: &str, plate: &str, family: &str, weight: Value, hex: &str) -> (String, String) {
+    let ws = Workspace::new();
+    let regions: Vec<Value> = [("image", "raster"), ("texture", "raster"), ("text", "semantic"), ("control", "semantic"), ("chrome", "semantic")].iter()
+        .map(|(kind, medium)| json!({"id": id, "kind": kind, "medium": medium, "note": words, "text": words, "plate": plate,
+            "box": {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4},
+            "type": {"comp": {"capHeightPx": 70}, "chosen": {"family": family, "weight": weight, "fontSizePx": 100}}})).collect();
+    let spec = json!({"comp": format!("mocks/{words}.png"), "compSize": {"width": 300, "height": 200}, "palette": [{"hex": hex}], "regions": regions});
+    let out = write_scaffold(&ws.io(), &spec);
+    let read = |file: &str| std::fs::read_to_string(ws.path.join(file)).unwrap();
+    (read(&out.html), read(&out.css))
+}
+
+#[test]
+fn a_scaffold_holds_the_values_of_a_committed_spec_as_text_only() {
+    let (plain, plain_css) = scaffold_of("hero", "words", "assets/plates/hero.png", "Work Sans", json!(700), "#102030");
+    assert!(plain.contains(r#"<figure class="r-hero region plate" data-region="hero"><img src="../../../assets/plates/hero.png" alt="""#), "{plain}");
+    assert!(plain.contains("family=Work+Sans:wght@700&display=swap") && plain.contains("body{background:#102030}"), "{plain}");
+    assert!(plain_css.contains("--r-hero-family: 'Work Sans'; --r-hero-weight: 700;"), "{plain_css}");
+
+    let break_out = "x\"'--></title></style><script>alert(1)</script><b class=\"";
+    let (html, css) = scaffold_of(break_out, break_out, break_out, &format!("A:{break_out}"), json!(format!("1;}}{break_out}")), &format!("#fff}}{break_out}"));
+    // The same tags and the same attributes as in the plain page: every other delimiter is escaped.
+    for delimiter in ['<', '>', '"', '{', '}'] {
+        assert_eq!(html.matches(delimiter).count(), plain.matches(delimiter).count(), "{delimiter} in {html}");
+    }
+    assert!(html.contains("body{background:#fff}") && html.contains(":wght@400&display=swap"), "{html}");
+    assert!(html.contains(r"background-image:url('../../../x&quot;\27 --&gt;"), "{html}");
+    let family = css.lines().find_map(|l| l.split_once("-family: ")).unwrap().1;
+    assert!(family.starts_with(r#"'A:x"\27 --></title>"#) && family.ends_with("-weight: 400;") && family.matches('\'').count() == 2, "{family}");
+    for delimiter in ['{', '}'] {
+        assert_eq!(css.matches(delimiter).count(), plain_css.matches(delimiter).count(), "{delimiter} in {css}");
+    }
+}
+
+#[test]
+fn a_scaffold_positions_a_region_whose_id_is_no_slug() {
+    let (html, css) = scaffold_of("Hero title v1.2", "words", "a.png", "Inter", json!(400), "#fff000");
+    let class = html.split("<div class=\"").nth(1).unwrap().split(' ').next().unwrap();
+    assert_eq!(class, "r-Hero_20title_20v1_2e2");
+    assert!(html.contains("data-region=\"Hero title v1.2\"") && css.contains(&format!(".{class} {{ position: absolute; left: var(--{class}-x);")) && css.contains(&format!("  --{class}-x: 10.000%;")), "{html}\n{css}");
+}

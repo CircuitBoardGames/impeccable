@@ -23,6 +23,7 @@ use crate::comp_spec::{load_spec, prepare_plate_reference, PlateReference, BUILD
 use crate::displacement::{Displacement, Rect as DRect};
 use crate::font_match::choice_stamped;
 use crate::entry_capture::{CapturedEntry, EntryRenderer, EntryRequest, EntryStage};
+use crate::markup::{css_name, css_string, html_escape};
 use crate::util::{self, arg, flag, round, to_fixed};
 
 pub const PHASES: [&str; 8] =
@@ -987,8 +988,10 @@ fn organic_clip_regions(io: &Io, artifact_file: &str, spec: &Value, scan: Organi
 
 // ---- scaffold --------------------------------------------------------------
 
-fn escape_lt(s: &str) -> String {
-    s.replace('<', "&lt;")
+/// A font weight that is one CSS token. The spec can hold any text there, and anything else counts as the regular weight.
+fn weight_token(chosen: &Value) -> String {
+    let weight = util::fmt_value(chosen.get("weight").unwrap_or(&Value::Null));
+    if !weight.is_empty() && weight.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') { weight } else { "400".into() }
 }
 
 fn relpath(from_dir: &str, to: &str) -> String {
@@ -1040,7 +1043,8 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
         if rr.get("kind").and_then(Value::as_str) == Some("band") {
             continue;
         }
-        let id = rr.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let raw_id = rr.get("id").and_then(Value::as_str).unwrap_or("");
+        let (id, id_html) = (css_name(raw_id), html_escape(raw_id));
         let bx = rr.pointer("/box/x").and_then(Value::as_f64).unwrap_or(0.0);
         let by = rr.pointer("/box/y").and_then(Value::as_f64).unwrap_or(0.0);
         let bw = rr.pointer("/box/w").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1058,8 +1062,8 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
             let font_seg = font_px.map(|f| format!(" --r-{id}-font: {f}px;")).unwrap_or_default();
             let fam_seg = chosen
                 .map(|c| {
-                    let fam = c.get("family").and_then(Value::as_str).unwrap_or("");
-                    let wt = util::fmt_value(c.get("weight").unwrap_or(&Value::Null));
+                    let fam = css_string(c.get("family").and_then(Value::as_str).unwrap_or(""));
+                    let wt = weight_token(c);
                     format!(" --r-{id}-family: '{fam}'; --r-{id}-weight: {wt};")
                 })
                 .unwrap_or_default();
@@ -1067,25 +1071,25 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
         }
         if let Some(c) = chosen {
             if let Some(fam) = c.get("family").and_then(Value::as_str) {
-                let key = format!("{fam}:{}", util::fmt_value(c.get("weight").unwrap_or(&Value::Null)));
-                if seen_links.insert(key.clone()) {
-                    font_links.push(key);
+                let link = format!("family={}:wght@{}", encode_family(fam), weight_token(c));
+                if seen_links.insert(link.clone()) {
+                    font_links.push(link);
                 }
             }
         }
         rules.push(format!(".r-{id} {{ position: absolute; left: var(--r-{id}-x); top: var(--r-{id}-y); width: var(--r-{id}-w); height: var(--r-{id}-h); }}"));
-        let note = rr.get("note").and_then(Value::as_str).unwrap_or(&id);
-        let label = escape_lt(note);
+        let note = rr.get("note").and_then(Value::as_str).unwrap_or(raw_id);
+        let label = html_escape(note);
         let kind = rr.get("kind").and_then(Value::as_str).unwrap_or("");
         let medium = rr.get("medium").and_then(Value::as_str).unwrap_or("");
         let plate = rr.get("plate").and_then(Value::as_str).unwrap_or("");
         if medium == "raster" && kind != "texture" {
             let src = if !plate.is_empty() { relpath(&dir, plate) } else { String::new() };
             let object_pos = if kind == "image" { "center" } else { "top left" };
-            body_parts.push(format!("  <figure class=\"r-{id} region plate\" data-region=\"{id}\"><img src=\"{src}\" alt=\"\" style=\"width:100%;height:100%;object-fit:contain;object-position:{object_pos}\"></figure>"));
+            body_parts.push(format!("  <figure class=\"r-{id} region plate\" data-region=\"{id_html}\"><img src=\"{}\" alt=\"\" style=\"width:100%;height:100%;object-fit:contain;object-position:{object_pos}\"></figure>", html_escape(&src)));
         } else if kind == "texture" {
             let src = if !plate.is_empty() { relpath(&dir, plate) } else { String::new() };
-            body_parts.push(format!("  <div class=\"r-{id} region texture\" data-region=\"{id}\" style=\"background-image:url('{src}');background-repeat:repeat\"></div>"));
+            body_parts.push(format!("  <div class=\"r-{id} region texture\" data-region=\"{id_html}\" style=\"background-image:url('{}');background-repeat:repeat\"></div>", html_escape(&css_string(&src))));
         } else if kind == "text" {
             let style = [
                 if font_px.is_some() { format!("font-size:var(--r-{id}-font)") } else { String::new() },
@@ -1097,12 +1101,12 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(";");
-            let text = rr.get("text").and_then(Value::as_str).map(escape_lt).filter(|t| !t.is_empty()).unwrap_or_else(|| id.clone());
-            body_parts.push(format!("  <div class=\"r-{id} region text\" data-region=\"{id}\"><!-- {label} --><p style=\"{style}\">{text}</p></div>"));
+            let text = rr.get("text").and_then(Value::as_str).map(html_escape).filter(|t| !t.is_empty()).unwrap_or_else(|| id_html.clone());
+            body_parts.push(format!("  <div class=\"r-{id} region text\" data-region=\"{id_html}\"><!-- {label} --><p style=\"{style}\">{text}</p></div>"));
         } else if kind == "control" {
-            body_parts.push(format!("  <div class=\"r-{id} region control\" data-region=\"{id}\"><!-- {label}: match the control's lettering and visible shape to the crop (comp-spec.mjs --crop {id}); a control need not have button chrome --></div>"));
+            body_parts.push(format!("  <div class=\"r-{id} region control\" data-region=\"{id_html}\"><!-- {label}: match the control's lettering and visible shape to the crop (comp-spec.mjs --crop {id_html}); a control need not have button chrome --></div>"));
         } else {
-            body_parts.push(format!("  <div class=\"r-{id} region chrome\" data-region=\"{id}\"><!-- {label} --></div>"));
+            body_parts.push(format!("  <div class=\"r-{id} region chrome\" data-region=\"{id_html}\"><!-- {label} --></div>"));
         }
     }
     vars.push("}".into());
@@ -1117,22 +1121,13 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
     let css_path = format!("{dir}/layout.css");
     let _ = util::write_file(&abs(io, &css_path), &css);
     let link = if !font_links.is_empty() {
-        let fams = font_links
-            .iter()
-            .map(|f| {
-                let parts: Vec<&str> = f.splitn(2, ':').collect();
-                let fam = parts[0];
-                let wt = parts.get(1).copied().unwrap_or("");
-                format!("family={}:wght@{wt}", encode_family(fam))
-            })
-            .collect::<Vec<_>>()
-            .join("&");
+        let fams = font_links.join("&");
         format!("  <link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css2?{fams}&display=swap\">\n")
     } else {
         String::new()
     };
-    let body_bg = spec.pointer("/palette/0/hex").and_then(Value::as_str).unwrap_or("#fff");
-    let comp_name = basename(spec.get("comp").and_then(Value::as_str).unwrap_or(""));
+    let body_bg = spec.pointer("/palette/0/hex").and_then(Value::as_str).filter(|hex| regex_hex().is_match(hex)).unwrap_or("#fff");
+    let comp_name = html_escape(&basename(spec.get("comp").and_then(Value::as_str).unwrap_or("")));
     let html = format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Scaffold reference: {comp_name}</title>\n{link}  <link rel=\"stylesheet\" href=\"layout.css\">\n  <style>html,body{{margin:0}}body{{background:{body_bg}}}.region{{box-sizing:border-box}}.region.text p{{white-space:pre-wrap}}</style>\n</head>\n<body>\n<!-- Reference only. Every region sits at its measured box inside a comp-aspect frame. Take the boxes (layout.css), keep your own semantic structure. -->\n<main class=\"comp-frame\" style=\"max-width:{w}px\">\n{}\n</main>\n</body>\n</html>\n",
         body_parts.join("\n")
