@@ -1275,16 +1275,18 @@ fn not_of_the_edits(changing: Vec<(String, Vec<u8>)>, files: &[Value], ops: &[Va
     changing.into_iter().filter(|(rel, now)| !before(rel).is_some_and(|before| is_only_edited(ops, rel, &before, now, cwd))).collect()
 }
 
+/// Whether the hint of an edit is of this file. It is as the page gave it: Astro names a file by its whole path, or by that from the root
+/// of the project on.
+fn names_the_file(hint: &str, file: &str, cwd: &str) -> bool {
+    let of_the_root = || hint.strip_prefix('/').is_some_and(|hint| hint == file.replace('\\', "/"));
+    hint.trim_start_matches("./") == file || of_the_root() || normalize_project_file(Some(&json!(hint)), cwd).as_deref() == Some(file)
+}
+
 /// Whether `now` is `before` with some of the edits of that file in its lines, and nothing else. A short text is an edit only on the
 /// line that the edit is said to be on: a `3` that became a `4` somewhere else can be the user's.
 fn is_only_edited(ops: &[Value], file: &str, before: &[u8], now: &[u8], cwd: &str) -> bool {
     let text = |op: &Value, name: &str| op.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
-    // The hint is as the page gave it: Astro names a file by its whole path, or by that from the root of the project on.
-    let is_the_file = |hint: &str| {
-        let of_the_root = || hint.strip_prefix('/').is_some_and(|hint| hint == file.replace('\\', "/"));
-        hint.is_empty() || hint.trim_start_matches("./") == file || of_the_root() || normalize_project_file(Some(&json!(hint)), cwd).as_deref() == Some(file)
-    };
-    let of_file = |op: &&Value| op["sourceHint"]["file"].as_str().is_none_or(is_the_file);
+    let of_file = |op: &&Value| op["sourceHint"]["file"].as_str().is_none_or(|hint| hint.is_empty() || names_the_file(hint, file, cwd));
     let edits: Vec<(String, String, Option<usize>)> =
         ops.iter().filter(of_file).map(|op| (text(op, "originalText"), text(op, "newText"), super::late::hinted_line(op))).filter(|(from, ..)| !from.is_empty()).collect();
     let is_edited = |at: usize, old: &[u8], new: &[u8]| {
@@ -1329,7 +1331,12 @@ fn without_the_edits(files: &[Value], ops: &[Value], of: &Value, cwd: &str, env:
     for (rel, now) in about.keep {
         let item = files.iter().find(|item| normalize_project_file(item.get("file"), cwd).as_ref() == Some(&rel));
         if let Some(before) = item.filter(|item| truthy(item.get("exists"))).and_then(super::content_to_restore) {
-            let (text, others) = super::late::without_the_edits(ops, &rel, &before, &now);
+            // `late` knows a file by its name in the project alone (impeccable#151).
+            let mut named = ops.to_vec();
+            for op in named.iter_mut().filter(|op| op["sourceHint"]["file"].as_str().is_some_and(|hint| names_the_file(hint, &rel, cwd))) {
+                op["sourceHint"]["file"] = json!(rel);
+            }
+            let (text, others) = super::late::without_the_edits(&named, &rel, &before, &now);
             let is_as_now = text == now;
             let loses_nothing = is_only_edited(ops, &rel, &text, &now, cwd);
             texts.push((rel.clone(), (!is_as_now).then_some(text), others));
@@ -2818,6 +2825,16 @@ mod link_tests {
             if let Some((place, _)) = kept {
                 assert!(std::fs::read_to_string(app.join(place)).unwrap().contains("and mine"));
             }
+        }
+        // A short text is taken out only on the line of its hint, also where that names the file by its whole path.
+        for (hint, after) in [(page.to_str().unwrap().to_string(), "3 a\n3 b\n"), (format!("{cwd}/blog/index.html"), "4 a\n3 b\n")] {
+            let ops = [json!({ "originalText": "3", "newText": "4", "sourceHint": { "file": hint, "line": 1 } })];
+            let mut file = json!({ "file": "index.html", "exists": true });
+            file.as_object_mut().unwrap().extend(crate::manual_edits::content_to_keep(b"3 a\n3 b\n"));
+            std::fs::write(&page, "4 a\n3 b\n").unwrap();
+            let files = [file];
+            take_edits_back(&files, &files, &[], &ops, &json!("t2"), cwd, &env);
+            assert_eq!(std::fs::read_to_string(&page).unwrap(), after, "{hint}");
         }
         // The place of a transaction is known also after an apply of another page moved it.
         let id = write_manual_apply_transaction(cwd, &env, &json!("/"), &json!({ "entries": entries })).unwrap()["id"].as_str().unwrap().to_string();

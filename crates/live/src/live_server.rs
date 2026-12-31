@@ -2796,7 +2796,7 @@ fn handle_manual_edit_commit(
                     .unwrap_or(Value::Null),
             );
             let mut answer = json!({ "error": "manual_edit_commit_failed", "message": message });
-            for key in manual_apply::KEPT_KEYS {
+            for key in manual_apply::KEPT_KEYS.into_iter().chain(["rollbackFailures", "keptIn"]) {
                 if let Some(value) = details.get(key) {
                     answer[key] = value.clone();
                 }
