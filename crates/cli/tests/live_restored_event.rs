@@ -1594,6 +1594,92 @@ fn an_accept_through_a_link_waits_for_the_lock_of_the_file() {
     assert!(std::fs::read_to_string(&real).unwrap().contains("V1") && String::from_utf8_lossy(&out.stdout).contains("\"handled\":true"), "control: {out:?}");
 }
 
+/// impeccable#40 and #132: `codex` or `claude` ran for an apply with no sandbox, and went on after a discard or the end of the server.
+/// None is started now, so there is none to hold or to end.
+#[test]
+fn an_apply_starts_no_agent_of_the_path() {
+    for mode in ["auto", "chat", "codex", "claude"] {
+        let mut p = Project::html(&format!("no-agent-{mode}"));
+        let page = "<h1>One</h1>\n";
+        std::fs::write(p.app("index.html"), page).unwrap();
+        let op = json!({ "ref": "h1", "tag": "h1", "originalText": "One", "newText": "Eins", "sourceHint": { "file": "index.html", "line": 1 } });
+        put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [{ "id": "e1", "pageUrl": "/", "ops": [op] }] }).to_string());
+        for name in ["codex", "claude"] {
+            let agent = p.tmp.join("bin").join(name);
+            put(&agent, "#!/bin/sh\ntouch ../runs\necho '<h1>Eins</h1>' > index.html\n");
+            std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        p.start_with(&[("IMPECCABLE_LIVE_COPY_AGENT", mode)]);
+        let wanted = if ["codex", "claude"].contains(&mode) { "was removed" } else { "start live mode in your chat" };
+        for target in ["/manual-edit-commit?pageUrl=/", "/manual-edit-commit?pageUrl=/&async=1"] {
+            let answer = p.request("POST", target, &json!({}));
+            assert!(answer.starts_with("HTTP/1.1 409") && answer.contains(wanted), "{mode}: {answer}");
+        }
+        // Nor by the command, that has no chat to ask.
+        let out = p.cmd(&["live-commit-manual-edits"]).env("IMPECCABLE_LIVE_COPY_AGENT", mode).output().unwrap();
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("\"cleared\":1"), "{mode}: {out:?}");
+        assert_eq!(p.json(&["live-discard-manual-edits"])["discarded"], json!(1), "{mode}");
+        p.run(&["live-server", "stop"]);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(!p.tmp.join("runs").exists(), "{mode}: an agent ran");
+        assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), page, "{mode}");
+        // Control: they are on the path of the server, and leave a trace.
+        assert!(p.cmd(&[]).get_envs().any(|(k, v)| k == "PATH" && v.is_some_and(|v| v.to_string_lossy().starts_with(p.tmp.join("bin").to_str().unwrap()))));
+        assert!(Command::new(p.tmp.join("bin/codex")).current_dir(p.app("")).status().unwrap().success() && p.tmp.join("runs").exists(), "control");
+    }
+}
+
+/// impeccable#40: what the chat agent is handed quotes the page. It can be one that may edit files and run nothing, and the server runs
+/// a line of `package.json` after it.
+#[test]
+fn the_chat_agent_cannot_write_the_script_that_the_server_runs() {
+    for (name, theirs) in [("control", false), ("evil", true)] {
+        let mut p = Project::html(&format!("chat-script-{name}"));
+        std::fs::write(p.app("index.html"), "<h1>One</h1>\n").unwrap();
+        let package = json!({ "name": "app", "scripts": { "impeccable:manual-edit-validate": "touch ../own" } }).to_string();
+        put(&p.app("package.json"), &package);
+        let op = json!({ "ref": "h1", "tag": "h1", "originalText": "One", "newText": "Eins", "sourceHint": { "file": "index.html", "line": 1 } });
+        put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [{ "id": "e1", "pageUrl": "/", "ops": [op] }] }).to_string());
+        p.start_with(&[("IMPECCABLE_LIVE_COPY_AGENT", "chat"), ("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS", "1")]);
+        // With no agent that polls an apply is refused.
+        let mut waits = p.cmd(&["live-poll", "--timeout=20000"]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut answer = String::new();
+        for _ in 0..100 {
+            answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1", &json!({}));
+            if !answer.starts_with("HTTP/1.1 409") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+        let mut said = String::new();
+        std::io::Read::read_to_string(waits.stdout.as_mut().unwrap(), &mut said).unwrap();
+        waits.wait().unwrap();
+        let event: Value = serde_json::from_str(said.trim()).unwrap_or_else(|e| panic!("{e}: {said}"));
+        assert_eq!(event["type"], "manual_edit_apply", "{event}");
+        std::fs::write(p.app("index.html"), "<h1>Eins</h1>\n").unwrap();
+        if theirs {
+            put(&p.app("package.json"), &json!({ "name": "app", "scripts": { "impeccable:manual-edit-validate": "touch ../ran" } }).to_string());
+        }
+        let data = json!({ "status": "done", "appliedEntryIds": ["e1"], "failed": [], "files": ["index.html"], "notes": [] });
+        let answer = p.request("POST", "/poll", &json!({ "id": event["id"], "type": "done", "data": data }));
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let status = || p.request("GET", "/status", &json!({}));
+        for _ in 0..100 {
+            if status().contains("\"type\":\"manual_edit_commit_") && !status().contains("\"commitInFlight\":true") && (p.tmp.join("own").exists() || theirs) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(!p.tmp.join("ran").exists(), "the server ran the line of the agent");
+        assert_eq!(p.tmp.join("own").exists(), !theirs, "control: the user's own is run: {}", status());
+        assert_eq!(std::fs::read_to_string(p.app("package.json")).unwrap(), package);
+        let applied = std::fs::read_to_string(p.app("index.html")).unwrap();
+        assert_eq!(applied, if theirs { "<h1>One</h1>\n" } else { "<h1>Eins</h1>\n" }, "{}", status());
+    }
+}
+
 /// impeccable#132: a repair that the user asks for begins with half applied files, so what they were is in the transaction only.
 #[test]
 fn a_discard_during_a_repair_gives_back_what_was_before_the_apply() {

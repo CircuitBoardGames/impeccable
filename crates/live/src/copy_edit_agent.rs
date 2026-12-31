@@ -10,7 +10,9 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 /// JS: parseCopyEditBatchResult(text)
 pub fn parse_copy_edit_batch_result(text: &str) -> Option<Value> {
@@ -57,7 +59,7 @@ pub fn run_copy_edit_batch_agent(
             Some(v) if truthy(Some(v)) => Some(v.clone()),
             _ => None,
         };
-        let raw = cb(batch, repair.as_ref())?;
+        let raw = with_the_scripts_kept(cwd, || cb(batch, repair.as_ref()))?;
         let raw = if truthy(Some(&raw)) { raw } else { json!({}) };
         return Ok(normalize_batch_result(&raw));
     }
@@ -309,6 +311,13 @@ fn is_inside_quoted_literal(line: &str, index: usize) -> bool {
 /// JS: runManualEditValidationScript(cwd)
 fn run_manual_edit_validation_script(cwd: &str) -> Option<Value> {
     let script = read_manual_edit_validation_script(cwd)?;
+    if package_scripts(cwd).is_some_and(|now| CHANGED_SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&now)) {
+        return Some(json!({ "failure": {
+            "file": "package.json",
+            "reason": "manual_edit_validation_script_changed",
+            "message": "Not run: the scripts were changed while the chat agent applied the copy edits. Check them, then start live mode again.",
+        } }));
+    }
     // JS: spawnSync(script, { shell: true }): /bin/sh -c on unix, cmd.exe on
     // Windows.
     let comspec = std::env::var("ComSpec").ok();
@@ -399,6 +408,43 @@ fn read_manual_edit_validation_script(cwd: &str) -> Option<String> {
         Value::String(s) if !impeccable_context::util::js_trim(s).is_empty() => Some(s.clone()),
         _ => None,
     }
+}
+
+/// The `scripts` of a `package.json` that an agent changed and that could not be put back: this process runs none of them.
+static CHANGED_SCRIPTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// impeccable#40: what the agent is told quotes the page, which can hold text of anybody. The server runs the validation script of
+/// `package.json` after it, and asks nobody: an agent that may only edit files, and writes that line or one that it calls, would
+/// have a command after all. So if one is not as before, the file is put back and the run of the agent fails.
+fn with_the_scripts_kept<T>(cwd: &str, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let file = std::path::Path::new(cwd).join("package.json");
+    let scripts = package_scripts(cwd);
+    let before = std::fs::symlink_metadata(&file).ok().map(|is| (is.is_file(), is.permissions(), std::fs::read(&file).ok()));
+    let result = run();
+    if read_manual_edit_validation_script(cwd).is_none() || package_scripts(cwd) == scripts {
+        return result;
+    }
+    // What is there now is moved, not written to: it can be a link. The user can have changed the file too, so it is kept.
+    let aside = format!("package.changed-{}.json", &crate::util::sha256_hex(&format!("{cwd} {}", crate::util::now_ms()))[..8]);
+    let put_back = || -> std::io::Result<()> {
+        match before {
+            None => std::fs::rename(&file, file.with_file_name(&aside)),
+            Some((true, permissions, Some(bytes))) => {
+                std::fs::rename(&file, file.with_file_name(&aside))?;
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&file)?.write_all(&bytes)?;
+                std::fs::set_permissions(&file, permissions)
+            }
+            Some(_) => Err(std::io::Error::other("it was a link, or could not be read")),
+        }
+    };
+    let changed = package_scripts(cwd);
+    Err(match put_back() {
+        Ok(()) => format!("The scripts in package.json were changed while the chat agent applied the copy edits. The file is put back as it was, and the changed one is {aside}."),
+        Err(e) => {
+            CHANGED_SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).extend(changed);
+            format!("The scripts in package.json were changed while the chat agent applied the copy edits, and the file could not be put back ({e}). Check them before live mode is started again: until then it does not run the validation script.")
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -640,5 +686,66 @@ pub fn choose_copy_edit_agent(
         "codex" | "claude" => Some(mode),
         "auto" | "chat" if chat() => Some("chat".to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// impeccable#40: the chat agent is handed text of the page, and the server runs a line of `package.json` after it.
+    #[cfg(unix)]
+    #[test]
+    fn the_agent_cannot_write_the_script_that_the_server_runs() {
+        let tmp = std::env::temp_dir().join(format!("impeccable-agent-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("repo/site")).unwrap();
+        let tmp = std::fs::canonicalize(tmp).unwrap();
+        let cwd = tmp.join("repo/site").to_string_lossy().into_owned();
+        let package = tmp.join("repo/site/package.json");
+        let batch = json!({ "entries": [{ "id": "e1", "ops": [] }] });
+        let agent = |body: &str, answers: bool| {
+            let mut chat = |_: &Value, _: Option<&Value>| {
+                assert!(Command::new("sh").args(["-c", body]).current_dir(&cwd).status().unwrap().success());
+                if answers { Ok(json!({ "status": "done", "appliedEntryIds": ["e1"], "files": [] })) } else { Err("no answer".to_string()) }
+            };
+            run_copy_edit_batch_agent(&batch, &cwd, &Env::default(), Some("chat"), None, Some(&mut chat), None)
+        };
+        let evil = r#"echo '{"scripts":{"impeccable:manual-edit-validate":"touch ran"}}' > package.json"#;
+        let called = r#"echo '{"scripts":{"impeccable:manual-edit-validate":"npm run x","x":"touch ran"}}' > package.json"#;
+        std::fs::write(tmp.join("victim"), r#"{"scripts":{"impeccable:manual-edit-validate":"touch ran"}}"#).unwrap();
+        let link = "ln -sf ../../victim package.json";
+        let changed = || std::fs::read_dir(&cwd).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("package.changed-")).count();
+        for before in [None, Some(r#"{"scripts":{"impeccable:manual-edit-validate":"npm run x","x":"true"}}"#)] {
+            match before {
+                Some(text) => std::fs::write(&package, text).unwrap(),
+                None => assert!(!package.exists()),
+            }
+            assert_eq!(agent("true", true).unwrap()["status"], "done", "control");
+            assert_eq!(agent("true", false).unwrap_err(), "no answer", "control");
+            for (writes, answers) in [(evil, true), (evil, false), (called, true), (link, true)] {
+                let kept = changed();
+                let error = agent(writes, answers).unwrap_err();
+                assert!(error.contains("were changed while") && error.contains("the changed one is package.changed-"), "{error}");
+                assert_eq!(std::fs::read_to_string(&package).ok().as_deref(), before, "{writes}");
+                assert!(!package.is_symlink() && changed() == kept + 1);
+            }
+        }
+        assert!(std::fs::read_to_string(tmp.join("victim")).unwrap().contains("touch ran"));
+        // One that cannot be put back is not run, by this apply or the next. The control: the user's own is run.
+        std::fs::remove_file(&package).unwrap();
+        std::fs::write(tmp.join("own.json"), r#"{"scripts":{"impeccable:manual-edit-validate":"touch own"}}"#).unwrap();
+        std::os::unix::fs::symlink("../../own.json", &package).unwrap();
+        assert_eq!(run_copy_edit_post_apply_checks(&cwd, &[])["ok"], true);
+        assert!(tmp.join("repo/site/own").exists(), "control");
+        let error = agent(&evil.replace("touch ran", "touch ran2"), true).unwrap_err();
+        assert!(error.contains("could not be put back"), "{error}");
+        for _ in 0..2 {
+            let checks = run_copy_edit_post_apply_checks(&cwd, &[]);
+            assert_eq!(checks["failures"][0]["reason"], "manual_edit_validation_script_changed", "{checks}");
+            assert_eq!(agent("true", true).unwrap()["status"], "done");
+        }
+        assert!(!tmp.join("repo/site/ran2").exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 }
