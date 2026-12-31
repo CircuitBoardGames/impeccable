@@ -1107,13 +1107,16 @@ fn a_rollback_that_is_not_complete_is_an_error_and_keeps_the_text() {
     let answer = decide(&p);
     assert!(answer.starts_with("HTTP/1.1 200") && !answer.contains("\"error\""), "control: {answer}");
     assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), "ORIGINALTEXT", "control");
+    // What was in it was no edit of the apply, so it is kept (impeccable#151).
+    let place = answer.split("\"beforeRollbackIn\":\"").nth(1).expect(&answer).split('"').next().unwrap();
+    assert!(std::fs::read_to_string(p.app(place)).unwrap().contains("<h1"), "{place}");
     // A folder is where the file was.
     transaction(&p, "web");
     let answer = decide(&p);
     assert!(answer.starts_with("HTTP/1.1 409") && answer.contains("manual_edit_rollback_incomplete"), "{answer}");
     let kept = |p: &Project| -> Vec<String> {
         let files = p.json(&["live-status"])["keptApplies"]["files"].clone();
-        files.as_array().into_iter().flatten().map(|f| f.as_str().unwrap().to_string()).collect()
+        files.as_array().into_iter().flatten().map(|f| f.as_str().unwrap().to_string()).filter(|f| !f.contains("before-rollback")).collect()
     };
     let first = kept(&p);
     assert!(first.len() == 1 && answer.contains(&first[0]), "{first:?}: {answer}");
