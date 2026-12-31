@@ -34,6 +34,12 @@ fn put(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+/// The superuser writes a read-only file all the same, so the rest of such a test shows nothing. The runner would count it as passed
+/// without a word (impeccable#171, T1), and what `eprintln` says of a passed test it keeps to itself.
+fn not_as_root(what: &str) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("SKIPPED, not passed: {what}: run as root\n").as_bytes());
+}
+
 fn text(v: &Value) -> &str {
     v["_instructions"].as_str().unwrap_or("")
 }
@@ -1127,7 +1133,7 @@ fn a_rollback_that_is_not_complete_is_an_error_and_keeps_the_text() {
     let read_only = std::fs::Permissions::from_mode(0o400);
     std::fs::set_permissions(p.app("index.html"), read_only).unwrap();
     if std::fs::OpenOptions::new().write(true).open(p.app("index.html")).is_ok() {
-        return; // The superuser writes it all the same.
+        return not_as_root("the rollback of a read-only file");
     }
     let answer = p.request("POST", "/manual-edit-commit", &json!({}));
     assert!(answer.contains("restore_failed") && answer.contains("\"keptIn\""), "{answer}");
@@ -1446,7 +1452,7 @@ fn late_answer(case: &str) {
                 permissions.set_readonly(true);
                 std::fs::set_permissions(p.app("index.html"), permissions).unwrap();
                 if std::fs::OpenOptions::new().write(true).open(p.app("index.html")).is_ok() {
-                    return; // The superuser can.
+                    return not_as_root(case);
                 }
             } else {
                 std::fs::write(p.app("about.html"), "<h1>About</h1>\n").unwrap();
