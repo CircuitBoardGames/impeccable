@@ -12,7 +12,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import readline from 'node:readline';
 
-const appRoot = process.argv[2] || process.cwd();
+const appRoot = process.argv[1] || process.cwd();   // `node -e` has no script path in argv
 let compiler = null;
 try {
   const req = createRequire(path.join(appRoot, 'package.json'));
