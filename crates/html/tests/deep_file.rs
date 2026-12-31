@@ -225,7 +225,7 @@ fn in_time(css: &str, body: &str) -> Vec<impeccable_core::findings::Finding> {
     let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &DetectHtmlOptions::default());
     let took = start.elapsed();
     eprintln!("{took:?} for {} KB", html.len() / 1024);
-    // A debug build on a slow machine takes up to 43 s for one of these; the loops that this is about took minutes.
+    // A debug build on a slow machine takes up to a minute for one of these; the loops that this is about took more than two.
     assert!(took.as_secs() < 120, "{took:?}");
     found
 }
@@ -250,8 +250,8 @@ fn many_selectors_of_a_pulsing_dot_end_with_the_same_class() {
 #[test]
 fn each_selector_of_a_pulsing_dot_is_looked_up_in_the_landmarks() {
     let body = "<header><i class=\"a7 a3\"></i></header><i class=\"a5\"></i>";
-    let found = in_time(&dot(many(20_000, |i| format!(".a{i},"))), body);
-    assert_eq!(times("pulsing-dot", &found), 20_000);
+    let found = in_time(&dot(many(30_000, |i| format!(".a{i},"))), body);
+    assert_eq!(times("pulsing-dot", &found), 30_000);
     let in_header: Vec<_> = found.iter().filter(|finding| finding.snippet.ends_with(" in header/nav")).map(|finding| &finding.snippet[..3]).collect();
     assert_eq!(in_header, [".a3", ".a7"]);
 }
@@ -267,8 +267,8 @@ fn all_of(names: &[String]) -> String {
 #[test]
 fn many_marquees_are_found_once_each() {
     let names: Vec<String> = ('a'..='z').chain('A'..='Z').map(String::from).collect();
-    let rules = many(2_000, |i| format!(".r{}{}", i % 1_500, all_of(&names)));
-    assert_eq!(times("marquee", &in_time(&(marquees(&names) + &rules), "")), 1_500 * names.len());
+    let rules = many(3_500, |i| format!(".r{}{}", i % 2_600, all_of(&names)));
+    assert_eq!(times("marquee", &in_time(&(marquees(&names) + &rules), "")), 2_600 * names.len());
 }
 
 /// A long list of selectors was copied for each of the animations: gigabytes for 400 KB. What is left out is told.
