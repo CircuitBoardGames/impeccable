@@ -45,9 +45,10 @@ use impeccable_core::constants::SAFE_TAGS;
 use impeccable_core::js::{self, parse_float, parse_int};
 use impeccable_core::js_ext_a::num_truthy;
 use impeccable_core::js_ext_b::slice_utf16_prefix;
+use ego_tree::NodeId;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// `StyleMap` view of a computed style for the core helpers.
 pub struct StyleRef<'a>(pub &'a StyleValues);
@@ -986,17 +987,12 @@ pub fn check_element_stripe_child(el: &StaticElement<'_>, style: &StyleValues) -
         if !height_stretches {
             return Vec::new();
         }
-        let siblings = host.children();
-        if siblings.len() < 2 {
-            return Vec::new();
-        }
         let reverse = pdir.contains("reverse");
-        if siblings.first() == Some(el) {
-            Some(if reverse { "right" } else { "left" })
-        } else if siblings.last() == Some(el) {
-            Some(if reverse { "left" } else { "right" })
-        } else {
-            None
+        match (el.previous_element_sibling(), el.next_element_sibling()) {
+            (None, None) => return Vec::new(),
+            (None, _) => Some(if reverse { "right" } else { "left" }),
+            (_, None) => Some(if reverse { "left" } else { "right" }),
+            _ => None,
         }
     };
 
@@ -1767,18 +1763,18 @@ fn positioned_child_is_decorative(child: &StaticElement<'_>) -> bool {
     false
 }
 
-/// JS `el.matches(selector)`: `closest` stops at the element itself, so a
-/// self match is the one it returns.
-fn element_matches(el: &StaticElement<'_>, selector: &str) -> bool {
-    el.closest(selector).is_some_and(|m| m.id() == el.id())
-}
-
-/// A layer the clip would really trap, whatever else it looks like. The layer
-/// itself counts, not only a descendant of it: an empty `role="menu"` is a
-/// menu.
-fn positioned_child_is_popover_layer(child: &StaticElement<'_>) -> bool {
-    element_matches(child, POPOVER_LAYER_SELECTOR)
-        || child.query_selector(POPOVER_LAYER_SELECTOR).is_some()
+/// The elements that are a layer the clip would really trap, whatever else they
+/// look like, and those that hold one. The layer itself counts, not only a
+/// descendant of it: an empty `role="menu"` is a menu.
+fn popover_layers(doc: &StaticDocument) -> HashSet<NodeId> {
+    let mut layers = HashSet::new();
+    for layer in doc.query_selector_all(POPOVER_LAYER_SELECTOR) {
+        let mut current = Some(layer.node);
+        while let Some(node) = current.filter(|node| layers.insert(node.id())) {
+            current = node.parent();
+        }
+    }
+    layers
 }
 
 fn ident_names_viewport(el: &StaticElement<'_>) -> bool {
@@ -1840,37 +1836,17 @@ fn clip_container_can_own_finding(el: &StaticElement<'_>) -> bool {
     tag != "html" && tag != "body" && !clipping_container_is_intentional_viewport(el)
 }
 
+/// For each container that clips a layer, the first such layer in it.
+///
 /// Nested clips repeat one decision about the same layer. The clip nearest
 /// the child is the one that cuts it first and the one whose component the
 /// layer belongs to, so an outer container defers to any clipping container
 /// between it and the child that traps the same layer.
-fn nearer_clip_traps_child(el: &StaticElement<'_>, child: &StaticElement<'_>) -> bool {
-    let mut current = child.parent_element();
-    while let Some(inner) = current {
-        if inner.id() == el.id() {
-            return false;
-        }
-        if let Some((clip_x, clip_y)) = clipped_axes(inner.style()) {
-            if clip_container_can_own_finding(&inner)
-                && positioned_style_implies_escape_axis(&StyleRef(child.style()), clip_x, clip_y)
-            {
-                return true;
-            }
-        }
-        current = inner.parent_element();
-    }
-    false
-}
-
-/// JS: checks.mjs#checkClippedOverflow(el, style, getStyle) / checkElementClippedOverflow
-pub fn check_element_clipped_overflow(el: &StaticElement<'_>, style: &StyleValues) -> Vec<RuleHit> {
-    let Some((clip_x, clip_y)) = clipped_axes(style) else {
-        return Vec::new();
-    };
-    if !clip_container_can_own_finding(el) {
-        return Vec::new();
-    }
-    for child in el.query_selector_all("*") {
+fn trapped_layers(doc: &StaticDocument) -> HashMap<NodeId, NodeId> {
+    let layers = popover_layers(doc);
+    let mut clips: HashMap<NodeId, Option<(bool, bool)>> = HashMap::new();
+    let mut trapped = HashMap::new();
+    for child in doc.all_elements() {
         let child_style = child.style();
         let pos = sv(child_style, "position");
         if pos != "absolute" && pos != "fixed" {
@@ -1878,35 +1854,53 @@ pub fn check_element_clipped_overflow(el: &StaticElement<'_>, style: &StyleValue
         }
         // Only a popover layer is a layer a clip can trap; the rest of what
         // a clip cuts is the effect (decision r6-t1-clipped-overflow-popovers).
-        if !positioned_child_is_popover_layer(&child) {
-            continue;
-        }
-        if positioned_child_is_decorative(&child) {
-            continue;
-        }
-        // A slide, a ticker track or a scroller names itself: what its window
-        // cuts off is the next frame, wherever it sits under the container.
-        if ident_names_viewport(&child) {
+        if !layers.contains(&child.id()) {
             continue;
         }
         // No layout statically: `positionedChildEscapesClip` is null, and
         // so is the transform offset of a masked reveal.
-        if !positioned_style_implies_escape_axis(&StyleRef(child_style), clip_x, clip_y) {
+        let escapes = |clip_x, clip_y| positioned_style_implies_escape_axis(&StyleRef(child_style), clip_x, clip_y);
+        let (escapes_x, escapes_y) = (escapes(true, false), escapes(false, true));
+        if !escapes_x && !escapes_y {
             continue;
         }
-        if nearer_clip_traps_child(el, &child) {
+        // A slide, a ticker track or a scroller names itself: what its window
+        // cuts off is the next frame, wherever it sits under the container.
+        if positioned_child_is_decorative(&child) || ident_names_viewport(&child) {
             continue;
         }
-        return vec![RuleHit::new(
-            "clipped-overflow-container",
-            format!(
-                "{} clips positioned {}",
-                class_selector(el),
-                class_selector(&child)
-            ),
-        )];
+        let mut current = child.parent_element();
+        while let Some(container) = current {
+            let clip = clips.entry(container.id()).or_insert_with(|| {
+                clipped_axes(container.style()).filter(|_| clip_container_can_own_finding(&container))
+            });
+            if clip.is_some_and(|(clip_x, clip_y)| (clip_x && escapes_x) || (clip_y && escapes_y)) {
+                trapped.entry(container.id()).or_insert(child.id());
+                break;
+            }
+            current = container.parent_element();
+        }
     }
-    Vec::new()
+    trapped
+}
+
+/// JS: checks.mjs#checkClippedOverflow(el, style, getStyle) / checkElementClippedOverflow
+pub fn check_element_clipped_overflow(el: &StaticElement<'_>, style: &StyleValues) -> Vec<RuleHit> {
+    if clipped_axes(style).is_none() {
+        return Vec::new();
+    }
+    let trapped = el.doc.trapped.get_or_init(|| trapped_layers(el.doc)).get(&el.id());
+    let Some(child) = trapped.and_then(|child| el.doc.element(*child)) else {
+        return Vec::new();
+    };
+    vec![RuleHit::new(
+        "clipped-overflow-container",
+        format!(
+            "{} clips positioned {}",
+            class_selector(el),
+            class_selector(&child)
+        ),
+    )]
 }
 
 /// Only resolved, visible box shadows participate; reference assets and class

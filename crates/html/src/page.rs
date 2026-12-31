@@ -320,10 +320,14 @@ fn frames_embedded_content(el: &StaticElement<'_>, outer: &StaticElement<'_>, re
     if el.tag_lower() == "figure" || el.query_selector("figcaption").is_some() {
         let total = visible_chars(&el.text_content());
         let figure = el.query_selector_all("svg, canvas").into_iter().any(|figure| {
+            // Where it holds the first and the last control in document order, it holds all.
+            let mut ends = [controls.first(), controls.last()].into_iter().flatten();
+            if *read > MAX_EMBEDDED_READ || !ends.all(|(c, _, _)| figure.contains(c)) {
+                return false;
+            }
+            *read += figure.node.descendants().count();
             let caption = total.saturating_sub(visible_chars(&figure.text_content()));
-            caption > 0
-                && caption <= CAPTION_MAX_CHARS
-                && controls.iter().all(|(c, _, _)| figure.contains(c))
+            caption > 0 && caption <= CAPTION_MAX_CHARS
         });
         if figure {
             return true;
@@ -426,7 +430,7 @@ fn is_dialog_el(el: &StaticElement<'_>) -> bool {
 /// Whether the outer card is a dialog (r4-p17): the dialog itself, or the
 /// first card-like box inside one (a modal's panel inside its overlay). A
 /// card further in, inside the dialog's panel, is an ordinary card.
-fn is_dialog_card(outer: &StaticElement<'_>) -> bool {
+fn is_dialog_card(outer: &StaticElement<'_>, cards: &HashSet<ego_tree::NodeId>) -> bool {
     if is_dialog_el(outer) {
         return true;
     }
@@ -435,7 +439,7 @@ fn is_dialog_card(outer: &StaticElement<'_>) -> bool {
         if is_dialog_el(&a) {
             return true;
         }
-        if is_card_like(&a) {
+        if cards.contains(&a.id()) {
             return false;
         }
         cur = a.parent_element();
@@ -467,6 +471,8 @@ pub fn check_page_layout(doc: &StaticDocument) -> Vec<RuleHit> {
     let mut flagged: Vec<(StaticElement<'_>, StaticElement<'_>)> = Vec::new();
     let mut above_a_flagged: HashSet<ego_tree::NodeId> = HashSet::new();
     let mut read = 0;
+    // Whether an outer card is a dialog: thousands of cards can be in one.
+    let mut dialogs: HashMap<ego_tree::NodeId, bool> = HashMap::new();
     for (el, outer) in nested.into_iter().rev() {
         if above_a_flagged.contains(&el.id()) {
             continue;
@@ -486,7 +492,8 @@ pub fn check_page_layout(doc: &StaticDocument) -> Vec<RuleHit> {
         if OVERLAY_CLASS_RE.is_match(cls) {
             continue;
         }
-        if is_dialog_card(&outer) || frames_embedded_content(&el, &outer, &mut read) {
+        let in_dialog = *dialogs.entry(outer.id()).or_insert_with(|| is_dialog_card(&outer, &cards));
+        if in_dialog || frames_embedded_content(&el, &outer, &mut read) {
             continue;
         }
         flagged.push((el, outer));

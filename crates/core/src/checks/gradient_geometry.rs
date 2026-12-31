@@ -865,20 +865,29 @@ fn layer_value(list: &str, index: usize) -> String {
 /// #000) no-repeat 0 100% / 0% 2px`. The static engine has no layout, so
 /// this is all it can say; anything else counts as covering.
 pub fn gradient_tile_misses_text(size: &str, repeat: (bool, bool), font_size_px: f64) -> bool {
+    let font_size_px = if font_size_px.is_finite() { font_size_px } else { 0.0 };
+    font_size_px > gradient_tile_covers_to(size, repeat)
+}
+
+/// The largest font size whose line [`gradient_tile_misses_text`] counts as
+/// covered: `f64::INFINITY` for a tile that covers all of them, and
+/// `f64::NEG_INFINITY` for one that covers none.
+pub fn gradient_tile_covers_to(size: &str, repeat: (bool, bool)) -> f64 {
     if split_top_level_commas(size).len() > 1 {
-        return false;
+        return f64::INFINITY;
     }
     let tokens = top_level_tokens(&js::to_lower_case(size));
     let (w, h) = match tokens.as_slice() {
         [w] => (parse_len(w), None),
         [w, h] => (parse_len(w), parse_len(h)),
-        _ => return false,
+        _ => return f64::INFINITY,
     };
     let zero = |l: Option<Len>| matches!(l, Some(Len::Px(v)) | Some(Len::Pct(v)) if v <= 0.0);
-    let short = |l: Option<Len>| {
-        font_size_px.is_finite() && font_size_px > 0.0 && matches!(l, Some(Len::Px(v)) if v < font_size_px)
-    };
-    (!repeat.0 && zero(w)) || (!repeat.1 && (zero(h) || short(h)))
+    match h {
+        _ if (!repeat.0 && zero(w)) || (!repeat.1 && zero(h)) => f64::NEG_INFINITY,
+        Some(Len::Px(v)) if !repeat.1 => v,
+        _ => f64::INFINITY,
+    }
 }
 
 /// The repeat axes an author declared for a box, from the

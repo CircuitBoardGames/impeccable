@@ -223,17 +223,19 @@ fn paints_no_box(style: &StyleValues) -> bool {
 pub struct FromAbove {
     /// What each element paints by itself.
     paints: HashMap<NodeId, Rc<Paint>>,
-    /// Whether the tile of an element's gradient misses a text of this font size (its bits).
-    tiles: HashMap<(NodeId, u64), bool>,
+    /// The largest font size whose text the tile of an element's gradient covers.
+    tiles: HashMap<NodeId, f64>,
     /// The first element, from this one up, that paints something.
     painted: HashMap<NodeId, Option<NodeId>>,
-    /// The surface that an element which paints something gives to a text in it.
-    surfaces: HashMap<SurfaceKey, Rc<TextSurface>>,
-    /// How many of these are for one font size.
-    sized: usize,
+    /// The surfaces that an element which paints something gives to a text in it, by the bits of `min_fill_alpha`: one for all font sizes,
+    /// or one for each range of them between which the gradients around it differ.
+    surfaces: HashMap<(NodeId, u64), Vec<(Sizes, Rc<TextSurface>)>>,
     /// The stops of the gradient under an element that paints something, by the bits of `min_fill_alpha`, and how many there are.
-    stops: HashMap<(NodeId, u64), Option<Rc<Vec<Rgba>>>>,
+    stops: Stops,
     stops_kept: usize,
+    /// Those that were there when there was no more room. What is asked for again comes back from here, so the box that many texts are in
+    /// stays, however many are around it (impeccable#171).
+    old_stops: Stops,
     font_sizes: HashMap<NodeId, f64>,
     /// The first element, from this one up, whose background color can be seen.
     colored: HashMap<NodeId, Option<NodeId>>,
@@ -241,15 +243,56 @@ pub struct FromAbove {
     faded: HashMap<NodeId, Option<NodeId>>,
 }
 
-/// The element, the bits of `min_fill_alpha`, and those of the font size where the answer can depend on it.
-type SurfaceKey = (NodeId, u64, Option<Option<u64>>);
+type Stops = HashMap<(NodeId, u64), Option<Rc<Vec<Rgba>>>>;
 
-/// Each text of a page can have a size of its own, so what is kept for one size has a limit. Past it the walk goes on without.
-const MAX_SIZED: usize = if cfg!(test) { 1_000 } else { 100_000 };
-/// The same for the stops: a gradient can have thousands, and each element with a color over it has its own.
+impl FromAbove {
+    fn known_stops(&mut self, key: (NodeId, u64)) -> Option<Option<Rc<Vec<Rgba>>>> {
+        if let Some(known) = self.stops.get(&key) {
+            return Some(known.clone());
+        }
+        let known = self.old_stops.remove(&key)?;
+        self.keep_stops(key, known.clone());
+        Some(known)
+    }
+
+    fn keep_stops(&mut self, key: (NodeId, u64), stops: Option<Rc<Vec<Rgba>>>) {
+        let count = stops.as_ref().map_or(0, |stops| stops.len());
+        if self.stops_kept + count > MAX_STOPS {
+            self.old_stops = std::mem::take(&mut self.stops);
+            self.stops_kept = 0;
+        }
+        self.stops_kept += count;
+        self.stops.insert(key, stops);
+    }
+}
+
+/// The font sizes that an answer is for: each text of a page can have a size of its own (impeccable#171).
+#[derive(Clone, Copy)]
+struct Sizes {
+    /// They are larger than this one, that of a gradient which their texts are not on.
+    over: Option<f64>,
+    to: f64,
+}
+
+impl Sizes {
+    const ALL: Sizes = Sizes { over: None, to: f64::INFINITY };
+
+    fn hold(&self, size: f64) -> bool {
+        self.over.is_none_or(|over| size > over) && size <= self.to
+    }
+
+    /// Those of them that are on the same side of a gradient that covers up to `tile` as `size` is.
+    fn beside(self, size: f64, tile: f64) -> Self {
+        if size > tile {
+            Sizes { over: Some(self.over.map_or(tile, |over| over.max(tile))), ..self }
+        } else {
+            Sizes { to: self.to.min(tile), ..self }
+        }
+    }
+}
+
+/// What is kept of the stops has a limit: a gradient can have thousands, and each element with a color over it has its own.
 const MAX_STOPS: usize = if cfg!(test) { 1_000 } else { 1_000_000 };
-/// A tile that a text of this size does not miss is missed by none.
-const ANY_SIZE: f64 = 1e12;
 
 /// The first element, from `el` up, that is `one`.
 fn first_up<'a>(
@@ -450,18 +493,19 @@ impl Walk<'_> {
         self.q.skip_images.iter().filter(is_something).count()
     }
 
-    fn tile_misses(&self, el: &StaticElement<'_>, font_size: f64) -> bool {
-        let key = (el.id(), font_size.to_bits());
-        let known = self.kept.borrow().tiles.get(&key).copied();
+    fn tile_covers_to(&self, el: &StaticElement<'_>) -> f64 {
+        let known = self.kept.borrow().tiles.get(&el.id()).copied();
         known.unwrap_or_else(|| {
             let style = el.style();
-            let misses = gradient_tile_misses(style, sv(style, "backgroundImage"), font_size);
-            let mut kept = self.kept.borrow_mut();
-            if kept.tiles.len() < MAX_SIZED {
-                kept.tiles.insert(key, misses);
-            }
-            misses
+            let covers = gradient_tile_covers_to(style, sv(style, "backgroundImage"));
+            self.kept.borrow_mut().tiles.insert(el.id(), covers);
+            covers
         })
+    }
+
+    /// The font size of the text, below all others where it is not asked for: then each gradient covers it.
+    fn size(&self) -> f64 {
+        self.q.font_size.map_or(f64::NEG_INFINITY, |size| if size.is_finite() { size } else { 0.0 })
     }
 }
 
@@ -510,14 +554,14 @@ pub fn resolve_text_surface(
     with_walk(el, custom_props, &query, |walk| walk_surface(el, walk))
 }
 
-/// Whether a box's gradient tile, from its size and repeat alone, cannot
-/// cover a line of text. The cascade carries the `background-size` and
+/// Up to which font size a box's gradient tile, from its size and repeat
+/// alone, can cover a line of text. The cascade carries the `background-size` and
 /// `background-repeat` longhands an author declared; a `background`
 /// shorthand arrives whole in `backgroundImage`, and its size and repeat
 /// are read out of it.
-fn gradient_tile_misses(style: &StyleValues, bg_image: &str, font_size: f64) -> bool {
+fn gradient_tile_covers_to(style: &StyleValues, bg_image: &str) -> f64 {
     if !GRADIENT_RE.is_match(bg_image) || URL_CALL_RE.is_match(bg_image) {
-        return false;
+        return f64::INFINITY;
     }
     let first_layer = split_top_level_commas(bg_image).into_iter().next().unwrap_or_default();
     let size = match js::trim(sv(style, "backgroundSize")) {
@@ -525,7 +569,7 @@ fn gradient_tile_misses(style: &StyleValues, bg_image: &str, font_size: f64) -> 
         declared => declared.to_string(),
     };
     let repeat = geo::repeat_from(sv(style, "backgroundRepeat"), bg_image);
-    geo::gradient_tile_misses_text(&size, repeat, font_size)
+    geo::gradient_tile_covers_to(&size, repeat)
 }
 
 /// What one box adds to the surface under it.
@@ -535,8 +579,8 @@ struct Own {
     end: Option<TextSurface>,
     over: Option<Rgba>,
     skipped: bool,
-    /// Whether the font size of the text matters here.
-    is_sized: bool,
+    /// Up to which font size its gradient covers a text, where that is asked.
+    covers_to: Option<f64>,
 }
 
 fn own_surface(cur: &StaticElement<'_>, walk: &Walk<'_>) -> Own {
@@ -558,8 +602,9 @@ fn own_surface(cur: &StaticElement<'_>, walk: &Walk<'_>) -> Own {
         return Own { end: Some(ends(None, true)), ..own };
     }
     if let Some(image) = paint.image.filter(|_| !q.skip_images.contains(&cur.id())) {
-        own.is_sized = walk.tile_misses(cur, ANY_SIZE);
-        if q.font_size.is_some_and(|f| walk.tile_misses(cur, f)) {
+        let covers_to = walk.tile_covers_to(cur);
+        own.covers_to = Some(covers_to);
+        if walk.size() > covers_to {
             own.skipped = true;
             return own;
         }
@@ -577,26 +622,23 @@ fn own_surface(cur: &StaticElement<'_>, walk: &Walk<'_>) -> Own {
 /// The surface of each box on the way is kept, so that the next element in one of them asks no further up.
 fn walk_surface(el: &StaticElement<'_>, walk: &Walk<'_>) -> Rc<TextSurface> {
     let q = walk.q;
-    let any_size = |id: NodeId| (id, q.min_fill_alpha.to_bits(), None);
-    let this_size = |id: NodeId| (id, q.min_fill_alpha.to_bits(), Some(q.font_size.map(f64::to_bits)));
+    let key = |id: NodeId| (id, q.min_fill_alpha.to_bits());
+    let size = walk.size();
     let mut to_skip = walk.to_skip(el);
     let mut passed: Vec<(NodeId, Own, bool)> = Vec::new();
     let mut current = walk.painted_from(Some(*el));
-    let (mut surface, mut is_sized) = loop {
+    let (mut sizes, mut surface) = loop {
         let Some(cur) = current else {
             let canvas = Some(Rgba::new(255.0, 255.0, 255.0, 1.0));
             let info = BackgroundInfo { color: canvas, unresolved: false };
-            break (Rc::new(TextSurface { info, base: canvas, ..TextSurface::default() }), false);
+            break (Sizes::ALL, Rc::new(TextSurface { info, base: canvas, ..TextSurface::default() }));
         };
         let id = cur.id();
         let is_kept = to_skip == 0;
         if is_kept {
             let kept = walk.kept.borrow();
-            if let Some(known) = kept.surfaces.get(&any_size(id)) {
-                break (known.clone(), false);
-            }
-            if let Some(known) = kept.surfaces.get(&this_size(id)) {
-                break (known.clone(), true);
+            if let Some(known) = kept.surfaces.get(&key(id)).into_iter().flatten().find(|(sizes, _)| sizes.hold(size)) {
+                break known.clone();
             }
         }
         let mut own = own_surface(&cur, walk);
@@ -604,12 +646,14 @@ fn walk_surface(el: &StaticElement<'_>, walk: &Walk<'_>) -> Rc<TextSurface> {
         let end = own.end.take();
         passed.push((id, own, is_kept));
         if let Some(end) = end {
-            break (Rc::new(end), false);
+            break (Sizes::ALL, Rc::new(end));
         }
         current = walk.painted_from(cur.parent_element());
     };
     for (id, own, is_kept) in passed.into_iter().rev() {
-        is_sized |= own.is_sized;
+        if let Some(covers_to) = own.covers_to {
+            sizes = sizes.beside(size, covers_to);
+        }
         if own.over.is_some() || own.skipped {
             let mut with_own = TextSurface::clone(&surface);
             if let Some(c) = own.over {
@@ -622,13 +666,7 @@ fn walk_surface(el: &StaticElement<'_>, walk: &Walk<'_>) -> Rc<TextSurface> {
             surface = Rc::new(with_own);
         }
         if is_kept {
-            let mut kept = walk.kept.borrow_mut();
-            if !is_sized {
-                kept.surfaces.insert(any_size(id), surface.clone());
-            } else if kept.sized < MAX_SIZED {
-                kept.sized += 1;
-                kept.surfaces.insert(this_size(id), surface.clone());
-            }
+            walk.kept.borrow_mut().surfaces.entry(key(id)).or_default().push((sizes, surface.clone()));
         }
     }
     surface
@@ -679,7 +717,7 @@ fn gradient_stops_walk(el: &StaticElement<'_>, walk: &Walk<'_>) -> Option<Rc<Vec
         let Some(cur) = current else { break None };
         let id = cur.id();
         let is_kept = to_skip == 0;
-        let known = is_kept.then(|| walk.kept.borrow().stops.get(&key(id)).cloned()).flatten();
+        let known = is_kept.then(|| walk.kept.borrow_mut().known_stops(key(id))).flatten();
         if let Some(known) = known {
             break known;
         }
@@ -701,11 +739,8 @@ fn gradient_stops_walk(el: &StaticElement<'_>, walk: &Walk<'_>) -> Option<Rc<Vec
         if let Some(c) = over {
             stops = stops.map(|under| Rc::new(under.iter().map(|stop| composite_color_over(&c, stop)).collect()));
         }
-        let mut kept = walk.kept.borrow_mut();
-        let count = stops.as_ref().map_or(0, |stops| stops.len());
-        if is_kept && kept.stops_kept + count <= MAX_STOPS {
-            kept.stops_kept += count;
-            kept.stops.insert(key(id), stops.clone());
+        if is_kept {
+            walk.kept.borrow_mut().keep_stops(key(id), stops.clone());
         }
     }
     stops
@@ -876,18 +911,31 @@ mod kept_tests {
     fn a_size_of_its_own_for_each_text_does_not_fill_the_memory() {
         const DEPTH: usize = 40;
         const TEXTS: usize = 300;
-        let html = format!("<html><body>{}{}</body></html>", "<div>".repeat(DEPTH), "<b>x</b>".repeat(TEXTS));
-        for (image, is_sized) in [("linear-gradient(#000,#111)", false), ("url(x.png)", false), ("linear-gradient(#000,#111) no-repeat 0 100% / 100% 12px", true)] {
+        let html = format!("<html><body><main>{}{}</main></body></html>", "<div>".repeat(DEPTH), "<b>x</b>".repeat(TEXTS));
+        // Up to which size `body` and `main` cover a text.
+        for (body, main, covers) in [
+            ("linear-gradient(#000,#111)", "none", [f64::INFINITY; 2]),
+            ("url(x.png)", "none", [f64::INFINITY; 2]),
+            ("linear-gradient(#000,#111) no-repeat 0 100% / 100% 12px", "none", [12.0, f64::INFINITY]),
+            ("linear-gradient(#000,#111) no-repeat 0 100% / 100% 12px", "linear-gradient(#000,#111) no-repeat 0 100% / 100% 11px", [12.0, 11.0]),
+            ("linear-gradient(#000,#111)", "linear-gradient(#000,#111) no-repeat 0 100% / 0% 2px", [f64::INFINITY, f64::NEG_INFINITY]),
+        ] {
             let mut doc = StaticDocument::parse(&html);
-            build_static_style_map(&mut doc, &format!("body{{background:{image}}}div{{background:rgba(0,0,0,.2)}}"), None, "x.html");
+            build_static_style_map(&mut doc, &format!("body{{background:{body}}}main{{background:{main}}}div{{background:rgba(0,0,0,.2)}}"), None, "x.html");
+            let mut answers = std::collections::HashSet::new();
             for (i, text) in doc.query_selector_all("b").iter().enumerate() {
-                let size = 10.0 + i as f64 / 100.0;
+                // The large and the small ones by turns.
+                let size = 10.0 + (i * 7 % TEXTS) as f64 / 100.0;
                 let surface = resolve_text_surface(text, None, &[], size);
-                assert_eq!(surface.skipped_images.iter().count(), usize::from(is_sized && size > 12.0), "{image} {size}");
-                assert_eq!(surface.overlays.iter().count(), DEPTH, "also past the limit");
+                let skipped = if main == "none" { usize::from(size > covers[0]) } else { usize::from(size > covers[1]) * (1 + usize::from(size > covers[0])) };
+                assert_eq!(surface.skipped_images.iter().count(), skipped, "{body} {main} {size}");
+                assert_eq!(surface.overlays.iter().count(), DEPTH);
+                answers.insert(skipped);
+                let plain = resolve_background_info(text, None);
+                assert_eq!(plain.color, None, "without a size each gradient counts");
             }
             let kept = doc.from_above.borrow();
-            assert_eq!((kept.surfaces.len(), kept.sized), if is_sized { (MAX_SIZED, MAX_SIZED) } else { (DEPTH + 1, 0) }, "{image}");
+            assert!(kept.surfaces.values().all(|kept| kept.len() <= answers.len()), "{body} {main}");
         }
     }
 
@@ -899,7 +947,11 @@ mod kept_tests {
         for _ in 0..2 {
             let stops = resolve_gradient_stops(&doc.query_selector_all("b")[0], None).unwrap();
             assert!(stops.len() == 90 && stops.iter().all(|c| c.r > 254.0));
-            assert_eq!(doc.from_above.borrow().stops_kept, 990);
+            let kept = doc.from_above.borrow();
+            assert!(kept.stops_kept <= MAX_STOPS && kept.stops.len() <= 11 && kept.old_stops.len() <= 11);
         }
+        // The nearest box is still known, so the next text in it takes no walk.
+        let nearest = doc.query_selector_all("div")[39].id();
+        assert!(doc.from_above.borrow().stops.keys().any(|(id, _)| *id == nearest));
     }
 }
