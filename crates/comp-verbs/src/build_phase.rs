@@ -154,14 +154,17 @@ fn spent_runtime_output(io: &Io, state: &Value) -> Vec<String> {
 /// `.gitignore` naming `state.json` (and only that, the rest of
 /// `.impeccable/build/` being left to the project). The build's comps and
 /// captures are runtime output too: see `ignore_runtime_output`.
-fn save_state(io: &Io, state: &Value) {
+///
+/// Err is what to say when it could not be written: the next call would read the state of before, or none (impeccable#171, S6).
+fn save_state(io: &Io, state: &Value) -> Result<(), String> {
     let p = abs(io, &state_path());
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
         impeccable_common::git::ensure_dir_ignored(&parent.to_string_lossy(), &["state.json"]);
     }
     impeccable_common::git::ignore_runtime_output(&io.cwd.to_string_lossy());
-    let _ = util::write_file(&p, util::json_pretty(state));
+    util::write_file(&p, util::json_pretty(state))
+        .map_err(|e| format!("build-phase: cannot write {}: {e}. This step is not recorded, and the build stands where it stood: make that file writable and run this again.\n", state_path()))
 }
 
 /// The seed reference the state records for `--direction`: a reference
@@ -1043,9 +1046,9 @@ struct Scaffold {
     html: String,
 }
 
-fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
+fn write_scaffold(io: &Io, spec: &Value) -> Result<Scaffold, String> {
     let dir = format!("{BUILD_DIR}/scaffold");
-    let _ = std::fs::create_dir_all(abs(io, &dir));
+    let write = |file: &str, text: &str| util::write_out(&abs(io, file), text).map_err(|e| format!("cannot write {file}: {e}"));
     let w = spec.pointer("/compSize/width").and_then(Value::as_i64).unwrap_or(0);
     let h = spec.pointer("/compSize/height").and_then(Value::as_i64).unwrap_or(0);
     let pct = |v: f64| format!("{}%", to_fixed(v * 100.0, 3));
@@ -1134,7 +1137,7 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
     css_lines.push(String::new());
     let css = css_lines.join("\n");
     let css_path = format!("{dir}/layout.css");
-    let _ = util::write_file(&abs(io, &css_path), &css);
+    write(&css_path, &css)?;
     let link = if !font_links.is_empty() {
         let fams = font_links.join("&");
         format!("  <link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css2?{fams}&display=swap\">\n")
@@ -1148,8 +1151,8 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
         body_parts.join("\n")
     );
     let html_path = format!("{dir}/hero-reference.html");
-    let _ = util::write_file(&abs(io, &html_path), &html);
-    Scaffold { dir, css: css_path, html: html_path }
+    write(&html_path, &html)?;
+    Ok(Scaffold { dir, css: css_path, html: html_path })
 }
 
 fn encode_family(fam: &str) -> String {
@@ -3058,11 +3061,11 @@ mod transparency_guidance_tests {
         let (nosalt, _) = Io::captured("", dir.clone(), [("HOME".to_string(), bad_home.to_string_lossy().into_owned()), ("USERPROFILE".to_string(), bad_home.to_string_lossy().into_owned())].into_iter().collect());
         assert_eq!(seed_reference(&nosalt, "3f9a1c2e"), "none");
         assert!(r.starts_with("seed:") && r.len() == 21 && !r.contains("3f9a1c2e"), "{r}");
-        save_state(&io, &new_state(None, None, None, Some("seed-1")));
+        save_state(&io, &new_state(None, None, None, Some("seed-1"))).unwrap();
         let ignore = dir.join(".impeccable/build/.gitignore");
         let expected = format!("{}\nstate.json\n", impeccable_common::git::RUNTIME_IGNORE_HEADER);
         assert_eq!(std::fs::read_to_string(&ignore).unwrap(), expected);
-        save_state(&io, &new_state(None, None, None, Some("seed-1")));
+        save_state(&io, &new_state(None, None, None, Some("seed-1"))).unwrap();
         assert_eq!(std::fs::read_to_string(&ignore).unwrap(), expected);
         assert!(dir.join(".impeccable/mocks/.gitignore").is_file() && dir.join(".impeccable/review/.gitignore").is_file());
         std::fs::remove_dir_all(dir).unwrap();
@@ -3595,7 +3598,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
         {
             state["sessionId"] = json!(session_id);
         }
-        save_state(io, &state);
+        if let Err(why) = save_state(io, &state) { io.err(&why); return 1; }
         io.out(&format!("{}\n", render_status(io, &state)));
         return 0;
     }
@@ -3620,7 +3623,10 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 io.err(&format!("build-phase: no spec at {SPEC_PATH}; run comp-spec.mjs first\n"));
                 return 1;
             };
-            let out = write_scaffold(io, &spec);
+            let out = match write_scaffold(io, &spec) {
+                Ok(out) => out,
+                Err(why) => { io.err(&format!("build-phase: {why}\n")); return 1; }
+            };
             let bp = state.get("breakpoint").and_then(Value::as_str).map(String::from).unwrap_or_else(|| {
                 let w = spec.pointer("/compSize/width").and_then(Value::as_i64).unwrap_or(0);
                 let h = spec.pointer("/compSize/height").and_then(Value::as_i64).unwrap_or(0);
@@ -3638,7 +3644,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
             if let Some(notes) = state.pointer_mut(&format!("/phases/{phase}/notes")).and_then(|v| v.as_array_mut()) {
                 notes.push(json!({ "at": now(), "text": text }));
             }
-            save_state(io, &state);
+            if let Err(why) = save_state(io, &state) { io.err(&why); return 1; }
             io.out(&format!("noted on {phase}\n"));
             0
         }
@@ -3660,7 +3666,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 h.insert("records".into(), json!(records));
                 h.insert("gate".into(), gate.record_json(&now()));
             }
-            save_state(io, &state);
+            if let Err(why) = save_state(io, &state) { io.err(&why); return 1; }
             let spec = load_spec(&abs(io, SPEC_PATH));
             let plate_rows: Vec<String> = gate
                 .region_verdicts
@@ -3702,7 +3708,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 artifact: arg(argv, "artifact").map(String::from),
             };
             let res = advance(io, &mut state, flag(argv, "force"), arg(argv, "reason"), &opts, organic_scan, renderer);
-            save_state(io, &state);
+            if let Err(why) = save_state(io, &state) { io.err(&why); return 1; }
             if !res.ok {
                 io.out(&format!("GATE {} FAILED (state unchanged)\n", res.phase.to_uppercase()));
                 if !res.worst_crops.is_empty() {
@@ -3772,7 +3778,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                     state["phase"] = json!("responsive");
                     state["phases"]["responsive"]["status"] = json!("open");
                     state["phases"]["responsive"]["closedAt"] = Value::Null;
-                    save_state(io,&state);
+                    if let Err(why) = save_state(io, &state) { io.err(&why); }
                     io.err("build-phase: frontend inputs changed since the responsive screenshots were checked. Recapture desktop and mobile, then advance responsive before finish; this does not reopen human review.\n");
                     return 2;
                 }
@@ -3795,7 +3801,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                     state["phases"]["review"]["closedAt"] = Value::Null;
                     state["finish"] = json!({"disposition":"fix", "at":at,
                         "phaseAtFinish":"responsive", "reason":"final native comparison failed"});
-                    save_state(io, &state);
+                    if let Err(why) = save_state(io, &state) { io.err(&why); }
                     io.err("build-phase: finish --disposition ship refused: final native responsive comparison failed. Responsive reopened; repair the reported findings and advance it before finishing.\n");
                     for reason in &gate.reasons { io.err(&format!("  - {reason}\n")); }
                     return 2;
@@ -3824,7 +3830,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                         // unseen. Refuse rather than record a weaker finish.
                         state["finish"] = json!({"disposition":"fix", "at":now(), "phaseAtFinish":phase,
                             "reason":"final native capture manifest unavailable"});
-                        save_state(io, &state);
+                        if let Err(why) = save_state(io, &state) { io.err(&why); }
                         io.err("build-phase: finish --disposition ship refused: the final native capture's input manifest (.impeccable/review/native/responsive/inputs.json) is missing or unreadable, so the finish cannot bind the files it checked. Run finish --disposition ship again; if it is refused again, report that the native capture left no manifest.\n");
                         return 2;
                     }
@@ -3839,7 +3845,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                     rev.insert("closedAt".into(), json!(now()));
                 }
             }
-            save_state(io, &state);
+            if let Err(why) = save_state(io, &state) { io.err(&why); return 1; }
             io.out(&format!("{}\n", render_status(io, &state)));
             0
         }

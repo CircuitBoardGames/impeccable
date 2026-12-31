@@ -528,6 +528,7 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
     // subprocess concern (fileURLToPath vs URL.pathname); the engine embeds
     // in-process, so only the success tracking and message carry over here.
     let embedded;
+    let mut kept: String;
     {
         let mut sub_io = Io::captured("", io.cwd.clone(), io.env.clone()).0;
         let ret = crate::embed_prompt::run(&[out.clone(), "--prompt".to_string(), prompt.clone()], &mut sub_io);
@@ -535,6 +536,7 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
         if !embedded {
             io.err("generate-image: failed to embed prompt in the image\n");
         }
+        kept = format!("{} at {out}.json", if embedded { "prompt embedded + sidecar" } else { "sidecar" });
         let mut m = Map::new();
         m.insert("prompt".into(), Value::String(prompt.clone()));
         m.insert("createdAt".into(), Value::String(iso_now()));
@@ -547,17 +549,16 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
         if !refs.is_empty() {
             m.insert("refs".into(), Value::Array(refs.iter().cloned().map(Value::String).collect()));
         }
-        let _ = std::fs::write(abs(&format!("{}.json", out)), json_pretty(&Value::Object(m)));
+        // The image is there and paid for, so this is no failure of it; but the comp round asks for the sidecar.
+        if let Err(e) = std::fs::write(abs(&format!("{out}.json")), json_pretty(&Value::Object(m))) {
+            io.err(&format!("generate-image: the image is written, but not its sidecar {out}.json ({e}). Do not generate the image again: clear that path and write the file with {{ \"prompt\": \"...\" }} yourself.\n"));
+            kept = if embedded { "prompt embedded, no sidecar".into() } else { "no prompt kept with it".into() };
+        }
     }
     note_generated_slot(io, &out);
     io.out(&format!(
-        "IMAGE: {} ({}, {}, {}, billed to your OpenAI key); {} at {}.json\n",
-        out,
-        size,
-        quality,
-        model,
-        if embedded { "prompt embedded + sidecar" } else { "sidecar" },
-        out
+        "IMAGE: {} ({}, {}, {}, billed to your OpenAI key); {}\n",
+        out, size, quality, model, kept
     ));
     0
 }
@@ -847,6 +848,25 @@ mod tests {
         assert_eq!(crate::embed_prompt::run(&[out.clone(), "--prompt".into(), "p".into()], &mut io), 1);
         assert_eq!(text(&captured.stdout), "");
         assert!(text(&captured.stderr).starts_with("Error: "), "{}", text(&captured.stderr));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// impeccable#171, S6: the message named a sidecar that is not there, and the comp round asks for it.
+    #[test]
+    fn a_sidecar_that_cannot_be_written_is_said() {
+        let _proxy_lock = crate::http::PROXY_ENV_LOCK.lock().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let dir = temp("no-sidecar");
+        std::fs::create_dir(dir.join("comp.png.json")).unwrap();
+        let handle = serve(server, vec![], 1);
+        let (mut io, captured) = Io::captured("", dir.clone(), Env::from([("OPENAI_API_KEY".into(), "test-key".into())]));
+        let args = ["--prompt", "p", "--out", "comp.png"].map(String::from);
+        assert_eq!(run_with_api_base(&args, &mut io, &base), 0, "the image is there");
+        assert_eq!(handle.join().unwrap().len(), 1);
+        let text = |b: &std::cell::RefCell<Vec<u8>>| String::from_utf8(b.borrow().clone()).unwrap();
+        let (out, err) = (text(&captured.stdout), text(&captured.stderr));
+        assert!(out.ends_with("; prompt embedded, no sidecar\n") && err.contains("not its sidecar comp.png.json"), "{out} {err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

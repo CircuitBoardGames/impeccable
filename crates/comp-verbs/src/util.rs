@@ -177,6 +177,15 @@ pub(crate) fn write_file(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std
     std::fs::write(path, bytes)
 }
 
+/// `write_file` for what a verb then says it wrote, with the folder made first. A dropped error ended in a message of success where a
+/// folder stands in the place of the file, the file is read-only or the disk is full (impeccable#171, S6).
+pub(crate) fn write_out(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_file(path, bytes)
+}
+
 /// Whether a region id can name a file: the spec comes with the checkout, and `../../logo` leaves the output folder. The engine
 /// also prints ids in commands for the agent, so what a shell gives a meaning to is refused too.
 pub(crate) fn names_a_file(id: &str) -> Result<(), String> {

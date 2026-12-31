@@ -1223,21 +1223,14 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             return 2;
         }
         let out_path = resolve(io, &out);
-        if let Some(parent) = out_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let mut text = vec![("impeccable:crop-of".to_string(), format!("{comp_file}#{id}"))];
         if let Some(audit) = reference_audit {
             text.push(("impeccable:reference-audit".into(), audit.to_string()));
         }
-        match png_io::encode_png(&c, &text) {
-            Ok(bytes) => {
-                let _ = util::write_file(&out_path, bytes);
-            }
-            Err(e) => {
-                io.err(&format!("comp-spec: {e}\n"));
-                return 1;
-            }
+        let written = png_io::encode_png(&c, &text).and_then(|bytes| util::write_out(&out_path, bytes).map_err(|e| format!("cannot write {out}: {e}")));
+        if let Err(e) = written {
+            io.err(&format!("comp-spec: {e}\n"));
+            return 1;
         }
         io.out(&format!("CROP {out} ({}x{}) region {id} of {comp_file}. Reference only: regenerate the plate from it, never ship it.\n", c.width, c.height));
         return 0;
@@ -1262,17 +1255,10 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
 
     if flag(argv, "grid") {
         let grid_out = resolve(io, GRID_PATH);
-        if let Some(parent) = grid_out.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match png_io::encode_png(&render_grid(&comp), &[]) {
-            Ok(bytes) => {
-                let _ = util::write_file(&grid_out, bytes);
-            }
-            Err(e) => {
-                io.err(&format!("comp-spec: {e}\n"));
-                return 1;
-            }
+        let written = png_io::encode_png(&render_grid(&comp), &[]).and_then(|bytes| util::write_out(&grid_out, bytes).map_err(|e| format!("cannot write {GRID_PATH}: {e}")));
+        if let Err(e) = written {
+            io.err(&format!("comp-spec: {e}\n"));
+            return 1;
         }
         io.out(&format!("GRID {GRID_PATH} ({}x{} comp; cells A0 top-left to J9 bottom-right)\n", comp.width, comp.height));
         io.out(&format!(
@@ -1386,10 +1372,10 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
     if let Some(previous) = &previous {
         preserve_typography(&mut spec, previous);
     }
-    if let Some(parent) = spec_out.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Err(e) = util::write_out(&spec_out, util::json_pretty(&spec)) {
+        io.err(&format!("comp-spec: cannot write {spec_path}: {e}\n"));
+        return 1;
     }
-    let _ = util::write_file(&spec_out, util::json_pretty(&spec));
     io.out(&format!("WROTE {spec_path}\n"));
     io.out(&format!("{}\n", print_spec(&spec)));
     let _ = r4f(0.0); // silence unused if optimized away

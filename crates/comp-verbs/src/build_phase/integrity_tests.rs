@@ -16,7 +16,7 @@ fn completion_is_scoped_and_detects_post_finish_edits() {
     for phase in PHASES { state["phases"][phase]["status"] = json!("closed"); }
     state["phase"] = json!("review");
     state["responsiveInputSha256"] = json!(crate::completion::input_hash(&ws.path));
-    save_state(&io, &state);
+    save_state(&io, &state).unwrap();
     let finish = ["finish", "--disposition", "ship"].map(String::from);
     assert_eq!(run(&finish, &mut io, &no_organic_scan), 0);
     let state = load_state(&io).unwrap();
@@ -64,7 +64,7 @@ fn native_ship_rechecks_final_page_instead_of_signing_stale_phase_passes() {
     for phase in PHASES {
         state["phases"][phase] = json!({"status":"closed", "attempts":1, "gate":{"ok":true}});
     }
-    save_state(&io, &state);
+    save_state(&io, &state).unwrap();
     // Even apparently successful saved gates cannot stand in for a native renderer.
     assert_eq!(run(&["finish", "--disposition", "ship"].map(String::from), &mut io, &no_organic_scan), 2);
     let state = load_state(&io).unwrap();
@@ -80,7 +80,7 @@ fn ship_refuses_a_missing_required_phase() {
     let ws = Workspace::new();
     let mut io = ws.io();
     let state = json!({"phase":"review","phases":{"review":{"status":"open"}},"finish":null});
-    save_state(&io, &state);
+    save_state(&io, &state).unwrap();
     assert_eq!(run(&["finish", "--disposition", "ship"].map(String::from), &mut io, &no_organic_scan), 2);
     assert!(load_state(&io).unwrap()["finish"].is_null());
 }
@@ -1533,7 +1533,7 @@ fn finished_native_workspace() -> (Workspace, Vec<u8>) {
         "comp":"comp.png", "sessionId":"owner", "startedAt":"build-one", "phases":{}});
     for phase in PHASES { state["phases"][phase] = json!({"status":"closed", "attempts":1, "gate":{"ok":true}}); }
     state["phases"]["review"]["status"] = json!("open");
-    save_state(&ws.io(), &state);
+    save_state(&ws.io(), &state).unwrap();
     let desktop = png_io::encode_png(&reviewed_hero(true, false), &[]).unwrap();
     (ws, desktop)
 }
@@ -1612,7 +1612,7 @@ fn responsive_and_ship_capture_the_entry_artifact_names() {
     ws.write("src/pages/index.astro", b"<h1>Headline</h1>");
     let mut state = load_state(&ws.io()).unwrap();
     state["artifact"] = json!("src/pages/index.astro");
-    save_state(&ws.io(), &state);
+    save_state(&ws.io(), &state).unwrap();
     let renderer = RecordingRenderer { inner: ManifestRenderer { desktop, changed_during: None }, asked: Default::default() };
     let mut io = ws.io();
     let ship = ["finish", "--disposition", "ship", "--artifact", "index.html"].map(String::from);
@@ -1626,7 +1626,7 @@ fn responsive_and_ship_capture_the_entry_artifact_names() {
     let mut state = load_state(&io).unwrap();
     state["phase"] = json!("responsive");
     state["phases"]["responsive"]["status"] = json!("open");
-    save_state(&io, &state);
+    save_state(&io, &state).unwrap();
     let advance = ["advance", "--artifact", "index.html"].map(String::from);
     assert_eq!(run_with_renderer(&advance, &mut io, &no_organic_scan, Some(&renderer)), 0);
     assert_eq!(*renderer.asked.borrow(), ["index.html"]);
@@ -1664,7 +1664,7 @@ fn screenshot_policy_finish_binds_no_capture_manifest() {
     let mut state = json!({"phase":"review", "artifact":"index.html", "phases":{}});
     for phase in PHASES { state["phases"][phase] = json!({"status":"closed"}); }
     state["responsiveInputSha256"] = json!(crate::completion::input_hash(&ws.path));
-    save_state(&io, &state);
+    save_state(&io, &state).unwrap();
     assert_eq!(run(&["finish", "--disposition", "ship"].map(String::from), &mut io, &no_organic_scan), 0);
     let state = load_state(&io).unwrap();
     assert!(state["finish"]["captureInputs"].is_null());
@@ -2048,7 +2048,7 @@ fn scaffold_of(id: &str, words: &str, plate: &str, family: &str, weight: Value, 
             "box": {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4},
             "type": {"comp": {"capHeightPx": 70}, "chosen": {"family": family, "weight": weight, "fontSizePx": 100}}})).collect();
     let spec = json!({"comp": format!("mocks/{words}.png"), "compSize": {"width": 300, "height": 200}, "palette": [{"hex": hex}], "regions": regions});
-    let out = write_scaffold(&ws.io(), &spec);
+    let out = write_scaffold(&ws.io(), &spec).unwrap();
     let read = |file: &str| std::fs::read_to_string(ws.path.join(file)).unwrap();
     (read(&out.html), read(&out.css))
 }

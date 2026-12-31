@@ -280,6 +280,36 @@ mod tests {
         assert_eq!((p.run("comp-spec --schema").0, p.run("comp-spec --help").0), (0, 0));
     }
 
+    /// S6: each ended in a message of success, and the next command read the file of before or none.
+    #[test]
+    fn a_write_that_fails_is_no_success() {
+        for (file, line) in [
+            (".impeccable/build/state.json", "build-phase start --comp comp.png"),
+            (".impeccable/build/comp-grid.png", "comp-spec --comp comp.png --grid"),
+            (".impeccable/build/spec.json", "comp-spec --comp comp.png --regions regions.json"),
+            (".impeccable/build/crops/title.png", "comp-spec --spec good.json --raw --crop title"),
+            (".impeccable/build/scaffold/layout.css", "build-phase scaffold"),
+        ] {
+            let p = place("unwritten");
+            let is_state = file.ends_with("state.json");
+            if !is_state { assert_eq!(p.run("build-phase start --comp comp.png").0, 0); }
+            if !file.ends_with("spec.json") { std::fs::copy(p.project.join("good.json"), p.project.join(".impeccable/build/spec.json")).unwrap(); }
+            std::fs::create_dir_all(p.project.join(file)).unwrap();
+            let (code, out, err) = p.run(line);
+            assert!(code == 1 && out.is_empty() && err.contains(&format!("cannot write {file}")), "{line}: {code} {out} {err}");
+            std::fs::remove_dir(p.project.join(file)).unwrap();
+            assert_eq!(p.run(line).0, 0, "control: {line}");
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let p = place("unwritten");
+        let spec = p.project.join("good.json");
+        std::fs::set_permissions(&spec, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root writes it all the same.
+        let can_write = std::fs::OpenOptions::new().write(true).open(&spec).is_ok();
+        let (code, _, err) = p.run("font-match --spec good.json --measure title");
+        assert!(code == i32::from(!can_write) && err.contains("cannot write good.json") != can_write, "{code} {err}");
+    }
+
     #[test]
     fn a_folder_that_cannot_be_listed_is_refused() {
         use std::os::unix::fs::PermissionsExt;
