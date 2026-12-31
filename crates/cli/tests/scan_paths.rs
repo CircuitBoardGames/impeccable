@@ -68,14 +68,14 @@ fn detect_refuses_a_link_of_the_project_that_leads_out() {
     symlink("lib/app.css", repo.join("alias.css")).unwrap();
     for target in [data.join("token.css"), repo.join("alias.css"), repo.join("lib")] {
         let (_, out, err) = run(&home, &repo, &["detect", "--json", target.to_str().unwrap()], None);
-        assert!(out.contains("s3cret"), "{target:?}: {out} {err}");
+        assert!(out.contains("4px solid"), "{target:?}: {out} {err}");
     }
     symlink(data.join("token.css"), repo.join("leak.css")).unwrap();
     symlink(&data, repo.join("src")).unwrap();
     let real = data.to_str().unwrap();
     for target in ["leak.css", "src", "src/token.css"] {
         let (code, out, err) = run(&home, &repo, &["detect", "--json", target], None);
-        assert!(!out.contains("s3cret"), "{target}: {out}");
+        assert!(!out.contains("4px solid"), "{target}: {out}");
         assert!(err.contains("leads out of it") && err.contains(real), "{target}: {err}");
         assert_eq!(code, 1, "{target}: a target that was not scanned is a failure");
     }
@@ -85,15 +85,15 @@ fn detect_refuses_a_link_of_the_project_that_leads_out() {
     // The hook's form: a path in JSON on stdin.
     let event = |f: &str| format!(r#"{{"tool_input":{{"file_path":"{}"}}}}"#, repo.join(f).display());
     let (_, out, _) = run(&home, &repo, &["detect", "--json"], Some(&event("alias.css")));
-    assert!(out.contains("s3cret"), "{out}");
+    assert!(out.contains("4px solid"), "{out}");
     let (_, out, err) = run(&home, &repo, &["detect", "--json"], Some(&event("leak.css")));
-    assert!(!out.contains("s3cret") && err.contains("leads out of it"), "{out} {err}");
+    assert!(!out.contains("4px solid") && err.contains("leads out of it"), "{out} {err}");
     // `..` after a link is what the system makes of it, not what the text says.
     std::fs::create_dir_all(data.join("deep")).unwrap();
     symlink(data.join("deep"), repo.join("dir")).unwrap();
     std::fs::write(repo.join("token.css"), "").unwrap();
     let (_, out, err) = run(&home, &repo, &["detect", "--json"], Some(&event("dir/../token.css")));
-    assert!(!out.contains("s3cret") && err.contains("leads out of it"), "{out} {err}");
+    assert!(!out.contains("4px solid") && err.contains("leads out of it"), "{out} {err}");
     // A file URL is asked before any browser starts.
     for form in ["leak.css", "leak.css#top", "leak.css?v=1#top", "lib/../leak.css", "%6Ceak.css"] {
         let url = format!("file://{}/{form}", repo.display());
@@ -109,9 +109,9 @@ fn detect_refuses_a_link_of_the_project_that_leads_out() {
     std::fs::write(repo.join("kinds/.env"), SLOP).unwrap();
     symlink(".env", repo.join("kinds/app.css")).unwrap();
     let (code, out, err) = run(&home, &repo, &["detect", "--json", "kinds/app.css"], None);
-    assert!(code == 1 && !out.contains("s3cret") && err.contains("of another kind"), "{out} {err}");
+    assert!(code == 1 && !out.contains("4px solid") && err.contains("of another kind"), "{out} {err}");
     let (_, out, _) = run(&home, &repo, &["detect", "--json", "kinds"], None);
-    assert!(!out.contains("s3cret"), "{out}");
+    assert!(!out.contains("4px solid"), "{out}");
     std::fs::write(repo.join("kinds/real.pcss"), SLOP).unwrap();
     symlink("real.pcss", repo.join("kinds/site.css")).unwrap();
     let (_, out, err) = run(&home, &repo, &["detect", "--json", "kinds"], None);
@@ -121,7 +121,7 @@ fn detect_refuses_a_link_of_the_project_that_leads_out() {
     std::fs::create_dir_all(&site).unwrap();
     symlink(data.join("token.css"), site.join("main.css")).unwrap();
     let (code, out, err) = run(&home, &site, &["detect", "--json", "main.css"], None);
-    assert!(code == 1 && !out.contains("s3cret") && err.contains("leads out of it"), "{out} {err}");
+    assert!(code == 1 && !out.contains("4px solid") && err.contains("leads out of it"), "{out} {err}");
     // An ignored file is skipped, as before, and is no failure.
     std::fs::create_dir_all(repo.join(".impeccable")).unwrap();
     std::fs::write(repo.join(".impeccable/config.json"), r#"{"detector":{"ignoreFiles":["leak.css"]}}"#).unwrap();
@@ -139,7 +139,7 @@ fn detect_refuses_a_link_of_the_project_that_leads_out() {
     std::fs::create_dir_all(home.join(".git")).unwrap();
     symlink(&data, home.join("site")).unwrap();
     let (_, out, err) = run(&home, &home, &["detect", "--json", "site"], None);
-    assert!(out.contains("s3cret"), "{out} {err}");
+    assert!(out.contains("4px solid"), "{out} {err}");
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn a_file_that_never_ends_does_not_hang_the_scan() {
     assert!(fifo.success());
     symlink("/dev/stdout", repo.join("out.css")).unwrap();
     let (_, out, err) = run(&home, &repo, &["detect", "--json", "lib"], None);
-    assert!(out.contains("s3cret"), "{out} {err}");
+    assert!(out.contains("4px solid"), "{out} {err}");
     // The same by name: a pipe is no regular file, and nothing on the disk is where `out.css` leads.
     for (name, why) in [("pipe.css", "not a regular file"), ("out.css", "cannot be told")] {
         let (code, _, err) = run(&home, &repo, &["detect", "--json", name], None);
@@ -164,7 +164,7 @@ fn a_file_that_never_ends_does_not_hang_the_scan() {
         std::fs::remove_file(repo.join("DESIGN.md")).unwrap();
         symlink("/proc/self/pagemap", repo.join("DESIGN.md")).unwrap();
         let (_, out, err) = run(&home, &repo, &["detect", "--json", "lib"], None);
-        assert!(out.contains("s3cret"), "{out} {err}");
+        assert!(out.contains("4px solid"), "{out} {err}");
     }
     // `/dev/stdout` is a pipe here: a read of it waits for the process itself.
     symlink("/dev/stdout", repo.join("PRODUCT.md")).unwrap();

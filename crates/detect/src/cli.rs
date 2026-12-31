@@ -38,7 +38,7 @@ use crate::sarif::{
 use crate::unused_ignores::{
     merge_unused_ignores, partition_unused_ignores, ScanEngine, NEEDS_INLINE_IGNORES,
 };
-use crate::util::{exists, re};
+use crate::util::{exists, re, D};
 
 pub const USAGE: &str = "Usage: impeccable detect [options] [file-or-dir-or-url...]
 

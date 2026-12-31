@@ -14,7 +14,7 @@ use impeccable_core::checks::side_bar::{
 use impeccable_core::checks::rules::DeclaredCorners;
 use impeccable_core::findings::{finding, Finding};
 use impeccable_core::inline_ignores::apply_inline_ignores;
-use impeccable_core::js::{self, number_to_string, string_to_number};
+use impeccable_core::js::{self, ci, number_to_string, string_to_number};
 use impeccable_core::page::is_full_page;
 use impeccable_core::rule_pack::RulePack;
 
@@ -26,7 +26,7 @@ use crate::regex_matchers::{
     ElementSource, MatchCtx, Scope, SourceText,
     REGEX_ANALYZERS, REGEX_ANALYZER_IDS, REGEX_MATCHERS, TEXT_CONTENT_ANALYZER_IDS,
 };
-use crate::util::{line_of_offset, re};
+use crate::util::{line_of_offset, re, ANY, B, D, W, WS, WS_CHARS};
 
 /// Options for `detect_text` (the JS `options` object).
 #[derive(Default)]

@@ -27,7 +27,7 @@
 
 use crate::checks::css_scan::{
     collect_css_custom_props, css_length_to_px, is_zero_offset, parse_css_decl_block, resolve_var_refs,
-    CustomProps, DeclMap, PatternFinding,
+    CustomProps, DeclMap, PatternFinding, CSS_RULE_BLOCK_SOURCE,
 };
 use crate::checks::row_stripe::{self, is_row_or_cell_part, is_table_or_aria_row_part};
 use crate::checks::rules::{
@@ -42,7 +42,7 @@ use regex::Regex;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r"^100(?:\.0*)?%$").expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
     };
 }
 
@@ -132,7 +132,7 @@ pub fn side_bar_tag(tag: &str) -> bool {
 /// stripe edge (`(left)`, `(right: 0)`). The engines drop these and read the
 /// inline sides through this module.
 pub fn is_inline_side_tab(id: &str, snippet: &str) -> bool {
-    re!(EDGE_RE, r"\((?:left|right)(?:: 0)?\)$".to_string());
+    re!(EDGE_RE, r"\((?:left|right)(?:: 0)?\)$");
     id == "side-tab"
         && (snippet.starts_with("border-left") || snippet.starts_with("border-right") || EDGE_RE.is_match(snippet))
 }
@@ -140,7 +140,7 @@ pub fn is_inline_side_tab(id: &str, snippet: &str) -> bool {
 /// The bar's thickness in px, read off a [`scan_css_text_for_side_bars`]
 /// snippet (`.x — inset box-shadow 2px stripe (left)`).
 pub fn side_bar_thickness(snippet: &str) -> Option<f64> {
-    re!(PX_RE, r" — (?:inset box-shadow|absolute|border-[a-z-]+) ([0-9.]+)px ".to_string());
+    re!(PX_RE, r" — (?:inset box-shadow|absolute|border-[a-z-]+) ([0-9.]+)px ");
     PX_RE.captures(snippet).and_then(|c| c[1].parse().ok())
 }
 
@@ -151,7 +151,7 @@ pub fn side_bar_thickness(snippet: &str) -> Option<f64> {
 pub fn without_state_pseudos(selector: &str) -> String {
     re!(
         STATE_RE,
-        r"(?i):(?:hover|focus-visible|focus-within|focus|active|checked|target)(?:$|[^-_A-Za-z0-9(])".to_string()
+        r"(?i):(?:hover|focus-visible|focus-within|focus|active|checked|target)(?:$|[^-_A-Za-z0-9(])"
     );
     // A state inside a functional pseudo-class (`:not(:focus)`) is part of
     // what the selector asks of the box and stays.
@@ -246,18 +246,18 @@ pub fn check_borders_with_side_bars(
     hits
 }
 
-re!(RULE_RE, CSS_RULE_BLOCK_SOURCE.to_string());
-re!(COMMENT_RE, r"(?s)/\*.*?\*/".to_string());
-re!(INSET_RE, r"(?i)\binset\b".to_string());
-re!(PSEUDO_RE, r"(?i)::?(?:before|after)\b".to_string());
-re!(HR_RE, r"(?i)(?:^|[\s>+~,(])hr(?:$|[\s.#:\[>+~,)])".to_string());
+re!(RULE_RE, CSS_RULE_BLOCK_SOURCE);
+re!(COMMENT_RE, r"(?s)/\*.*?\*/");
+re!(INSET_RE, r"(?i)\binset\b");
+re!(PSEUDO_RE, r"(?i)::?(?:before|after)\b");
+re!(HR_RE, r"(?i)(?:^|[\s>+~,(])hr(?:$|[\s.#:\[>+~,)])");
 re!(
     NO_PAINT_RE,
-    r"(?i)^(?:none|transparent|initial|unset|revert)$".to_string()
+    r"(?i)^(?:none|transparent|initial|unset|revert)$"
 );
-re!(URL_RE, r#"(?i)url\((?:"[^"]*"|'[^']*'|[^)]*)\)"#.to_string());
-re!(VAR_RE, r"(?i)var\(\s*--[-_A-Za-z0-9]+\s*(?:,[^)]*)?\)".to_string());
-re!(FULL_PCT_RE, r"^100(?:\.0*)?%$".to_string());
+re!(URL_RE, r#"(?i)url\((?:"[^"]*"|'[^']*'|[^)]*)\)"#);
+re!(VAR_RE, r"(?i)var\(\s*--[-_A-Za-z0-9]+\s*(?:,[^)]*)?\)");
+re!(FULL_PCT_RE, r"^100(?:\.0*)?%$");
 
 /// Whether a colour value paints: anything but a no-paint keyword or a
 /// colour under 10% alpha. A token that does not resolve, the text colour

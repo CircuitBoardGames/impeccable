@@ -22,7 +22,7 @@ use impeccable_core::checks::css_scan::css_length_to_px;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::util::{line_of_offset, re, B, WS};
+use crate::util::{line_of_offset, re, ANY, B, D, W, WS, WS_CHARS};
 
 /// A regex match handed to a matcher's `test` / `fmt`: the whole match and
 /// its capture groups (JS `m[0]`, `m[1]`, ...; `None` where a group did not
@@ -1166,14 +1166,14 @@ fn tag_name(tag: &str) -> String {
 
 /// The literal classes a markup tag carries.
 fn tag_classes(tag: &str) -> Vec<String> {
-    re!(TAG_CLASS_RE, r#"(?:^|\s)(?:class|className)\s*=\s*\{?\s*["'`]([^"'`]*)["'`]"#.to_string());
+    re!(TAG_CLASS_RE, r#"(?:^|\s)(?:class|className)\s*=\s*\{?\s*["'`]([^"'`]*)["'`]"#);
     TAG_CLASS_RE.captures_iter(tag).flat_map(|c| c[1].split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect()
 }
 
 /// The declarations of a markup tag's `style` attribute or style object, in
 /// CSS spelling (`borderLeft: '1px solid'` reads `border-left: 1px solid`).
 fn tag_style_statements(tag: &str) -> Vec<String> {
-    re!(STYLE_ATTR_RE, r#"(?i)\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)'|\{\{(.*?)\}\})"#.to_string());
+    re!(STYLE_ATTR_RE, r#"(?i)\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)'|\{\{(.*?)\}\})"#);
     let Some(c) = STYLE_ATTR_RE.captures(tag) else { return Vec::new() };
     if let Some(css) = c.get(1).or_else(|| c.get(2)) {
         return css.as_str().split(';').map(|s| js::trim(s).to_string()).filter(|s| !s.is_empty()).collect();
@@ -1300,7 +1300,7 @@ fn other_side_width(statements: &[String], side: usize) -> f64 {
 /// `side`: `border` (1px all round), `border-2`, `border-t`, `border-y-4` and
 /// the like, variants included.
 fn tailwind_other_side_width(tag: &str, side: usize) -> f64 {
-    re!(TW_BORDER_RE, r"(?:^|[\s:])border(?:-([xytrblse]))?(?:-([0-9]+))?(?:$|\s)".to_string());
+    re!(TW_BORDER_RE, r"(?:^|[\s:])border(?:-([xytrblse]))?(?:-([0-9]+))?(?:$|\s)");
     let mut max = 0.0f64;
     for c in TW_BORDER_RE.captures_iter(&tag.replace(['"', '\'', '`', '{', '}'], " ")) {
         let w = c.get(2).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(1.0);
