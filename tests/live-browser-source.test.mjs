@@ -1885,6 +1885,7 @@ describe('Pending dock after Rollback', () => {
       [200, { remainingCount: 2 }, /^Rolled back source/],
       [200, { remainingCount: 2, rollback: { beforeRollbackIn: kept, changedFiles: ['web/index.html'] } }, /^Rolled back source.*web\/index\.html.*cache\/x\.json/],
       [409, { error: 'manual_edit_rollback_incomplete', rollback: failed, remainingCount: 2 }, /^Not rolled back: web\/index\.html\..*cache\/x\.json/],
+      [200, { remainingCount: 2, rollback: { rollbackFailures: [{ file: 'a.html', reason: 'changed_since' }] } }, /^Rolled back source(?!.*Not rolled back).*Other changes in a\.html were left/],
       [409, { error: 'manual_edit_transaction_missing', rollback: null, keptApplies: [kept], remainingCount: 2 }, /^Nothing was rolled back.*cache\/x\.json/],
       [409, { error: 'manual_edit_transaction_not_read', file: 'the-file' }, /^Nothing was rolled back: the-file/],
     ]) {

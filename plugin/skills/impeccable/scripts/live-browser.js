@@ -4508,9 +4508,12 @@
 
   // What a rollback could not write back, and where what it wrote over is kept, or '' if there is nothing.
   function notRolledBackText(rollback) {
-    const files = (rollback?.rollbackFailures || []).map((failure) => failure.file).join(', ');
+    // `changed_since`: the edits were taken out, and what else was changed in the file was left there.
+    const files = (wasTakenOut) => (rollback?.rollbackFailures || []).filter((failure) => (failure.reason === 'changed_since') === wasTakenOut).map((failure) => failure.file).join(', ');
     const said = [];
-    if (files) said.push('Not rolled back: ' + files + (rollback.keptIn ? '. What could be read of the text from before is in ' + rollback.keptIn : ''));
+    if (files(false)) said.push('Not rolled back: ' + files(false));
+    if (files(true)) said.push('Other changes in ' + files(true) + ' were left there: check that the edits are gone');
+    if (said.length && rollback.keptIn) said.push('What could be read of the text from before is in ' + rollback.keptIn);
     if (rollback?.beforeRollbackIn) said.push('What was in ' + (rollback.changedFiles || []).join(', ') + ' until now (the edits, and maybe more) is kept in ' + rollback.beforeRollbackIn);
     return said.join('. ');
   }

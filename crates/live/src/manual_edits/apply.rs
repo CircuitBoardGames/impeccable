@@ -1266,15 +1266,19 @@ fn not_of_the_edits(changing: Vec<(String, Vec<u8>)>, files: &[Value], ops: &[Va
         let item = files.iter().find(|item| normalize_project_file(item.get("file"), cwd).as_ref() == Some(rel))?;
         truthy(item.get("exists")).then(|| super::content_to_restore(item))?
     };
-    changing.into_iter().filter(|(rel, now)| !before(rel).is_some_and(|before| is_only_edited(ops, rel, &before, now))).collect()
+    changing.into_iter().filter(|(rel, now)| !before(rel).is_some_and(|before| is_only_edited(ops, rel, &before, now, cwd))).collect()
 }
 
 /// Whether `now` is `before` with some of the edits of that file in its lines, and nothing else. A short text is an edit only on the
 /// line that the edit is said to be on: a `3` that became a `4` somewhere else can be the user's.
-fn is_only_edited(ops: &[Value], file: &str, before: &[u8], now: &[u8]) -> bool {
+fn is_only_edited(ops: &[Value], file: &str, before: &[u8], now: &[u8], cwd: &str) -> bool {
     let text = |op: &Value, name: &str| op.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
     // The hint is as the page gave it: Astro names a file by its whole path, or by that from the root of the project on.
-    let is_the_file = |hint: &str| hint.is_empty() || hint.trim_start_matches("./") == file || jsp::is_absolute(hint) && hint.replace('\\', "/").ends_with(&format!("/{file}"));
+    // By its whole path, or as Astro names it, from the root of the project on.
+    let is_the_file = |hint: &str| {
+        let of_the_root = || hint.strip_prefix('/').is_some_and(|hint| hint == file.replace('\\', "/"));
+        hint.is_empty() || hint.trim_start_matches("./") == file || of_the_root() || normalize_project_file(Some(&json!(hint)), cwd).as_deref() == Some(file)
+    };
     let of_file = |op: &&Value| op["sourceHint"]["file"].as_str().is_none_or(is_the_file);
     let edits: Vec<(String, String, Option<usize>)> =
         ops.iter().filter(of_file).map(|op| (text(op, "originalText"), text(op, "newText"), super::late::hinted_line(op))).filter(|(from, ..)| !from.is_empty()).collect();
@@ -1322,7 +1326,7 @@ fn without_the_edits(files: &[Value], ops: &[Value], of: &Value, cwd: &str, env:
         if let Some(before) = item.filter(|item| truthy(item.get("exists"))).and_then(super::content_to_restore) {
             let (text, others) = super::late::without_the_edits(ops, &rel, &before, &now);
             let is_as_now = text == now;
-            let loses_nothing = is_only_edited(ops, &rel, &text, &now);
+            let loses_nothing = is_only_edited(ops, &rel, &text, &now, cwd);
             texts.push((rel.clone(), (!is_as_now).then_some(text), others));
             if loses_nothing {
                 continue;
@@ -2786,8 +2790,10 @@ mod link_tests {
         }
         // A short text is an edit only on its line, and an edit of another file is none.
         let op = |file: &str, line: usize| [json!({ "originalText": "3", "newText": "4", "sourceHint": { "file": file, "line": line } })];
-        for (file, line, now, is_edit) in [("a.html", 1, "4 a\n3 years", true), ("a.html", 1, "4 a\n4 years", false), ("a.html", 2, "4 a\n3 years", false), ("b.html", 1, "4 a\n3 years", false), ("/home/me/site/a.html", 1, "4 a\n3 years", true), ("", 1, "4 a\n3 years", true), ("../a.html", 1, "4 a\n3 years", false)] {
-            assert_eq!(is_only_edited(&op(file, line), "a.html", b"3 a\n3 years", now.as_bytes()), is_edit, "{file} {line} {now}");
+        let here = format!("{cwd}/a.html");
+        let beside = format!("{cwd}/blog/a.html");
+        for (file, line, now, is_edit) in [("a.html", 1, "4 a\n3 years", true), ("a.html", 1, "4 a\n4 years", false), ("a.html", 2, "4 a\n3 years", false), ("b.html", 1, "4 a\n3 years", false), (here.as_str(), 1, "4 a\n3 years", true), ("/a.html", 1, "4 a\n3 years", true), (beside.as_str(), 1, "4 a\n3 years", false), ("", 1, "4 a\n3 years", true), ("../a.html", 1, "4 a\n3 years", false)] {
+            assert_eq!(is_only_edited(&op(file, line), "a.html", b"3 a\n3 years", now.as_bytes(), cwd), is_edit, "{file} {line} {now}");
         }
         // Line by line: what the user wrote on the line of the edit is kept. A file where only other lines changed is neither written nor kept.
         let ops = arr(entries[0].get("ops"));
