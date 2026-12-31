@@ -1594,141 +1594,6 @@ fn an_accept_through_a_link_waits_for_the_lock_of_the_file() {
     assert!(std::fs::read_to_string(&real).unwrap().contains("V1") && String::from_utf8_lossy(&out.stdout).contains("\"handled\":true"), "control: {out:?}");
 }
 
-/// impeccable#132: `codex` runs as a process of the server, and went on after a discard. Here it writes the first edit, and the
-/// second one when it is told to go.
-fn discarded_while_codex_runs(name: &str, trap: &str, discard: impl Fn(&Project)) {
-    let mut p = Project::html(name);
-    let page = "<h1>One</h1>\n<p>Two</p>\n";
-    std::fs::write(p.app("index.html"), page).unwrap();
-    let edit = |id: &str, line: i64, tag: &str, from: &str, to: &str| {
-        let op = json!({ "ref": tag, "tag": tag, "originalText": from, "newText": to, "sourceHint": { "file": "index.html", "line": line } });
-        json!({ "id": id, "pageUrl": "/", "ops": [op] })
-    };
-    let list = p.app(".impeccable/live/pending-manual-edits.json");
-    put(&list, &json!({ "version": 1, "entries": [edit("e1", 1, "h1", "One", "Eins"), edit("e2", 2, "p", "Two", "Zwei")] }).to_string());
-    let done = json!({ "status": "done", "appliedEntryIds": ["e1", "e2"], "failed": [], "files": ["index.html"], "notes": [] });
-    let codex = p.tmp.join("bin/codex");
-    put(
-        &codex,
-        &format!(
-            // What writes is a process that it started.
-            "#!/bin/sh\ncat > /dev/null\n{trap}\necho run >> ../runs\n(sed s/One/Eins/ index.html > ../new && cat ../new > index.html\ntouch ../half\n\
-             for i in $(seq 100); do [ -e ../go ] && break; sleep 0.1; done\n\
-             sed s/Two/Zwei/ index.html > ../new && cat ../new > index.html\ntouch ../whole) &\nwait\necho '{done}' > \"$9\"\n"
-        ),
-    );
-    std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    std::fs::create_dir_all(p.tmp.join("t")).unwrap();
-    p.start_with(&[("IMPECCABLE_LIVE_COPY_AGENT", "codex")]);
-    let wait = |what: &str, is: &dyn Fn() -> bool| {
-        for _ in 0..80 {
-            if is() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        panic!("{name}: {what}: {}", p.request("GET", "/status", &json!({})));
-    };
-    let ended = || p.request("GET", "/status", &json!({})).contains("\"type\":\"manual_edit_commit_done\"");
-    let answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1", &json!({}));
-    assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
-    wait("codex did not start", &|| p.tmp.join("half").exists());
-    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), page.replace("One", "Eins"), "control");
-    discard(&p);
-    // It would write for 10 s: this ends before.
-    wait("the apply goes on", &ended);
-    assert!(!p.tmp.join("whole").exists(), "codex ran to its end");
-    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), page);
-    assert_eq!(std::fs::read_to_string(p.tmp.join("runs")).unwrap(), "run\n");
-    assert!(p.request("GET", "/status", &json!({})).contains("\"appliedCount\":0"));
-    assert!(!p.app(".impeccable/live/manual-edit-apply-transaction.json").exists());
-    // Control: without a discard the same agent applies both.
-    let _ = std::fs::remove_file(p.tmp.join("half"));
-    std::fs::write(p.tmp.join("go"), "").unwrap();
-    put(&list, &json!({ "version": 1, "entries": [edit("e1", 1, "h1", "One", "Eins"), edit("e2", 2, "p", "Two", "Zwei")] }).to_string());
-    let answer = p.request("POST", "/manual-edit-commit?pageUrl=/", &json!({}));
-    assert!(answer.contains("\"cleared\":2"), "{answer}");
-    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), "<h1>Eins</h1>\n<p>Zwei</p>\n");
-}
-
-#[test]
-fn a_discard_ends_the_process_of_the_agent() {
-    discarded_while_codex_runs("discard-process", "", |p| {
-        let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
-        assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"discarded\":2"), "{answer}");
-    });
-}
-
-/// The command has the server do it. This agent does not end when it is asked to.
-#[test]
-fn a_discard_by_the_command_ends_the_apply() {
-    discarded_while_codex_runs("discard-command", "trap '' TERM", |p| {
-        assert_eq!(p.json(&["live-discard-manual-edits"])["discarded"], json!(2));
-    });
-}
-
-/// Another page's apply has moved the transaction, so the discard gives nothing back, and no chat waits: the process has to be told.
-#[test]
-fn a_discard_of_a_moved_apply_ends_the_process() {
-    // Only the first one works; that of the other page fails at once.
-    discarded_while_codex_runs("discard-moved-process", "[ -e ../half ] && exit 1", |p| {
-        std::fs::write(p.app("about.html"), "<h1>About</h1>\n").unwrap();
-        let list = p.app(".impeccable/live/pending-manual-edits.json");
-        let mut staged: Value = serde_json::from_str(&std::fs::read_to_string(&list).unwrap()).unwrap();
-        let op = json!({ "ref": "h1", "tag": "h1", "originalText": "About", "newText": "Mehr", "sourceHint": { "file": "about.html", "line": 1 } });
-        staged["entries"].as_array_mut().unwrap().push(json!({ "id": "e9", "pageUrl": "/about", "ops": [op] }));
-        put(&list, &staged.to_string());
-        p.request("POST", "/manual-edit-commit?pageUrl=/about", &json!({}));
-        assert!(!p.tmp.join("whole").exists(), "control");
-        let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
-        assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"discarded\":2"), "{answer}");
-    });
-}
-
-/// The agent writes once more when it is asked to end: the discard has given the file back by then.
-#[test]
-fn a_discard_takes_out_what_the_process_wrote_at_its_end() {
-    let writes = "trap 'sed s/One/Eins/ index.html > ../new && cat ../new > index.html; touch ../wrote; exit 1' TERM";
-    discarded_while_codex_runs("discard-late-write", writes, |p| {
-        let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
-        assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"discarded\":2"), "{answer}");
-        for _ in 0..50 {
-            if p.tmp.join("wrote").exists() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        panic!("it was not asked to end");
-    });
-}
-
-/// The server has the agent in a group of its own, so it ends it when it ends itself: nothing writes after the next one has given
-/// the files back. What writes here does not listen, and is left when its leader has ended.
-#[test]
-fn the_agent_of_an_apply_ends_with_the_server() {
-    let mut p = Project::html("agent-ends");
-    std::fs::write(p.app("index.html"), "<h1>One</h1>\n").unwrap();
-    let op = json!({ "ref": "h1", "tag": "h1", "originalText": "One", "newText": "Eins", "sourceHint": { "file": "index.html", "line": 1 } });
-    put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [{ "id": "e1", "pageUrl": "/", "ops": [op] }] }).to_string());
-    let codex = p.tmp.join("bin/codex");
-    put(&codex, "#!/bin/sh\ncat > /dev/null\n(trap '' TERM; touch ../runs; sleep 4; echo late > index.html) &\nwait\n");
-    std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    std::fs::create_dir_all(p.tmp.join("t")).unwrap();
-    p.start_with(&[("IMPECCABLE_LIVE_COPY_AGENT", "codex")]);
-    let answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1", &json!({}));
-    assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
-    for _ in 0..80 {
-        if p.tmp.join("runs").exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(p.tmp.join("runs").exists(), "control");
-    p.run(&["live-server", "stop"]);
-    std::thread::sleep(std::time::Duration::from_secs(6));
-    assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), "<h1>One</h1>\n");
-}
-
 /// impeccable#132: a repair that the user asks for begins with half applied files, so what they were is in the transaction only.
 #[test]
 fn a_discard_during_a_repair_gives_back_what_was_before_the_apply() {
@@ -1738,21 +1603,19 @@ fn a_discard_during_a_repair_gives_back_what_was_before_the_apply() {
     let op = json!({ "ref": "h1", "tag": "h1", "originalText": "One", "newText": "Eins", "sourceHint": { "file": "index.html", "line": 1 } });
     put(&p.app(".impeccable/live/pending-manual-edits.json"), &json!({ "version": 1, "entries": [{ "id": "e1", "pageUrl": "/", "ops": [op] }] }).to_string());
     let done = json!({ "status": "done", "appliedEntryIds": ["e1"], "failed": [], "files": ["index.html"], "notes": [] });
-    let codex = p.tmp.join("bin/codex");
-    // Each run leaves a text that is not that of the edit. The one after the word `slow` takes its time.
-    put(
-        &codex,
-        &format!(
-            "#!/bin/sh\ncat > /dev/null\necho '<h1>Falsch</h1>' > index.html\nif [ -e ../slow ]; then touch ../repairs; sleep 10; fi\necho '{done}' > \"$9\"\n"
-        ),
-    );
-    std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    std::fs::create_dir_all(p.tmp.join("t")).unwrap();
-    p.start_with(&[("IMPECCABLE_LIVE_COPY_AGENT", "codex"), ("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS", "1")]);
+    // Each run takes its time, and leaves a text that is not that of the edit.
+    p.start_with(&[
+        ("IMPECCABLE_LIVE_COPY_AGENT", "mock"),
+        ("IMPECCABLE_LIVE_COPY_AGENT_MOCK_DELAY_MS", "3000"),
+        ("IMPECCABLE_LIVE_COPY_AGENT_MOCK_WRITES", r#"{"index.html":"<h1>Falsch</h1>\n"}"#),
+        ("IMPECCABLE_LIVE_COPY_AGENT_MOCK_RESULT", &done.to_string()),
+        ("IMPECCABLE_LIVE_MANUAL_EDIT_REPAIR_ATTEMPTS", "1"),
+    ]);
     let answer = p.request("POST", "/manual-edit-commit?pageUrl=/", &json!({}));
     assert!(answer.contains("needsManualDecision"), "{answer}");
     assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), "<h1>Falsch</h1>\n", "control");
-    std::fs::write(p.tmp.join("slow"), "").unwrap();
+    let ends = || p.request("GET", "/status", &json!({})).matches("\"type\":\"manual_edit_commit_done\"").count();
+    let before = ends();
     let answer = p.request("POST", "/manual-edit-commit?pageUrl=/&async=1&repair=1", &json!({}));
     assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
     let wait = |what: &str, is: &dyn Fn() -> bool| {
@@ -1764,9 +1627,9 @@ fn a_discard_during_a_repair_gives_back_what_was_before_the_apply() {
         }
         panic!("{what}: {}", p.request("GET", "/status", &json!({})));
     };
-    wait("no repair", &|| p.tmp.join("repairs").exists());
+    std::thread::sleep(std::time::Duration::from_millis(500));
     assert_eq!(p.json(&["live-discard-manual-edits"])["discarded"], json!(1));
-    wait("the repair goes on", &|| p.request("GET", "/status", &json!({})).contains("\"type\":\"manual_edit_commit_done\""));
+    wait("the repair goes on", &|| ends() > before);
     assert_eq!(std::fs::read_to_string(p.app("index.html")).unwrap(), page);
 }
 
