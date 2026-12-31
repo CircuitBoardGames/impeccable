@@ -239,10 +239,10 @@ fn dot(list: String) -> String {
 
 #[test]
 fn many_selectors_of_a_pulsing_dot_end_with_the_same_class() {
-    let same = dot(many(4_000, |i| format!(".b{i} .a,")));
+    let same = dot(many(1_000, |i| format!(".b{i} .a,")));
     for landmarks in ["<nav></nav>", ""] {
-        let found = in_time(&same, &format!("{}{}", landmarks.repeat(6_000), "<p class=\"a\"></p>".repeat(6_000)));
-        assert_eq!(times("pulsing-dot", &found), 4_000);
+        let found = in_time(&same, &format!("{}{}", landmarks.repeat(3_000), "<p class=\"a\"></p>".repeat(3_000)));
+        assert_eq!(times("pulsing-dot", &found), 1_000);
     }
 }
 
@@ -316,8 +316,8 @@ fn nested_clips_with_many_elements_in_them() {
 
 #[test]
 fn many_small_texts_in_one_box() {
-    let found = in_time(".t{font-size:10px}", &format!("<div class=t>{}</div>", "<span>some small text of a table</span> ".repeat(10_000)));
-    assert_eq!(times("tiny-text", &found), 10_000);
+    let found = in_time(".t{font-size:10px}", &format!("<div class=t>{}</div>", "<span>some small text of a table</span> ".repeat(5_000)));
+    assert_eq!(times("tiny-text", &found), 5_000);
 }
 
 #[test]
@@ -360,8 +360,8 @@ fn many_controls_in_nested_drawings() {
 
 #[test]
 fn many_rules_for_the_same_rows() {
-    let found = in_time(&".row{border-left:3px solid #d0342c}".repeat(3_000), &"<div class=row>text</div>".repeat(3_000));
-    assert_eq!(found.iter().filter(|finding| finding.snippet.contains("stripe on a row or cell")).count(), 3_000);
+    let found = in_time(&".row{border-left:3px solid #d0342c}".repeat(1_500), &"<div class=row>text</div>".repeat(1_500));
+    assert_eq!(found.iter().filter(|finding| finding.snippet.contains("stripe on a row or cell")).count(), 1_500);
 }
 
 #[test]

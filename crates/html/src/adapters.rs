@@ -697,9 +697,8 @@ fn inherits_scored_text_color(
         if resolved_text_color(c.style(), custom_props) != text_color {
             return false;
         }
-        let direct = c.direct_text();
-        if !js::trim(&direct).is_empty() {
-            return ancestor_scores_its_text(&c, &direct);
+        if c.kept("own text", || !js::trim(&c.direct_text()).is_empty()) {
+            return c.kept("own text is scored", || ancestor_scores_its_text(&c, &c.direct_text()));
         }
         if read_own_background_color(&c, c.style()).is_some_and(|b| a_gt(&b, 0.0)) {
             return false;

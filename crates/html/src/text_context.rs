@@ -65,13 +65,7 @@ impl ContextNode for StaticNode<'_> {
         [self.0.previous_element_sibling(), self.0.next_element_sibling()].map(|el| el.map(StaticNode))
     }
     fn kept(&self, what: &'static str, ask: impl FnOnce() -> bool) -> bool {
-        let key = (self.0.id(), what);
-        if let Some(known) = self.0.doc.kept.borrow().get(&key) {
-            return *known;
-        }
-        let answer = ask();
-        self.0.doc.kept.borrow_mut().insert(key, answer);
-        answer
+        self.0.kept(what, ask)
     }
     fn text(&self) -> String {
         self.0.text_content()

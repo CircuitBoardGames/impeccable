@@ -651,6 +651,17 @@ impl<'a> StaticElement<'a> {
             .map(|n| self.doc.wrap(n))
     }
 
+    /// The answer to `ask`, which depends on this element alone: each text in a box asks the same of it.
+    pub(crate) fn kept(&self, what: &'static str, ask: impl FnOnce() -> bool) -> bool {
+        let key = (self.id(), what);
+        if let Some(known) = self.doc.kept.borrow().get(&key) {
+            return *known;
+        }
+        let answer = ask();
+        self.doc.kept.borrow_mut().insert(key, answer);
+        answer
+    }
+
     /// JS `firstElementChild`: the first `tag`-typed child node, read without
     /// collecting the rest.
     pub fn first_element_child(&self) -> Option<StaticElement<'a>> {
