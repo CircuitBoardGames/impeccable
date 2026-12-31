@@ -184,7 +184,7 @@ fn apply_fixes(report: &Report, env: &Env) -> Fixes {
             let abs = if jsp::is_absolute(path) { path.to_string() } else { jsp::join(&[&report.project_root, path]) };
             let folders = [report.project_root.as_str(), report.ctx.repo_root.as_str()];
             if let Some(link) = state_link(&abs, &folders, env) {
-                skipped.push((entry.id.clone(), format!("{} is a link that leads out of the project; ask the user", quoted(&link.path))));
+                skipped.push((entry.id.clone(), format!("{} is a link that leads out of the project, to a file that is not JSON, or to nothing; ask the user", quoted(&link.path))));
                 continue;
             }
             let migrated = std::fs::read_to_string(&abs)

@@ -422,6 +422,13 @@ fn doctor_names_and_writes_no_file_of_the_users() {
     let fixed = || run_env(&home, &repo, &["doctor", "--fix"], &[("IMPECCABLE_PROVIDER_ID", Path::new("cursor"))]).1;
     let said = fixed();
     assert_eq!(std::fs::read_to_string(home.join("conf/hooks.json")).unwrap(), gate, "{said}");
+    // impeccable#171, D8: one that stays in the project is held back for its name, and the message said that it leads out.
+    std::fs::remove_file(repo.join(".cursor/hooks.json")).unwrap();
+    put(&repo.join(".cursor/hooks.txt"), gate);
+    link("hooks.txt", &repo.join(".cursor/hooks.json"));
+    let said = fixed();
+    assert_eq!(std::fs::read_to_string(repo.join(".cursor/hooks.txt")).unwrap(), gate, "{said}");
+    assert!(said.contains("hooks.json\" is a link that leads out of the project, to a file that is not JSON, or to nothing; ask"), "{said}");
     std::fs::remove_file(repo.join(".cursor/hooks.json")).unwrap();
     put(&repo.join(".cursor/hooks.json"), gate);
     let said = fixed();
