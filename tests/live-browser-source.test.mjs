@@ -228,6 +228,9 @@ describe('live-browser source contracts', () => {
       /function hidePendingApplyDock\(\)[\s\S]*?pendingDockEl\.style\.display = 'none';[\s\S]*?pendingPillEl\.style\.display = 'none';[\s\S]*?pendingTrashBtn\.style\.display = 'none';/,
       'Zero pending copy edits should fully hide the Apply dock controls',
     );
+    const known = [...SOURCE.match(/function handleManualEditActivity\(msg\) \{[\s\S]*?\n  \}/)[0].matchAll(/msg\.type === '(\w+)'/g)].map((found) => found[1]);
+    assert.ok(known.includes('manual_edit_apply_stale_reply_rejected'), known.join());
+    assert.deepEqual(known.filter((type) => !SOURCE.includes("case '" + type + "':")), [], 'each event that the handler knows should reach it');
     assert.match(
       SOURCE,
       /case 'manual_edit_commit_done':[\s\S]{0,120}?handleManualEditActivity\(msg\);/,

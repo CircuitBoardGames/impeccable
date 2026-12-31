@@ -1272,22 +1272,27 @@ fn not_of_the_edits(changing: Vec<(String, Vec<u8>)>, files: &[Value], ops: &[Va
 /// Whether `now` is `before` with some of the edits of that file in its lines, and nothing else. A short text is an edit only on the
 /// line that the edit is said to be on: a `3` that became a `4` somewhere else can be the user's.
 fn is_only_edited(ops: &[Value], file: &str, before: &[u8], now: &[u8]) -> bool {
-    let (Ok(before), Ok(now)) = (std::str::from_utf8(before), std::str::from_utf8(now)) else { return false };
     let text = |op: &Value, name: &str| op.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
-    let of_file = |op: &&Value| op["sourceHint"]["file"].as_str().is_none_or(|hint| hint.trim_start_matches("./") == file);
+    // The hint is as the page gave it: Astro names a file by its whole path, or by that from the root of the project on.
+    let is_the_file = |hint: &str| hint.is_empty() || hint.trim_start_matches("./") == file || jsp::is_absolute(hint) && hint.replace('\\', "/").ends_with(&format!("/{file}"));
+    let of_file = |op: &&Value| op["sourceHint"]["file"].as_str().is_none_or(is_the_file);
     let edits: Vec<(String, String, Option<usize>)> =
         ops.iter().filter(of_file).map(|op| (text(op, "originalText"), text(op, "newText"), super::late::hinted_line(op))).filter(|(from, ..)| !from.is_empty()).collect();
-    let is_edited = |at: usize, old: &str, new: &str| {
+    let is_edited = |at: usize, old: &[u8], new: &[u8]| {
+        if old == new {
+            return true;
+        }
+        let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new)) else { return false };
         let mut line = old.to_string();
         let mut here = edits.iter().filter(|(from, _, hint)| super::late::is_long_enough(from) || *hint == Some(at));
-        old == new
-            || here.any(|(from, to, _)| {
-                let alone = old.replacen(from, to, 1);
-                line = line.replacen(from, to, 1);
-                alone == new || line == new
-            })
+        here.any(|(from, to, _)| {
+            let alone = old.replacen(from, to, 1);
+            line = line.replacen(from, to, 1);
+            alone == new || line == new
+        })
     };
-    before.split('\n').count() == now.split('\n').count() && before.split('\n').zip(now.split('\n')).enumerate().all(|(at, (old, new))| is_edited(at, old, new))
+    let lines = |text: &[u8]| text.iter().filter(|b| **b == b'\n').count();
+    lines(before) == lines(now) && before.split(|b| *b == b'\n').zip(now.split(|b| *b == b'\n')).enumerate().all(|(at, (old, new))| is_edited(at, old, new))
 }
 
 /// Files with the edits taken out of them line by line, and not written back whole.
@@ -1367,7 +1372,7 @@ pub fn kept_line(undone: &Value) -> Option<String> {
     let place = undone["beforeRollbackIn"].as_str()?;
     let files = undone["changedFiles"].as_array()?.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
     let files = crate::instructions::one_line(&files);
-    Some(format!("[impeccable] before an apply of copy edits was to be undone, what was in {files} was kept in {place}: it is more than the edits, half of the apply or a change of yours.\n"))
+    Some(format!("[impeccable] before an apply of copy edits was to be undone, what was in {files} was kept in {place}: it can be more than the edits, half of the apply or a change of yours.\n"))
 }
 
 /// Keeps what is in these files now, in one file beside the transactions that are kept. Returns where.
@@ -2781,8 +2786,25 @@ mod link_tests {
         }
         // A short text is an edit only on its line, and an edit of another file is none.
         let op = |file: &str, line: usize| [json!({ "originalText": "3", "newText": "4", "sourceHint": { "file": file, "line": line } })];
-        for (file, line, now, is_edit) in [("a.html", 1, "4 a\n3 years", true), ("a.html", 1, "4 a\n4 years", false), ("a.html", 2, "4 a\n3 years", false), ("b.html", 1, "4 a\n3 years", false)] {
+        for (file, line, now, is_edit) in [("a.html", 1, "4 a\n3 years", true), ("a.html", 1, "4 a\n4 years", false), ("a.html", 2, "4 a\n3 years", false), ("b.html", 1, "4 a\n3 years", false), ("/home/me/site/a.html", 1, "4 a\n3 years", true), ("", 1, "4 a\n3 years", true), ("../a.html", 1, "4 a\n3 years", false)] {
             assert_eq!(is_only_edited(&op(file, line), "a.html", b"3 a\n3 years", now.as_bytes()), is_edit, "{file} {line} {now}");
+        }
+        // Line by line: what the user wrote on the line of the edit is kept. A file where only other lines changed is neither written nor kept.
+        let ops = arr(entries[0].get("ops"));
+        for (before, now, after, is_kept) in [
+            (&b"One here\n\xe9\n"[..], &b"One here, and mine\n\xe9\n"[..], &b"One here\n\xe9\n"[..], true),
+            (b"One here\n\xe9\n", b"Eins hier\n\xe9\n", b"One here\n\xe9\n", false),
+            (b"One here\n\xe9\n", b"One here\n\xe9\nmine\n", b"One here\n\xe9\nmine\n", false),
+        ] {
+            let mut file = json!({ "file": "index.html", "exists": true });
+            file.as_object_mut().unwrap().extend(crate::manual_edits::content_to_keep(before));
+            std::fs::write(&page, now).unwrap();
+            let files = [file];
+            let (rolled, _, kept) = take_edits_back(&files, &files, &[], ops, &json!("t1"), cwd, &env);
+            assert_eq!((std::fs::read(&page).unwrap(), rolled.len(), kept.is_some()), (after.to_vec(), usize::from(now != after), is_kept), "{}", String::from_utf8_lossy(now));
+            if let Some((place, _)) = kept {
+                assert!(std::fs::read_to_string(app.join(place)).unwrap().contains("and mine"));
+            }
         }
         // The place of a transaction is known also after an apply of another page moved it.
         let id = write_manual_apply_transaction(cwd, &env, &json!("/"), &json!({ "entries": entries })).unwrap()["id"].as_str().unwrap().to_string();

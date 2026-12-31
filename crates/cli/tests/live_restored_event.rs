@@ -1470,8 +1470,9 @@ fn late_answer(case: &str) {
             assert_eq!((on_disk().as_str(), &body["changedFiles"]), (page, &json!(["index.html"])), "{answer}");
             let place = body["beforeRollbackIn"].as_str().unwrap();
             assert!(std::fs::read_to_string(p.app(place)).unwrap().contains("a sentence of mine"), "{place}");
-            // The page is told by the activity.
-            assert!(p.request("GET", "/status", &json!({})).contains(place), "{place}");
+            // The page is told by the activity. That of a discard is not the last one.
+            let status = p.request("GET", "/status", &json!({}));
+            assert!(!is_late || status.contains(place) && status.contains("\"pageUrl\":\"/\""), "{status}");
             return;
         }
         "failed, and the user wrote" | "failed, and it cannot be kept" => {
@@ -1560,9 +1561,10 @@ fn late_answer(case: &str) {
             }
             let answer = p.request("POST", "/manual-edit-discard?pageUrl=/", &json!({}));
             assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("\"canceledApplyEvents\":[{"), "{answer}");
-            // The agent did not write the edit as it was given, so what it wrote is kept.
-            assert!(answer.contains("\"beforeRollbackIn\""), "{answer}");
             ended("manual_edit_commit_done");
+            // The apply takes its edits out itself. The agent did not write them as they were given, so what it wrote is kept.
+            let status = p.request("GET", "/status", &json!({}));
+            assert!(status.contains("\"beforeRollbackIn\""), "{status}");
             // Where not all is as it was, the only copy of the text from before stays.
             let left = if case == "discard that cannot write" { (1, half) } else { (usize::from(!the_users.is_empty()), format!("{page}{the_users}")) };
             assert_eq!((copies(), on_disk()), left);

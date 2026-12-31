@@ -1772,8 +1772,13 @@ fn handle_poll_post(
         }
         // 2. Timed-out apply id
         if st.timed_out_apply_ids.iter().any(|(k, _)| k == id) {
+            let page_url = st.timed_out_apply_ids.iter().find(|(k, _)| k == id).map(|(_, apply)| apply.batch["pageUrl"].clone());
             let rollback = manual_apply::rollback_timed_out_reply(&mut st, &msg);
             let mut details = Map::new();
+            details.insert("pageUrl".into(), json!(page_url));
+            if let Some(failures) = manual_apply::summarize_manual_diagnostics(rollback.get("rollbackFailures"), &cwd) {
+                details.insert("rollbackFailures".into(), failures);
+            }
             details.insert("id".into(), msg_id_val.clone());
             details.insert(
                 "rolledBackFileCount".into(),
@@ -2782,6 +2787,12 @@ fn handle_manual_edit_commit(
                     .cloned()
                     .unwrap_or(Value::Null),
             );
+            let mut answer = json!({ "error": "manual_edit_commit_failed", "message": message });
+            for key in manual_apply::KEPT_KEYS {
+                if let Some(value) = details.get(key) {
+                    answer[key] = value.clone();
+                }
+            }
             // The rollback above cleared the transaction, or has left it because it is still needed.
             st.record_manual_edit_activity("manual_edit_commit_failed", details);
             st.end_commit(page_url.as_deref());
@@ -2790,10 +2801,7 @@ fn handle_manual_edit_commit(
                 respond(
                     stream,
                     cors,
-                    json_res(
-                        500,
-                        json!({ "error": "manual_edit_commit_failed", "message": message }),
-                    ),
+                    json_res(500, answer),
                 );
             }
             return;

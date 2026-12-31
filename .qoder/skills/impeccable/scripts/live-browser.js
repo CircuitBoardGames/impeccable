@@ -4452,7 +4452,8 @@
       } else {
         showToast('Discarded ' + count + ' edit' + (count === 1 ? '' : 's'), 2500);
       }
-      const left = notRolledBackText(result)
+      const other = (result.canceledApplyEvents || []).find((event) => event.beforeRollbackIn && event.beforeRollbackIn !== result.beforeRollbackIn);
+      const left = [notRolledBackText(result), notRolledBackText(other && { ...other, rollbackFailures: [] })].filter(Boolean).join('. ')
         || (result.unreadApply ? 'An earlier Apply was cut short and is not undone: see ' + result.unreadApply.file : '');
       if (left) {
         console.warn('[impeccable] discard:', result);
@@ -7949,6 +7950,7 @@
         case 'manual_edit_discarded':
         case 'manual_edit_commit_started':
         case 'manual_edit_apply_reply_received':
+        case 'manual_edit_apply_stale_reply_rejected':
         case 'manual_edit_apply_dispatched':
         case 'manual_edit_repair_needs_decision':
         case 'manual_edit_repair_rollback_done':
