@@ -2082,3 +2082,14 @@ fn a_scaffold_positions_a_region_whose_id_is_no_slug() {
     assert_eq!(class, "r-Hero_20title_20v1_2e2");
     assert!(html.contains("data-region=\"Hero title v1.2\"") && css.contains(&format!(".{class} {{ position: absolute; left: var(--{class}-x);")) && css.contains(&format!("  --{class}-x: 10.000%;")), "{html}\n{css}");
 }
+
+#[test]
+fn font_match_takes_only_a_known_transform() {
+    let ws = Workspace::new();
+    for (transform, is_known) in [("uppercase", true), ("none}</style><script>alert(1)</script>", false), ("none;background:url(//x.test)", false)] {
+        let (mut io, c) = captured(&ws);
+        let args = ["--rank", "title", "--transform", transform].map(String::from);
+        assert_eq!(crate::font_match::run(&args, &mut io, &mut crate::font_match::NoRenderer), 1);
+        assert_eq!(out_err(&c).contains("--transform must be one of"), !is_known, "{transform}: {}", out_err(&c));
+    }
+}

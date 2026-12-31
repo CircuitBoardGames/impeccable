@@ -76,6 +76,9 @@ impl FontRenderer for NoRenderer {
     }
 }
 
+/// What `--transform` may name: the value is written into the page that renders the candidates.
+const TRANSFORMS: [&str; 4] = ["none", "uppercase", "lowercase", "capitalize"];
+
 // ---- width / weight classes ------------------------------------------------
 
 fn fp_field(fp: &Fingerprint, key: &str) -> Option<f64> {
@@ -430,6 +433,10 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
         io.err("usage: font-match.mjs --measure <text-region-id> | --rank <text-region-id> [--candidates \"Family:700,Family2:400,...\"] [--text \"...\"] [--transform uppercase] [--category sans,serif,display,handwriting,mono]\n");
         return 1;
     };
+    if let Some(other) = arg(argv, "transform").filter(|t| !TRANSFORMS.contains(t)) {
+        io.err(&format!("font-match: --transform must be one of {}, not {}\n", TRANSFORMS.join(", "), impeccable_context::links::quoted(other)));
+        return 1;
+    }
     let proof = Path::new(&spec_path).parent().map(Path::to_path_buf).unwrap_or_default().join("font-match").join(format!("{id}.png"));
     let steered = |out: &str| crate::state_links::steered(io, out);
     if let Some(why) = util::names_a_file(id).err().or_else(|| steered(&spec_path)).or_else(|| steered(&proof.to_string_lossy())) {
