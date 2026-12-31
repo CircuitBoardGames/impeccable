@@ -1143,6 +1143,7 @@ fn a_project_under_a_generated_named_ancestor_is_still_scanned() {
                 "stop" => {
                     let mut cache = read_cache(&cwd);
                     touch_file(&mut cache, "s1", &file);
+                    bump_edit_count(&mut cache, "s1", &file); // Stop looks only at what the session edited
                     persist_cache(&r, &cwd, &cache);
                     hook::run_stop_hook(&r, &stop_event(&cwd, "s1")).stdout
                 }
@@ -5193,22 +5194,29 @@ fn a_turn_that_only_changed_design_md_runs_a_new_deep_pass() {
 
 #[cfg(unix)]
 #[test]
-fn a_cache_save_keeps_the_file_mode_and_a_symlinked_cache() {
+fn a_cache_save_keeps_the_file_mode_and_does_not_follow_a_symlinked_cache() {
     use std::os::unix::fs::PermissionsExt;
     let t = Tmp::new();
     let cwd = t.path();
     t.write("package.json", "{}");
     let r = rt(&cwd);
     let css = t.write("src/a.css", SIDE_TAB_CSS);
-    // A cache kept elsewhere, linked in, readable only by its owner.
+    // A cache kept elsewhere, linked in. Upstream saves through the link; a checkout can commit one, so here it is left alone, and so
+    // is what it leads to (impeccable#37).
     let real = t.write("elsewhere/cache.json", "{}");
-    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::create_dir_all(t.0.join(".impeccable")).unwrap();
-    std::os::unix::fs::symlink(&real, t.0.join(".impeccable/hook.cache.json")).unwrap();
+    let cache = t.0.join(".impeccable/hook.cache.json");
+    std::os::unix::fs::symlink(&real, &cache).unwrap();
+    hook::run_hook(&r, &edit_event(&cwd, &css, "s-link"));
+    assert!(std::fs::symlink_metadata(&cache).unwrap().file_type().is_symlink(), "the link stays");
+    assert_eq!(t.read("elsewhere/cache.json"), "{}", "nothing is written through the link");
+    // A cache of its own, readable only by its owner.
+    std::fs::remove_file(&cache).unwrap();
+    let own = t.write(".impeccable/hook.cache.json", "{}");
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o600)).unwrap();
     hook::run_hook(&r, &edit_event(&cwd, &css, "s-mode"));
-    assert!(std::fs::symlink_metadata(t.0.join(".impeccable/hook.cache.json")).unwrap().file_type().is_symlink(), "the link stays");
-    assert!(t.read("elsewhere/cache.json").contains("s-mode"), "the save went through the link");
-    assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(t.read(".impeccable/hook.cache.json").contains("s-mode"), "control: it is saved");
+    assert_eq!(std::fs::metadata(&own).unwrap().permissions().mode() & 0o777, 0o600);
 }
 
 #[test]

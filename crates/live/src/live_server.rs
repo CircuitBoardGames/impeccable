@@ -3384,26 +3384,43 @@ mod server_record_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".impeccable/live")).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
-        let env: Env = [("HOME".to_string(), "/nonexistent-home".to_string())].into_iter().collect();
-        let record = serde_json::json!({ "port": format!("1@{addr}/x?"), "token": "t" }).to_string();
+        let home = root.with_extension("home");
+        let env: Env = [("HOME".to_string(), home.to_string_lossy().into_owned())].into_iter().collect();
         let server_json = root.join(".impeccable/live/server.json");
+        // As a checkout commits it, and as this machine's server writes it: the second gets past the check of who wrote it
+        // (impeccable#113), so there the port alone decides.
+        let write = |ours: bool, port: serde_json::Value| {
+            let record = serde_json::json!({ "port": port, "token": "t" });
+            if ours {
+                write_live_server_info(&root.to_string_lossy(), &env, &record);
+            } else {
+                std::fs::write(&server_json, record.to_string()).unwrap();
+            }
+        };
+        let hits = || hits.load(std::sync::atomic::Ordering::SeqCst);
 
-        std::fs::write(&server_json, &record).unwrap();
-        let (mut io, captured) = Io::captured("", root.clone(), env.clone());
-        stop(&["--keep-inject".to_string()], &root.to_string_lossy(), &mut io);
-        drop(io);
-        assert!(String::from_utf8_lossy(&captured.stdout.borrow()).contains("No running live server found."));
+        for ours in [false, true] {
+            write(ours, serde_json::json!(format!("1@{addr}/x?")));
+            assert_eq!(read_live_server_info(&root.to_string_lossy(), &env).is_some(), ours, "control: who wrote it");
+            let (mut io, captured) = Io::captured("", root.clone(), env.clone());
+            stop(&["--keep-inject".to_string()], &root.to_string_lossy(), &mut io);
+            drop(io);
+            assert!(String::from_utf8_lossy(&captured.stdout.borrow()).contains("No running live server found."), "{ours}");
 
-        std::fs::write(&server_json, &record).unwrap();
-        let (mut io, _) = Io::captured("", root.clone(), env.clone());
-        crate::live_poll::run(&["--timeout=1".to_string()], &mut io, &mut |_, _| None);
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "a verb dialed the host named in server.json");
+            write(ours, serde_json::json!(format!("1@{addr}/x?")));
+            let (mut io, _) = Io::captured("", root.clone(), env.clone());
+            crate::live_poll::run(&["--timeout=1".to_string()], &mut io, &mut |_, _| None);
+            assert_eq!(hits(), 0, "a verb dialed the host named in server.json, {ours}");
+        }
 
-        // Control: the same record with the listener's own port is dialed.
-        std::fs::write(&server_json, serde_json::json!({ "port": addr.port(), "token": "t" }).to_string()).unwrap();
-        let (mut io, _) = Io::captured("", root.clone(), env);
-        stop(&["--keep-inject".to_string()], &root.to_string_lossy(), &mut io);
+        // The listener's own port: dialed if this machine wrote it, and only then.
+        for ours in [false, true] {
+            write(ours, serde_json::json!(addr.port()));
+            let (mut io, _) = Io::captured("", root.clone(), env.clone());
+            stop(&["--keep-inject".to_string()], &root.to_string_lossy(), &mut io);
+            assert_eq!(hits() >= 1, ours);
+        }
         let _ = std::fs::remove_dir_all(&root);
-        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

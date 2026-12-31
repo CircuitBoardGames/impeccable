@@ -9,7 +9,8 @@ use crate::roots::enter_live_root;
 use crate::source_lock::with_source_lock;
 use crate::source_search::{find_source_file, is_generated_file, resolve_live_template_extensions};
 use crate::svelte_component::{
-    find_svelte_component_manifest, inline_svelte_component_accept, remove_svelte_component_session,
+    find_svelte_component_manifest, inline_svelte_component_accept, remove_svelte_component_session, session_root_inside,
+    LEGACY_SVELTE_COMPONENT_ROOT, SVELTE_COMPONENT_ROOT,
 };
 use crate::util::{eprintln, iso_now, json_compact, json_pretty, jsp, println, safe_read, Env};
 use crate::wrap_common::{arg_val, arg_val_eq, leading_ws, min_leading_spaces, slice_chars};
@@ -103,7 +104,7 @@ pub fn run_with_accepted(args: &[String], io: &mut Io, accepted: &mut crate::OnA
     let code = accept_cli(&argv, io, &ok);
     if ok.get() {
         let id = arg_val(&argv, "--id").unwrap_or_default();
-        let page_url = nonempty(arg_val(&argv, "--page-url"));
+        let page_url = nonempty(arg_val_eq(&argv, "--page-url"));
         if let Some(session) = accepted_session(io, &id, page_url.as_deref()) {
             let _ = accepted(io, session);
         }
@@ -271,6 +272,15 @@ fn write_accept_receipt(
     }
 }
 
+/// The folder of a component session that is there, but behind a link: `find_svelte_component_manifest` does not look into it. Said as an
+/// error, or an accept would pass for one that the agent still has to do by hand.
+fn linked_session_folder(id: &str, cwd: &str) -> Option<String> {
+    [SVELTE_COMPONENT_ROOT, LEGACY_SVELTE_COMPONENT_ROOT]
+        .map(|root| format!("{root}/{id}"))
+        .into_iter()
+        .find(|rel| !session_root_inside(cwd, rel) && std::path::Path::new(cwd).join(rel).join("manifest.json").exists())
+}
+
 fn accept_cli(args: &[String], io: &mut Io, accepted: &std::cell::Cell<bool>) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println(io, HELP);
@@ -391,6 +401,10 @@ fn accept_cli(args: &[String], io: &mut Io, accepted: &std::cell::Cell<bool>) ->
     };
 
     if found.is_none() && svelte_manifest.is_none() {
+        if let Some(rel) = linked_session_folder(&id, &cwd) {
+            println(io, &json_compact(&operation_failure(&format!("the preview folder of this session, {rel}, is reached through a link, and live mode follows none: nothing was read or deleted there"), &[])));
+            return 0;
+        }
         println(
             io,
             &json_compact(
@@ -2387,6 +2401,24 @@ mod bake_tests {
         assert_eq!(left.len(), 1, "{left:?}");
         assert_eq!(left[0]["pageUrl"], json!("/other"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The page of the flag is the one that is recorded where the journal has none, in both spellings: the poll uses the second.
+    #[test]
+    fn an_accept_is_recorded_for_the_page_of_the_flag() {
+        for (n, page) in [vec!["--page-url", "http://localhost:5173/pricing"], vec!["--page-url=http://localhost:5173/pricing"], vec![]].into_iter().enumerate() {
+            let dir = project(&format!("recorded-{n}"));
+            std::fs::remove_dir_all(dir.join(".impeccable/live")).unwrap();
+            crate::session::create_live_session_store(&dir.to_string_lossy(), &test_env(), Some(SESSION))
+                .append_event(&json!({ "type": "generate", "id": SESSION, "count": 3, "action": "bolder" }))
+                .unwrap();
+            let args: Vec<String> = ["--id", SESSION, "--variant", "2"].into_iter().chain(page.iter().copied()).map(String::from).collect();
+            let (mut io, _) = Io::captured("", dir.clone(), test_env());
+            let mut target = None;
+            assert_eq!(run_with_accepted(&args, &mut io, &mut |_, a| { target = Some(a.target); None }), 0);
+            assert_eq!(target.as_deref(), (!page.is_empty()).then_some("/pricing"), "{page:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

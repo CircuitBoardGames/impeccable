@@ -266,9 +266,11 @@ mod tests {
             }
             let command = build_generation_preflight(event.as_object().unwrap(), None).unwrap();
             assert_eq!(command.verb, if insert { "live-insert" } else { "live-wrap" });
-            assert!(command.args.windows(2).any(|a| a == ["--tag", "h1"]));
-            assert!(command.args.windows(2).any(|a| a == ["--text", "Harbor Coffee"]));
-            assert!(!command.args.iter().any(|a| a == "--element-id" || a == "--classes"));
+            // impeccable#45: a flag and its value are one argument.
+            for arg in ["--tag=h1", "--text=Harbor Coffee"] {
+                assert!(command.args.iter().any(|a| a == arg), "{:?}", command.args);
+            }
+            assert!(!command.args.iter().any(|a| a.starts_with("--element-id") || a.starts_with("--classes")));
         }
         let empty = json!({ "type": "generate", "id": "ab12cd34", "element": {} });
         assert!(build_generation_preflight(empty.as_object().unwrap(), None).is_none());

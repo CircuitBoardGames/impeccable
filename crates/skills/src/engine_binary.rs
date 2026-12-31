@@ -107,7 +107,7 @@ fn manifest_digest(manifest: &str, version: &str, asset: &str) -> Option<String>
 /// Fetch one release binary, verified against the digest `expected` from the
 /// manifest. Fails closed, mirroring the launchers: only a binary whose hash
 /// matches the committed digest is ever installed.
-fn fetch_binary(url: &str, expected: &str) -> Result<Vec<u8>, String> {
+fn fetch_binary(url: &str, expected: &str, download: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
     let bytes = download(url)?;
     if hex(&Sha256::digest(&bytes)) != expected {
         return Err(format!("checksum mismatch downloading {url}"));
@@ -147,6 +147,11 @@ pub fn ensure_executable_scripts(skill_dir: &str) {
 /// binary on first run as a fallback). Also repairs the executable bit on the
 /// launcher and any binaries already present in those dirs.
 pub fn install_engine_binaries(sys: &Sys, io: &mut Io, skill_dirs: &[String]) {
+    install_engine_binaries_with(sys, io, skill_dirs, &download);
+}
+
+/// The same with the download given: the real one takes HTTPS only (impeccable#48), and a test has no server for that.
+fn install_engine_binaries_with(sys: &Sys, io: &mut Io, skill_dirs: &[String], download: &dyn Fn(&str) -> Result<Vec<u8>, String>) {
     for skill_dir in skill_dirs {
         ensure_executable_scripts(skill_dir);
     }
@@ -188,7 +193,7 @@ pub fn install_engine_binaries(sys: &Sys, io: &mut Io, skill_dirs: &[String]) {
             continue;
         }
         let url = asset_url(&base, &version, os, arch);
-        let bytes = match fetch_binary(&url, &expected) {
+        let bytes = match fetch_binary(&url, &expected, download) {
             Ok(bytes) => bytes,
             Err(e) => {
                 io.err(&format!(
@@ -243,26 +248,6 @@ mod tests {
         );
     }
 
-    /// Serves `body` to every request on 127.0.0.1 and counts them.
-    fn counting_server(body: &'static [u8]) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = hits.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body));
-            }
-        });
-        (base, hits)
-    }
-
     #[test]
     fn install_fills_the_version_cache_once_and_copies_into_no_skill_dir() {
         // #1175: one 16 MB engine per machine, not one per harness skill dir.
@@ -279,14 +264,19 @@ mod tests {
             std::fs::write(d.join("scripts/engine-checksums.txt"), format!("7.7.7 {} {digest}\n", asset_name(os, arch))).unwrap();
             d.to_string_lossy().into_owned()
         }).collect();
-        let (base, hits) = counting_server(BODY);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let download = |url: &str| {
+            asked.borrow_mut().push(url.to_string());
+            Ok(BODY.to_vec())
+        };
+        let base = "https://engines.test";
         let env: util::Env = [
-            ("IMPECCABLE_DOWNLOAD_BASE".to_string(), base),
+            ("IMPECCABLE_DOWNLOAD_BASE".to_string(), base.to_string()),
             ("IMPECCABLE_HOME".to_string(), home.clone()),
         ].into();
         for _ in 0..2 {
             let (mut io, captured) = Io::captured("", root.clone(), env.clone());
-            install_engine_binaries(&Sys::new(env.clone(), root.to_string_lossy().into_owned()), &mut io, &dirs);
+            install_engine_binaries_with(&Sys::new(env.clone(), root.to_string_lossy().into_owned()), &mut io, &dirs, &download);
             assert_eq!(String::from_utf8_lossy(&captured.stderr.borrow()), "");
         }
         let cached = cache_binary_path(&Sys::new(env.clone(), String::new()), "7.7.7", os);
@@ -295,7 +285,7 @@ mod tests {
         for d in &dirs {
             assert!(!util::exists(&binary_path(d, os, arch)), "no copy in {d}");
         }
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "one download for both dirs and both runs");
+        assert_eq!(*asked.borrow(), [asset_url(base, "7.7.7", os, arch)], "one download for both dirs and both runs");
         let _ = std::fs::remove_dir_all(&root);
     }
 

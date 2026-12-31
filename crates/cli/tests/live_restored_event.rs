@@ -414,13 +414,14 @@ fn the_command_for_a_restored_event_stays_in_the_project() {
         ("nul-url", HERO, with(generate(), json!({ "pageUrl": "/\u{0}" }))),
         ("nul-text", HERO, element(json!({ "textContent": "Hi\u{0}" }))),
         ("long-url", HERO, with(generate(), json!({ "pageUrl": format!("/{}", "a".repeat(200_000)) }))),
-        ("id-list", HERO, element(json!({ "id": ["hero"] }))),
+        // The preflight takes no list for an id, and has nothing else here to look for, so it does not run.
+        ("id-list", HERO, element(json!({ "id": ["hero"], "tagName": "", "textContent": "" }))),
         ("class-list", HERO, element(json!({ "id": "", "classes": [["big"]] }))),
         ("id-control", "<h1 id=\"he ro\">Hi</h1>\n", element(json!({ "id": "he\u{1}ro" }))),
         ("insert-nul", HERO, anchor(json!({ "textContent": "Hi\u{0}" }))),
-        ("insert-id-list", HERO, anchor(json!({ "id": ["hero"] }))),
+        ("insert-id-list", HERO, anchor(json!({ "id": ["hero"], "tagName": "", "textContent": "" }))),
         // The journal does not get to say that it is none.
-        ("says-live", HERO, with(element(json!({ "id": ["hero"] })), json!({ "restored": false }))),
+        ("says-live", HERO, with(element(json!({ "id": ["hero"], "tagName": "", "textContent": "" })), json!({ "restored": false }))),
     ];
     for (name, page, event) in &cases {
         let mut p = Project::monorepo(&format!("command-{name}"));
@@ -445,8 +446,10 @@ fn the_command_for_a_restored_event_stays_in_the_project() {
         assert_ne!(std::fs::read_to_string(&outside).unwrap(), *page, "control {name}: {command}");
     }
 
-    // The controls: the plain events are refused by the preflight, and are not given a command.
-    for (name, event) in [("plain", generate()), ("plain-insert", insert())] {
+    // The controls: the plain events are refused by the preflight, and are not given a command. So are those with a list for an id
+    // and a tag and a text: the preflight looks for these.
+    let listed = [("listed", element(json!({ "id": ["hero"] }))), ("listed-insert", anchor(json!({ "id": ["hero"] })))];
+    for (name, event) in [("plain", generate()), ("plain-insert", insert())].into_iter().chain(listed) {
         let mut p = Project::monorepo(&format!("command-{name}"));
         put(&p.tmp.join("elsewhere/page.html"), HERO);
         std::os::unix::fs::symlink("../elsewhere", p.app("src")).unwrap();

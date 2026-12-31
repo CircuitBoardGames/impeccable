@@ -675,10 +675,10 @@ mod tests {
     #[test]
     fn a_locator_cannot_leave_its_quotes() {
         let mut event = generate_event(None);
-        event["element"] = json!({ "tagName": "--target=../x", "id": "a\"b$(c)`d`\\e", "classes": ["p"] });
+        event["element"] = json!({ "tagName": "--target=../x", "id": "a\"b$(c)`d`\\e", "classes": ["p"], "textContent": "--file=x\" $(t)" });
         let text = generate_instructions(&event, "impeccable");
         assert!(
-            text.contains(r#"--element-id="a\"b\$(c)\`d\`\\e" --classes="p" --tag="--target=../x" --text="#),
+            text.contains(r#"--element-id="a\"b\$(c)\`d\`\\e" --classes="p" --tag="--target=../x" --text="--file=x\" \$(t)""#),
             "{text}"
         );
     }

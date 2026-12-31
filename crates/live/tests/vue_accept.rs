@@ -851,6 +851,10 @@ fn review_vue_discard_rejects_session_alias_without_deleting_data() {
     fs::rename(&session, &target).unwrap();
     fs::write(target.join("user.txt"), "unrelated data").unwrap();
     link_directory(&target, &session);
+    // An accept takes nothing from there either, and says that it failed.
+    let (_, accepted) = fixture.accept("1");
+    assert_eq!(accepted["mode"], "error", "{accepted}");
+    assert_eq!(fixture.source(), SOURCE);
     let result = discard(&fixture);
     assert_eq!(
         fs::read_to_string(target.join("user.txt")).unwrap(),

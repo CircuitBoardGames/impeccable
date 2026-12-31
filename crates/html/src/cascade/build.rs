@@ -2109,7 +2109,7 @@ mod linked_stylesheet_tests {
         collect_static_css_text_below(&StaticDocument::parse(&twice), &d, Some(d.home()), None, None, "page.html", Some(&warn), None);
         assert_eq!(warned.get(), 1, "once for each file");
         // Each is shallow, but none closes what it opens.
-        let (css, warnings) = read(&vec!["@media x{".to_string(); MAX_NESTING + 1]);
+        let (css, warnings) = read(&vec!["@media screen{".to_string(); MAX_NESTING + 1]);
         assert_eq!(css, "");
         assert!(warnings.len() == 1 && warnings[0].contains("taken together"), "{warnings:?}");
     }

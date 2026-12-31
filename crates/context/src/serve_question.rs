@@ -2667,7 +2667,7 @@ mod tests {
         let mut st = ServerState::new("/nowhere".into(), "/nowhere/.impeccable/questions".into(), Some("pk".into()), 600000.0);
         st.load_round(&json!({ "options": [{ "id": "a" }], "reroll": true, "followup": true }).to_string()).unwrap();
         assert!(st.page(false).contains("const FOLLOWUP = true;") && !st.page(false).contains("awaitNextRound('', "));
-        st.awaiting_next_since = now_ms() - 700000.0;
+        (st.awaiting_next, st.awaiting_next_since) = (true, now_ms() - 700000.0);
         let late = st.page(true);
         assert!(late.contains("awaitNextRound('', 0);") && !late.contains("\n  beat();"), "past the deadline the page stalls silent");
     }

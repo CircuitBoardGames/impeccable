@@ -873,7 +873,8 @@ mod tests {
         assert_eq!(handle.join().unwrap().len(), 1);
         let text = |b: &std::cell::RefCell<Vec<u8>>| String::from_utf8(b.borrow().clone()).unwrap();
         let (out, err) = (text(&captured.stdout), text(&captured.stderr));
-        assert!(out.ends_with("; prompt embedded, no sidecar\n") && err.contains("not its sidecar comp.png.json"), "{out} {err}");
+        let image = out.lines().next().unwrap_or_default(); // the line on the image tools is after it
+        assert!(image.ends_with("; prompt embedded, no sidecar") && err.contains("not its sidecar comp.png.json"), "{out} {err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -935,14 +935,17 @@ mod tests {
         for json_mode in [true, false] {
             let root = std::env::temp_dir().join(format!("impeccable-poll-saved-{}-{json_mode}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            let sessions = root.join(".impeccable/live/sessions");
-            std::fs::create_dir_all(&sessions).unwrap();
+            std::fs::create_dir_all(&root).unwrap();
+            let home = root.with_extension("home");
+            let env: Env = [("HOME".to_string(), home.to_string_lossy().into_owned())].into();
             std::fs::write(root.join("index.html"), format!(
                 "<!-- impeccable-variants-start {id} -->\n<div data-impeccable-variants=\"{id}\" data-impeccable-variant-count=\"2\" style=\"display: contents\">\n<div data-impeccable-variant=\"original\"><h1>Old</h1></div>\n<div data-impeccable-variant=\"1\"><h1>New</h1></div>\n</div>\n<!-- impeccable-variants-end {id} -->\n"
             )).unwrap();
-            std::fs::write(sessions.join(format!("{id}.jsonl")), format!("{}\n", json!({"seq": 1, "id": id, "type": "generate", "ts": "2026-11-16T10:00:00.000Z",
-                "event": {"id": id, "type": "generate", "pageUrl": "http://localhost:5173/pricing", "count": 2}}))).unwrap();
-            let (mut io, captured) = Io::captured("", root.clone(), Default::default());
+            // Written as the server does: a journal that this machine did not sign is not read (impeccable#95).
+            crate::session::create_live_session_store(&root.to_string_lossy(), &env, Some(id))
+                .append_event(&json!({"id": id, "type": "generate", "pageUrl": "http://localhost:5173/pricing", "count": 2}))
+                .unwrap();
+            let (mut io, captured) = Io::captured("", root.clone(), env);
             let printed_before = std::cell::Cell::new(None);
             let mut record = |io: &mut Io, _: crate::Accepted| {
                 let _ = std::io::Write::flush(&mut io.stdout);
@@ -958,6 +961,7 @@ mod tests {
             assert_eq!(printed_before.get(), Some(!json_mode));
             assert_eq!(out.get("savedTo"), json_mode.then(|| json!("https://app.impeccable.style/critiques")).as_ref(), "{out}");
             std::fs::remove_dir_all(&root).unwrap();
+            let _ = std::fs::remove_dir_all(&home);
         }
     }
 

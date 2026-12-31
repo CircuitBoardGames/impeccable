@@ -678,10 +678,15 @@ mod tests {
             let f = Self(root);
             f.write("index.html", "<html><body>Hello</body></html>");
             // Reuse a record for this test process; no server is spawned or needed.
-            f.write(".impeccable/live/server.json", &json!({
-                "pid": std::process::id(), "port": 19876, "token": "fixture"
-            }).to_string());
+            // As the server writes it: a record that is not this machine's is not used (impeccable#113).
+            let record = json!({ "pid": std::process::id(), "port": 19876, "token": "fixture" });
+            crate::paths::write_live_server_info(&f.0.to_string_lossy(), &Self::env(), &record);
             f
+        }
+        /// The key that signs the record is in the home folder: not in that of who runs the tests.
+        fn env() -> crate::util::Env {
+            let home = std::env::temp_dir().join(format!("impeccable-auto-config-home-{}", std::process::id()));
+            [("HOME".to_string(), home.to_string_lossy().into_owned())].into()
         }
         fn write(&self, path: &str, text: &str) {
             let p = self.0.join(path);
@@ -689,7 +694,7 @@ mod tests {
             std::fs::write(p, text).unwrap();
         }
         fn run(&self, verb: &str, args: &[&str], override_path: Option<&str>) -> (String, Value) {
-            let mut env = crate::util::Env::new();
+            let mut env = Self::env();
             env.insert("IMPECCABLE_DEV_URL_CANDIDATES".into(), "http://127.0.0.1:1".into());
             if let Some(p) = override_path {
                 env.insert("IMPECCABLE_LIVE_CONFIG".into(), p.into());
