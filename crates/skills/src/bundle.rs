@@ -9,6 +9,7 @@
 use std::io::Read;
 
 use impeccable_common::Io;
+use impeccable_context::links::is_led_out;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -948,7 +949,12 @@ pub fn copy_provider_agents(sys: &Sys, bundle_dir: &str, root: &str, providers: 
         };
         util::mkdir_p(&dest_dir)?;
         for name in &agent_files {
-            util::write_bytes(&jsp::join(&[&dest_dir, name]), &util::read_bytes(&jsp::join(&[&src_dir, name]))?)?;
+            let dest = jsp::join(&[&dest_dir, name]);
+            // The file is the engine's own, so a link that a checkout holds in its place gives way to it (impeccable#192).
+            if util::is_symlink(&dest) && is_led_out(&dest, root, &sys.env) {
+                util::rm_rf(&dest);
+            }
+            util::write_bytes(&dest, &util::read_bytes(&jsp::join(&[&src_dir, name]))?)?;
         }
         let user_dir = (artifact.user_dir)(&sys.home);
         let shadowed: Vec<String> = if artifact.user_shadows_project && scope != Some(Scope::User) {

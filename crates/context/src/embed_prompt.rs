@@ -165,7 +165,13 @@ fn prompt_of(image_path: &str) -> Option<String> {
     read_prompt(image_path, &b)
 }
 
-fn walk(p: &str, is_root: bool, rasters: &mut Vec<String>) -> Result<(), String> {
+/// What a link of the project leads out of it, below a target or in the place of a sidecar, goes to `left` and is not read
+/// (impeccable#192).
+fn walk(p: &str, is_root: bool, leads_out: &dyn Fn(&str) -> bool, left: &mut Vec<String>, rasters: &mut Vec<String>) -> Result<(), String> {
+    if !is_root && leads_out(p) {
+        left.push(p.to_string());
+        return Ok(());
+    }
     let md = std::fs::metadata(p).map_err(|e| e.to_string())?;
     if md.is_dir() {
         let trimmed = p.trim_end_matches('/');
@@ -175,10 +181,16 @@ fn walk(p: &str, is_root: bool, rasters: &mut Vec<String>) -> Result<(), String>
         }
         let Some(entries) = read_dir_names(p) else { return Ok(()) };
         for e in entries {
-            walk(&format!("{}/{}", trimmed, e), false, rasters)?;
+            walk(&format!("{}/{}", trimmed, e), false, leads_out, left, rasters)?;
         }
     } else if is_raster(p) {
-        rasters.push(p.to_string());
+        let sidecar = format!("{p}.json");
+        if !leads_out(&sidecar) {
+            rasters.push(p.to_string());
+        } else if is_root {
+            // Below a folder it is an entry too, and is named there.
+            left.push(sidecar);
+        }
     }
     Ok(())
 }
@@ -211,12 +223,20 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 io.err(&format!("embed-prompt: no such path {}\n", t));
                 return 1;
             }
+            if crate::links::leads_out(io, &abs(t)) {
+                io.err(&format!("embed-prompt: {}", crate::links::leads_out_message("--scan", t)));
+                return 1;
+            }
             // JS walks with the path as given (relative to cwd); output uses that spelling.
             let saved = std::env::current_dir().ok();
             let _ = std::env::set_current_dir(&cwd);
-            let r = walk(t, true, &mut rasters);
+            let mut left = Vec::new();
+            let r = walk(t, true, &|p| crate::links::leads_out(io, &abs(p)), &mut left, &mut rasters);
             if let Some(s) = saved {
                 let _ = std::env::set_current_dir(s);
+            }
+            for p in left {
+                io.err(&format!("embed-prompt: not scanned, a link that leads out of the project: {p}\n"));
             }
             if let Err(e) = r {
                 io.err(&format!("Error: {}\n", e));
@@ -252,6 +272,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     let sidecar_abs = format!("{}.json", file_abs);
 
     if read_mode {
+        if let Some(link) = [(&file, &file_abs), (&sidecar, &sidecar_abs)].into_iter().find(|(_, p)| crate::links::leads_out(io, p)) {
+            io.err(&format!("embed-prompt: {}", crate::links::leads_out_message("--read", link.0)));
+            return 1;
+        }
         let prompt = read_prompt(&file_abs, &buf);
         match prompt {
             None => {

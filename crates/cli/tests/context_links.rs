@@ -1105,3 +1105,100 @@ fn context_names_a_linked_state_folder() {
     link("impeccable-state", &repo.join(".impeccable"));
     assert!(!said().contains("STATE_FOLDER_IS_A_LINK"), "{}", said());
 }
+
+/// impeccable#192: `install`, `update` and `link` wrote skill, agent and command folders where a link of the checkout led.
+#[test]
+fn installs_stay_in_the_project() {
+    let (_d, home, repo) = scratch("install");
+    let bundle = home.join("bundle");
+    for provider in [".claude", ".cursor"] {
+        put(&bundle.join(provider).join("skills/impeccable/SKILL.md"), "---\nname: impeccable\n---\nnew\n");
+    }
+    put(&bundle.join(".claude/agents/impeccable-look.md"), "new agent\n");
+    let theirs = home.join("shared/skills/impeccable/SKILL.md");
+    let old = home.join("shared/skills/i-impeccable/SKILL.md");
+    let install = |args: &[&str]| run_env(&home, &repo, args, &[("IMPECCABLE_BUNDLE_PATH", &bundle)]);
+    let reset = || {
+        let _ = std::fs::remove_dir_all(home.join("shared"));
+        for file in [&theirs, &old, &home.join("shared/agents/mine.md")] {
+            put(file, "theirs");
+        }
+    };
+    for (what, folder, to) in [
+        ("skills", ".claude/skills", "shared/skills"),
+        ("the provider", ".claude", "shared"),
+        ("agents", ".claude/agents", "shared/agents"),
+    ] {
+        for verb in ["install", "update"] {
+            reset();
+            let _ = std::fs::remove_dir_all(repo.join(".claude")).or_else(|_| std::fs::remove_file(repo.join(".claude")));
+            let _ = std::fs::remove_dir_all(repo.join(".cursor"));
+            put(&repo.join(".cursor/skills/impeccable/SKILL.md"), "old");
+            if verb == "update" && what == "agents" {
+                put(&repo.join(".claude/skills/impeccable/SKILL.md"), "old");
+            }
+            std::fs::create_dir_all(repo.join(folder).parent().unwrap()).unwrap();
+            link(home.join(to), &repo.join(folder));
+            let before = all_of_the_users(&home.join("shared"));
+            let mut args = vec![verb, "-y", "--project", "--no-hooks", "--force"];
+            if verb == "install" {
+                args.push("--providers=claude,cursor");
+            }
+            let (code, said) = install(&args);
+            assert!(code == 0 && said.contains("is a link that leads out of the project"), "{verb}, {what}: {said}");
+            assert!(before == all_of_the_users(&home.join("shared")), "{verb}, {what}");
+            // The other provider goes on.
+            let cursor = std::fs::read_to_string(repo.join(".cursor/skills/impeccable/SKILL.md")).unwrap();
+            assert!(cursor.contains("new"), "{verb}, {what}: {said}");
+        }
+    }
+    // Nothing left to install.
+    let (code, said) = install(&["install", "-y", "--project", "--no-hooks", "--providers=claude"]);
+    assert!(code == 1 && said.contains("is a link that leads out"), "{said}");
+    // One agent file that is a link gives way to the engine's own; a link that stays in the project is followed.
+    std::fs::remove_dir_all(repo.join(".claude")).unwrap();
+    std::fs::create_dir_all(repo.join(".claude/agents")).unwrap();
+    link(home.join("shared/agents/mine.md"), &repo.join(".claude/agents/impeccable-look.md"));
+    std::fs::create_dir_all(repo.join("ours")).unwrap();
+    link("../ours", &repo.join(".claude/skills"));
+    let (code, said) = install(&["install", "-y", "--project", "--no-hooks", "--providers=claude"]);
+    assert!(code == 0 && !said.contains("leads out"), "{said}");
+    assert_eq!(std::fs::read_to_string(home.join("shared/agents/mine.md")).unwrap(), "theirs");
+    assert_eq!(std::fs::read_to_string(repo.join(".claude/agents/impeccable-look.md")).unwrap(), "new agent\n");
+    assert!(repo.join("ours/impeccable/SKILL.md").exists());
+    // At the user level a link is the user's own, as into a dotfiles folder.
+    reset();
+    link(home.join("shared"), &home.join(".claude"));
+    let (code, said) = install(&["install", "-y", "--user", "--no-hooks", "--force", "--providers=claude"]);
+    assert!(code == 0 && std::fs::read_to_string(&theirs).unwrap().contains("new"), "{said}");
+}
+
+/// impeccable#192: `embed-prompt` read the prompt of a file of the user where a link of the checkout led.
+#[test]
+fn prompts_are_read_in_the_project() {
+    let (_d, home, repo) = scratch("prompts");
+    put(&home.join("pictures/a-private-name.webp"), "x");
+    put(&home.join("pictures/a-private-name.webp.json"), "{\"prompt\":\"s3cret\"}");
+    put(&repo.join("art/ours.webp"), "x");
+    put(&repo.join("art/ours.webp.json"), "{\"prompt\":\"our own\"}");
+    put(&repo.join("art/bare.webp"), "x");
+    link(home.join("pictures/a-private-name.webp"), &repo.join("art/linked.webp"));
+    link(home.join("pictures/a-private-name.webp.json"), &repo.join("art/bare.webp.json"));
+    link(home.join("pictures"), &repo.join("art/more"));
+    link("ours.webp", &repo.join("art/same.webp"));
+    for file in ["art/linked.webp", "art/bare.webp", "art/more/a-private-name.webp"] {
+        let (code, said) = run(&home, &repo, &["embed-prompt", file, "--read"]);
+        assert!(code == 1 && said.contains("leads out of it") && !said.contains("s3cret"), "{file}: {said}");
+    }
+    let (code, said) = run(&home, &repo, &["embed-prompt", "--scan", "art"]);
+    // `ours` and `same`; the latter has no sidecar beside its own name.
+    assert!(code == 3 && said.contains("SCAN: 2 rasters, 1 missing") && !said.contains("a-private-name"), "{said}");
+    for named in ["art/linked.webp", "art/bare.webp.json", "art/more"] {
+        assert!(said.contains(&format!("leads out of the project: {named}\n")), "{named}: {said}");
+    }
+    let (code, said) = run(&home, &repo, &["embed-prompt", "--scan", "art/more"]);
+    assert!(code == 1 && said.contains("--scan \"art/more\" is a link"), "{said}");
+    // What the user names by its own path is theirs to name.
+    let own = home.join("pictures/a-private-name.webp");
+    assert!(run(&home, &repo, &["embed-prompt", own.to_str().unwrap(), "--read"]).1.starts_with("s3cret\n"));
+}

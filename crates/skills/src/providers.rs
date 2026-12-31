@@ -4,6 +4,7 @@
 //! `findLinkedProviders` / `resolveUpdateTarget` / `getSkillsVersion`.
 
 use crate::util::{self, jsp, Env};
+use impeccable_context::links::is_led_out;
 
 pub const API_BASE: &str = "https://impeccable.style";
 
@@ -197,6 +198,15 @@ impl Sys {
             .collect()
     }
 
+    /// The first folder that an install of `provider` below `root` writes to by a name of its own and that a link of the
+    /// checkout leads out of the project (impeccable#192). None in the home, where a link is the user's own.
+    pub fn folder_led_out(&self, root: &str, provider: &str) -> Option<String> {
+        ["skills", "agents", "commands"]
+            .iter()
+            .map(|folder| jsp::join(&[root, provider, folder]))
+            .find(|dir| is_led_out(dir, root, &self.env))
+    }
+
     /// JS: findProjectRoot()
     pub fn find_project_root(&self) -> String {
         let mut dir = self.cwd.clone();
@@ -251,6 +261,9 @@ impl Sys {
         let mut migrated = 0;
         for d in PROVIDER_DIRS {
             for skills_dir in self.existing_skills_dirs(root, d, scope) {
+                if is_led_out(&skills_dir, root, &self.env) {
+                    continue;
+                }
                 let Some(entries) = util::read_dir_names(&skills_dir) else { continue };
                 for name in entries {
                     if name == "impeccable" || name == "teach-impeccable" {
