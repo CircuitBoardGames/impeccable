@@ -272,6 +272,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         let prompt = match arg_of("--prompt") {
             Some(p) => Some(p),
             None => match arg_of("--prompt-file") {
+                Some(pf) if !pf.is_empty() && crate::links::leads_out(io, &abs(&pf)) => {
+                    io.err(&format!("embed-prompt: {}", crate::links::leads_out_message("--prompt-file", &pf)));
+                    return 1;
+                }
                 Some(pf) if !pf.is_empty() => match std::fs::read(abs(&pf)) {
                     Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
                     Err(e) => {

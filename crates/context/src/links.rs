@@ -228,6 +228,16 @@ pub fn steered(io: &Io, out: &str) -> Option<String> {
     Some(format!("refused, and nothing written there: {} is a link, lies behind one that leads out of the project, or climbs out of a folder that is not there. Do not write there yourself; name another output, or tell the user which link it is", quoted(out)))
 }
 
+/// Whether `file`, which an argument names to be sent or kept elsewhere, is a link of a project that leads out of it, or lies behind
+/// one. What it leads to is the user's, and nobody named it.
+pub fn leads_out(io: &Io, file: &str) -> bool {
+    matches!(follow(Path::new(file), &io.cwd, io.home().as_deref()), Way::LeadsOut { .. })
+}
+
+pub fn leads_out_message(argument: &str, file: &str) -> String {
+    format!("refused: {argument} {} is a link of the project that leads out of it, or lies behind one; it was not read. Tell the user which one it is; if they want that file, name it by its own path.\n", quoted(file))
+}
+
 /// `steered` for an image and the sidecar with its prompt.
 pub fn steered_image(io: &Io, image: &str) -> Option<String> {
     steered(io, image).or_else(|| steered(io, &format!("{image}.json")))

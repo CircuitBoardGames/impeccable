@@ -2,7 +2,7 @@
 
 use crate::jsp;
 use crate::util::{iso_now, json_pretty, node_read_error, utf16_len, Env};
-use impeccable_common::{scan_path::{follow, Way}, Io};
+use impeccable_common::Io;
 use serde_json::{Map, Value};
 use std::io::Write;
 
@@ -341,6 +341,10 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
     let env: Env = io.env.clone();
     let abs = |p: &str| jsp::resolve(&cwd, &[p]);
     let read_prompt_file = |io: &mut Io, pf: &str| -> Result<String, i32> {
+        if crate::links::leads_out(io, &abs(pf)) {
+            io.err(&format!("generate-image: {}", crate::links::leads_out_message("--prompt-file", pf)));
+            return Err(1);
+        }
         match std::fs::read(abs(pf)) {
             Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
             Err(e) => {
@@ -416,9 +420,8 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
         io.err(&format!("generate-image: {why}\n"));
         return 1;
     }
-    let home = io.home();
-    if let Some(link) = refs.iter().find(|r| !is_url(r) && matches!(follow(std::path::Path::new(&abs(r)), &io.cwd, home.as_deref()), Way::LeadsOut { .. })) {
-        io.err(&format!("generate-image: refused: --ref {} is a link of the project that leads out of it, or lies behind one, and would send that file to the image API; nothing was generated. Tell the user which one it is; if they want that file, name it by its own path.\n", crate::links::quoted(link)));
+    if let Some(link) = refs.iter().find(|r| !is_url(r) && crate::links::leads_out(io, &abs(r))) {
+        io.err(&format!("generate-image: {}", crate::links::leads_out_message("--ref", link)));
         return 1;
     }
     let agent = crate::http::agent_builder().build();
@@ -456,12 +459,10 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
                         return 1;
                     }
                 };
-                let ty = if r.ends_with(".png") {
-                    "image/png"
-                } else if r.ends_with(".webp") {
-                    "image/webp"
-                } else {
-                    "image/jpeg"
+                // By its bytes, as for a URL: `look.png -> ../.env` stays in the project and is no picture.
+                let Some(ty) = sniffed_type(&bytes) else {
+                    io.err(&format!("generate-image: --ref {r} is not a png, webp, or jpeg image; nothing was generated.\n"));
+                    return 1;
                 };
                 (bytes, ty, r.rsplit('/').next().unwrap_or(r).to_string())
             };

@@ -962,6 +962,16 @@ fn no_image_is_written_or_sent_through_a_link() {
     let key: &[(&str, &Path)] = &[("OPENAI_API_KEY", Path::new("k")), ("HTTPS_PROXY", Path::new("http://127.0.0.1:9"))];
     let (code, said) = run_env(&home, &repo, &["generate-image", "--prompt", "p", "--out", "new.png", "--ref", "comps/real.png", "--ref", "comps/linked.png"], key);
     assert!(code == 1 && said.contains("--ref \"comps/linked.png\" is a link"), "{said}");
+    // Nor what is no picture, or a prompt that is a file of the user.
+    put(&repo.join(".env"), "KEY=1");
+    link("../.env", &repo.join("comps/look.png"));
+    link(home.join("notes.md"), &repo.join("brief.txt"));
+    let (code, said) = run_env(&home, &repo, &["generate-image", "--prompt", "p", "--out", "new.png", "--ref", "comps/look.png"], key);
+    assert!(code == 1 && said.contains("--ref comps/look.png is not a png"), "{said}");
+    let (code, said) = run_env(&home, &repo, &["generate-image", "--prompt-file", "brief.txt", "--out", "new.png"], key);
+    assert!(code == 1 && said.contains("--prompt-file \"brief.txt\" is a link"), "{said}");
+    let (code, said) = run(&home, &repo, &["embed-prompt", "comps/real.png", "--prompt-file", "brief.txt"]);
+    assert!(code == 1 && said.contains("--prompt-file \"brief.txt\" is a link"), "{said}");
     assert!(before == all_of_the_users(&home) && !repo.join("comps/new.png").exists());
     assert_eq!(std::fs::read(home.join("theirs.png")).unwrap(), png);
     // The control, and a file of the user that no link leads to.

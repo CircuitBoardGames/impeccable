@@ -1485,7 +1485,12 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         }
         take_roll(&qdir, roll.as_deref(), &next_round);
         let delivered = next_file(&qdir, &key);
-        let _ = std::fs::copy(jsp::resolve(&invoked_cwd, &[&pp]), &delivered);
+        // Whole or not at all: the server takes the file as soon as it is there.
+        let round = std::fs::read(jsp::resolve(&invoked_cwd, &[&pp]));
+        if let Err(e) = round.and_then(|round| impeccable_common::fsx::write_atomic(&delivered, &round)) {
+            io.err(&format!("serve-question: could not deliver the round ({e}); the page still waits. Make .impeccable/questions/ writable and rerun --update on the same key.\n"));
+            return 1;
+        }
         touch_now(&delivered);
         io.out("next round delivered; the page reloads itself\n");
         if comps_expected(&next_round, &cwd, Some(&hand)) {
@@ -1850,7 +1855,11 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
                 request.respond(&ok_resp());
                 continue;
             }
-            // /answer
+            // /answer. A tab that still shows an older hand: its card ids can be those of the hand that is here now.
+            if query_param(&query, "round").is_some_and(|r| r != st.round.to_string()) {
+                request.respond(&Response::new(409));
+                continue;
+            }
             let parsed = serde_json::from_str::<Value>(&body).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
             let option_id = parsed.get("optionId").cloned().unwrap_or(Value::Null);
             let chosen = st.options.iter().find(|o| o.get("id") == Some(&option_id) && !option_id.is_null()).cloned();
@@ -2310,8 +2319,9 @@ impl ServerState {
 
     /// JS: page(waiting)
     fn page(&self, waiting: bool) -> String {
-        // A page that waits for a round already delivered, with no answer before it, has the whole grace.
-        let wait_budget_ms = if waiting && self.awaiting_next { (self.awaiting_next_since + self.idle_grace_ms - now_ms()).max(0.0) } else { self.idle_grace_ms };
+        // A page that waits for a round already delivered has the whole grace.
+        let is_here = || self.next_file().is_some_and(|p| exists(&p));
+        let wait_budget_ms = if waiting && self.awaiting_next && !is_here() { (self.awaiting_next_since + self.idle_grace_ms - now_ms()).max(0.0) } else { self.idle_grace_ms };
         let flip_chip = |label: &str| format!("<button type=\"button\" class=\"chip flip\" aria-label=\"Flip the card\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M12 4a8 8 0 1 1-8 8\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"/><path d=\"M4 5.5V12h6.5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg><span>{}</span></button>", label);
         let expand_chip = "<button type=\"button\" class=\"chip expand\" aria-label=\"Expand the image\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M4 9V4h5M20 15v5h-5M20 9V4h-5M4 15v5h5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg></button>";
         let fact = |label: &str, value: Option<&Value>, cls: &str| -> String {

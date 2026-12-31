@@ -195,6 +195,14 @@ fn only_a_keyed_post_takes_the_delivered_round() {
         let second = get("/");
         assert!(second.contains("Second hand") && second.contains("/next-status?round=2") && !second.contains("awaitNextRound(false, "));
         assert!(get("/next-status?round=2").contains(r#"{"ready":false}"#));
+
+        // A tab that still shows the first hand: `a` is a card of this hand too, and another one.
+        assert!(second.contains("'round=2'") && second.contains("res.status === 409"));
+        let pick = |round: u8| raw_request(port, "POST", &format!("/answer?key=k&round={round}"), &[("Content-Type", "application/json")], Some(r#"{"optionId":"a"}"#)).0;
+        assert_eq!(pick(1), 409);
+        assert!(!questions.join("k.answer.json").exists());
+        assert_eq!(pick(2), 200);
+        assert!(questions.join("k.answer.json").exists());
     });
     let _ = child.kill();
     let _ = child.wait();
