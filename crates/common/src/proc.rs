@@ -5,7 +5,7 @@
 //! Unix uses libc; Windows declares the handful of kernel32 entry points it
 //! needs directly so no windows-sys dependency is pulled into every crate.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 
 /// `process.kill(pid, 0)`: `Ok(())` when the process exists and can be
@@ -223,6 +223,28 @@ pub fn node_exe() -> &'static str {
     } else {
         "node"
     }
+}
+
+/// `node` with its permission model on, for a module that is loaded from the user's project: what it runs can read files, and
+/// cannot write one or start a process, a worker or an addon (impeccable#162). `None` where `node` is missing or has no such
+/// model (before 20). The flag has two names, so `node` is asked, in `dir`, where a version manager may pick another one.
+/// It leaves the network open.
+pub fn node_that_only_reads(dir: Option<&str>) -> Option<Command> {
+    let with = |flag: &str| {
+        let mut c = Command::new(node_exe());
+        c.args([flag, "--allow-fs-read=*", "--no-warnings"]);
+        if let Some(dir) = dir {
+            c.current_dir(dir);
+        }
+        c
+    };
+    let probe = "process.exit(['fs.write', 'child'].some((p) => process.permission?.has(p) !== false) ? 1 : 0)";
+    let flag = ["--permission", "--experimental-permission"].into_iter().find(|flag| {
+        let mut c = with(flag);
+        c.args(["-e", probe]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.status().is_ok_and(|s| s.success())
+    })?;
+    Some(with(flag))
 }
 
 /// `spawnSync(script, { shell: true })`: `/bin/sh -c <script>` on unix,

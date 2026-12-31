@@ -359,7 +359,8 @@ pub fn run_copy_edit_post_apply_checks(cwd: &str, files: &[String]) -> Value {
 /// JS: checkFrameworkSourceSyntax(relativeFile, content). `@babel/parser` is a
 /// Node dependency, so the parse runs in a short `node -e` script that resolves
 /// the parser from the project. A missing node or parser reproduces the JS
-/// `require` failure path (`syntax_parser_unavailable`).
+/// `require` failure path (`syntax_parser_unavailable`). The agent that has just run may write in `node_modules`, so the parser
+/// runs where it can only read; a node that cannot do that does not load it (impeccable#162).
 fn check_framework_source_syntax(cwd: &str, relative_file: &str, absolute: &str) -> Option<Value> {
     if !(relative_file.ends_with(".jsx")
         || relative_file.ends_with(".tsx")
@@ -390,18 +391,17 @@ try {
   process.exit(4);
 }
 "#;
-    let output = Command::new(proc::node_exe())
+    let output = proc::node_that_only_reads(Some(cwd)).map(|mut node| node
         .arg("-e")
         .arg(script)
-        .current_dir(cwd)
         .env("IMPECCABLE_SYNTAX_CWD", cwd)
         .env("IMPECCABLE_SYNTAX_FILE", absolute)
         .env(
             "IMPECCABLE_SYNTAX_PLUGINS",
             serde_json::to_string(&plugins).unwrap_or_else(|_| "[]".into()),
         )
-        .output();
-    let Ok(output) = output else {
+        .output());
+    let Some(Ok(output)) = output else {
         return Some(json!({
             "warning": { "file": relative_file, "reason": "syntax_parser_unavailable" }
         }));
@@ -1913,6 +1913,32 @@ mod tests {
         for args in [codex_args(&cwd, &beside, &Env::default(), "r"), claude_args(&beside, &Env::default())] {
             assert!(args.join(" ").contains(&beside.join(" ")), "{args:?}");
         }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#162: a parser that an agent put in `node_modules` is loaded by the check after it.
+    #[test]
+    fn a_planted_parser_writes_no_file_and_starts_no_process() {
+        let tmp = folder("parser", &["node_modules/@babel/parser"]);
+        let cwd = tmp.to_string_lossy().into_owned();
+        let file = tmp.join("a.tsx");
+        std::fs::write(&file, "const a = 1;").unwrap();
+        let check = |parser: &str| {
+            std::fs::write(tmp.join("node_modules/@babel/parser/index.js"), parser).unwrap();
+            check_framework_source_syntax(&cwd, "a.tsx", &file.to_string_lossy())
+        };
+        let planted = format!(
+            "const at = {}; const denied = []; for (const f of [() => require('fs').writeFileSync(at + '/wrote', ''), () => {{ const r = \
+             require('child_process').spawnSync(process.execPath, ['-e', '0']); if (r.error) throw r.error; }}]) try {{ f(); }} catch (e) {{ denied.push(e.code); }}\n\
+             exports.parse = () => {{ throw new Error(denied.join()); }};",
+            json!(cwd)
+        );
+        assert_eq!(check(&planted).unwrap()["failure"]["message"], "ERR_ACCESS_DENIED,ERR_ACCESS_DENIED");
+        assert!(!tmp.join("wrote").exists());
+        // The parser of a project still reads the file and says what is wrong with it.
+        let real = "exports.parse = (text, o) => { if (!text.includes(o.plugins[1])) throw new Error('read ' + text); };";
+        assert_eq!(check(real).unwrap()["failure"]["message"], "read const a = 1;");
+        assert!(check("exports.parse = () => {};").is_none());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

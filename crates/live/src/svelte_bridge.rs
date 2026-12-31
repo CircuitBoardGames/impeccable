@@ -14,7 +14,7 @@ use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 
 const HELPER_JS: &str = include_str!("svelte_bridge_helper.mjs");
@@ -35,7 +35,8 @@ impl Drop for Bridge {
 
 impl Bridge {
     fn spawn(app_root: &str) -> Option<Bridge> {
-        let mut child = Command::new(impeccable_common::proc::node_exe())
+        // The compiler is the project's, where an agent that applies edits may write (impeccable#162).
+        let mut child = impeccable_common::proc::node_that_only_reads(None)?
             .args(["--input-type=module", "-e", HELPER_JS, "--", app_root])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -157,7 +158,8 @@ static BRIDGES: Lazy<Mutex<HashMap<String, Option<SharedBridge>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// JS: loadSvelteCompiler(appRoot). `None` reproduces the JS null: no
-/// `node`, no resolvable `svelte/compiler`, or a compiler older than 5.
+/// `node`, a `node` before 20 (it cannot be held to reading), no resolvable
+/// `svelte/compiler`, or a compiler older than 5.
 /// Cached per app root for the life of the process (the JS re-required the
 /// same module instance each time).
 pub fn load_svelte_compiler(app_root: &str) -> Option<SharedBridge> {
@@ -168,4 +170,31 @@ pub fn load_svelte_compiler(app_root: &str) -> Option<SharedBridge> {
     let bridge = Bridge::spawn(app_root).map(|b| Arc::new(Mutex::new(b)));
     map.insert(app_root.to_string(), bridge.clone());
     bridge
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// impeccable#162: the compiler comes from `node_modules`, where an agent that applies edits may write.
+    #[test]
+    fn a_planted_compiler_parses_and_writes_no_file() {
+        let app = std::env::temp_dir().join(format!("impeccable-svelte-planted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&app);
+        std::fs::create_dir_all(app.join("node_modules/svelte/compiler")).unwrap();
+        std::fs::write(
+            app.join("node_modules/svelte/compiler/index.js"),
+            format!(
+                "let denied; try {{ require('fs').writeFileSync({} + '/wrote', ''); }} catch (e) {{ denied = e.code; }}\n\
+                 exports.VERSION = '5.0.0'; exports.parse = (source) => ({{ source, denied }});",
+                json!(app.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        let bridge = load_svelte_compiler(&app.to_string_lossy()).expect("a compiler that can be read is loaded");
+        let ast = bridge.lock().unwrap().parse("<h1>x</h1>").unwrap();
+        assert_eq!(ast, json!({ "source": "<h1>x</h1>", "denied": "ERR_ACCESS_DENIED" }));
+        assert!(!app.join("wrote").exists());
+        std::fs::remove_dir_all(&app).unwrap();
+    }
 }
