@@ -134,16 +134,12 @@ fn image_type(b: &[u8]) -> Option<ImageType> {
 }
 
 /// JS: embed-prompt.mjs#readPrompt(imagePath, buffer) (fix #641).
-fn read_prompt(image_path: &str, b: &[u8]) -> Option<String> {
-    let mut prompt = match image_type(b) {
+fn embedded_prompt(b: &[u8]) -> Option<String> {
+    match image_type(b) {
         Some(ImageType::Png) => parse_png(b).1,
         Some(ImageType::Jpeg) => read_jpeg_com(b),
         None => None,
-    };
-    if prompt.is_none() {
-        prompt = sidecar_prompt(image_path);
     }
-    prompt
 }
 
 fn sidecar_prompt(image_path: &str) -> Option<String> {
@@ -160,16 +156,23 @@ fn sidecar_prompt(image_path: &str) -> Option<String> {
     }
 }
 
-fn prompt_of(image_path: &str) -> Option<String> {
-    let b = std::fs::read(image_path).ok()?;
-    read_prompt(image_path, &b)
+/// The prompt in the image, or that of its sidecar if no link leads that one out of the project (impeccable#192).
+fn prompt_of(io: &Io, image_path: &str, b: &[u8]) -> Option<String> {
+    embedded_prompt(b).or_else(|| {
+        let sidecar = format!("{image_path}.json");
+        (!crate::links::leads_out(io, &sidecar)).then(|| sidecar_prompt(image_path))?
+    })
 }
 
-/// What a link of the project leads out of it, below a target or in the place of a sidecar, goes to `left` and is not read
+/// A folder, an image or a sidecar below a target that a link of the project leads out of it goes to `left` and is not read
 /// (impeccable#192).
 fn walk(p: &str, is_root: bool, leads_out: &dyn Fn(&str) -> bool, left: &mut Vec<String>, rasters: &mut Vec<String>) -> Result<(), String> {
     if !is_root && leads_out(p) {
-        left.push(p.to_string());
+        let name = p.rsplit('/').next().unwrap_or("");
+        let is_folder = || std::path::Path::new(p).is_dir() && name != "node_modules" && !name.starts_with('.');
+        if is_raster(p) || p.strip_suffix(".json").is_some_and(is_raster) || is_folder() {
+            left.push(p.to_string());
+        }
         return Ok(());
     }
     let md = std::fs::metadata(p).map_err(|e| e.to_string())?;
@@ -184,13 +187,7 @@ fn walk(p: &str, is_root: bool, leads_out: &dyn Fn(&str) -> bool, left: &mut Vec
             walk(&format!("{}/{}", trimmed, e), false, leads_out, left, rasters)?;
         }
     } else if is_raster(p) {
-        let sidecar = format!("{p}.json");
-        if !leads_out(&sidecar) {
-            rasters.push(p.to_string());
-        } else if is_root {
-            // Below a folder it is an entry too, and is named there.
-            left.push(sidecar);
-        }
+        rasters.push(p.to_string());
     }
     Ok(())
 }
@@ -245,7 +242,8 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         }
         let mut missing = 0;
         for r in &rasters {
-            if prompt_of(&abs(r)).is_none() {
+            let image = abs(r);
+            if std::fs::read(&image).ok().and_then(|b| prompt_of(io, &image, &b)).is_none() {
                 io.out(&format!("MISSING: {}\n", r));
                 missing += 1;
             }
@@ -264,6 +262,10 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         return 1;
     };
     let file_abs = abs(&file);
+    if crate::links::leads_out(io, &file_abs) {
+        io.err(&format!("embed-prompt: {}", crate::links::leads_out_message("the image", &file)));
+        return 1;
+    }
     let buf = std::fs::read(&file_abs).unwrap_or_default();
     let ty = image_type(&buf);
     let png = ty == Some(ImageType::Png);
@@ -272,12 +274,11 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     let sidecar_abs = format!("{}.json", file_abs);
 
     if read_mode {
-        if let Some(link) = [(&file, &file_abs), (&sidecar, &sidecar_abs)].into_iter().find(|(_, p)| crate::links::leads_out(io, p)) {
-            io.err(&format!("embed-prompt: {}", crate::links::leads_out_message("--read", link.0)));
-            return 1;
-        }
-        let prompt = read_prompt(&file_abs, &buf);
-        match prompt {
+        match prompt_of(io, &file_abs, &buf) {
+            None if crate::links::leads_out(io, &sidecar_abs) => {
+                io.err(&format!("embed-prompt: {}", crate::links::leads_out_message("the sidecar", &sidecar)));
+                1
+            }
             None => {
                 io.err("embed-prompt: no embedded prompt found\n");
                 2

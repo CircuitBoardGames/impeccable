@@ -1117,6 +1117,8 @@ fn installs_stay_in_the_project() {
     put(&bundle.join(".claude/agents/impeccable-look.md"), "new agent\n");
     let theirs = home.join("shared/skills/impeccable/SKILL.md");
     let old = home.join("shared/skills/i-impeccable/SKILL.md");
+    put(&bundle.join(".opencode/skills/impeccable/SKILL.md"), "new");
+    put(&bundle.join(".opencode/commands/impeccable.md"), "new");
     let install = |args: &[&str]| run_env(&home, &repo, args, &[("IMPECCABLE_BUNDLE_PATH", &bundle)]);
     let reset = || {
         let _ = std::fs::remove_dir_all(home.join("shared"));
@@ -1129,7 +1131,7 @@ fn installs_stay_in_the_project() {
         ("the provider", ".claude", "shared"),
         ("agents", ".claude/agents", "shared/agents"),
     ] {
-        for verb in ["install", "update"] {
+        for verb in ["install", "update", "link"] {
             reset();
             let _ = std::fs::remove_dir_all(repo.join(".claude")).or_else(|_| std::fs::remove_file(repo.join(".claude")));
             let _ = std::fs::remove_dir_all(repo.join(".cursor"));
@@ -1140,11 +1142,13 @@ fn installs_stay_in_the_project() {
             std::fs::create_dir_all(repo.join(folder).parent().unwrap()).unwrap();
             link(home.join(to), &repo.join(folder));
             let before = all_of_the_users(&home.join("shared"));
-            let mut args = vec![verb, "-y", "--project", "--no-hooks", "--force"];
-            if verb == "install" {
-                args.push("--providers=claude,cursor");
-            }
-            let (code, said) = install(&args);
+            let source = format!("--source={}", bundle.display());
+            let args: &[&str] = match verb {
+                "install" => &["install", "-y", "--project", "--no-hooks", "--force", "--providers=claude,cursor"],
+                "update" => &["update", "-y", "--project", "--no-hooks", "--force"],
+                _ => &["link", "-y", "--force", &source, "--providers=claude,cursor"],
+            };
+            let (code, said) = install(args);
             assert!(code == 0 && said.contains("is a link that leads out of the project"), "{verb}, {what}: {said}");
             assert!(before == all_of_the_users(&home.join("shared")), "{verb}, {what}");
             // The other provider goes on.
@@ -1155,6 +1159,37 @@ fn installs_stay_in_the_project() {
     // Nothing left to install.
     let (code, said) = install(&["install", "-y", "--project", "--no-hooks", "--providers=claude"]);
     assert!(code == 1 && said.contains("is a link that leads out"), "{said}");
+    // Without `--force`, what lies behind the link does not count as installed.
+    std::fs::remove_dir_all(repo.join(".cursor")).unwrap();
+    std::fs::remove_file(repo.join(".claude/agents")).unwrap();
+    reset();
+    link(home.join("shared/skills"), &repo.join(".claude/skills"));
+    let (code, said) = install(&["install", "-y", "--project", "--no-hooks", "--providers=claude,cursor"]);
+    assert!(code == 0 && repo.join(".cursor/skills/impeccable/SKILL.md").exists(), "{said}");
+    // A folder that the engine does not write to may be anywhere; that of the commands may not.
+    link(home.join("shared"), &repo.join(".cursor/commands"));
+    std::fs::create_dir_all(repo.join(".opencode")).unwrap();
+    link(home.join("shared"), &repo.join(".opencode/commands"));
+    let (code, said) = install(&["install", "-y", "--project", "--no-hooks", "--force", "--providers=cursor,opencode"]);
+    assert!(code == 0 && said.contains(".opencode/commands is a link") && !said.contains(".cursor/commands is"), "{said}");
+    assert!(!home.join("shared/impeccable.md").exists());
+    // The skills of another provider that are not there yet: a real folder takes the place of the link, as before.
+    std::fs::remove_dir_all(repo.join(".cursor")).unwrap();
+    std::fs::create_dir_all(repo.join(".cursor")).unwrap();
+    link("../.gemini/skills", &repo.join(".cursor/skills"));
+    let (code, said) = install(&["install", "-y", "--project", "--no-hooks", "--force", "--providers=cursor"]);
+    assert!(code == 0 && repo.join(".cursor/skills/impeccable/SKILL.md").exists() && !repo.join(".gemini").exists(), "{said}");
+    // `link` sets the executable bit, but not on what a link leads to.
+    use std::os::unix::fs::PermissionsExt;
+    let key = home.join("id_ed25519");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::create_dir_all(repo.join(".cursor/skills/x/scripts")).unwrap();
+    link(&key, &repo.join(".cursor/skills/x/scripts/impeccable"));
+    put(&repo.join(".cursor/skills/y/scripts/impeccable"), "#!/bin/sh");
+    let source = format!("--source={}", bundle.display());
+    let (code, said) = install(&["link", "-y", "--force", &source, "--providers=cursor"]);
+    let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+    assert_eq!((code, mode(&key), mode(&repo.join(".cursor/skills/y/scripts/impeccable"))), (0, 0o600, 0o755), "{said}");
     // One agent file that is a link gives way to the engine's own; a link that stays in the project is followed.
     std::fs::remove_dir_all(repo.join(".claude")).unwrap();
     std::fs::create_dir_all(repo.join(".claude/agents")).unwrap();
@@ -1186,16 +1221,25 @@ fn prompts_are_read_in_the_project() {
     link(home.join("pictures/a-private-name.webp.json"), &repo.join("art/bare.webp.json"));
     link(home.join("pictures"), &repo.join("art/more"));
     link("ours.webp", &repo.join("art/same.webp"));
+    // Not looked at by a scan, so not named; and one that can be opened but not followed, before it is read.
+    link(home.join("pictures"), &repo.join("art/node_modules"));
+    link(home.join("notes.md"), &repo.join("art/README.md"));
+    link("/dev/zero", &repo.join("zero.png"));
+    let (code, said) = run(&home, &repo, &["embed-prompt", "zero.png", "--read"]);
+    assert!(code == 1 && said.contains("leads out of it"), "{said}");
     for file in ["art/linked.webp", "art/bare.webp", "art/more/a-private-name.webp"] {
         let (code, said) = run(&home, &repo, &["embed-prompt", file, "--read"]);
         assert!(code == 1 && said.contains("leads out of it") && !said.contains("s3cret"), "{file}: {said}");
     }
     let (code, said) = run(&home, &repo, &["embed-prompt", "--scan", "art"]);
-    // `ours` and `same`; the latter has no sidecar beside its own name.
-    assert!(code == 3 && said.contains("SCAN: 2 rasters, 1 missing") && !said.contains("a-private-name"), "{said}");
+    // `ours`, `bare` and `same`; the last has no sidecar beside its own name.
+    assert!(code == 3 && said.contains("SCAN: 3 rasters, 2 missing") && !said.contains("a-private-name"), "{said}");
     for named in ["art/linked.webp", "art/bare.webp.json", "art/more"] {
         assert!(said.contains(&format!("leads out of the project: {named}\n")), "{named}: {said}");
     }
+    assert!(!said.contains("node_modules") && !said.contains("README"), "{said}");
+    let (code, said) = run(&home, &repo, &["embed-prompt", "--scan", "art/bare.webp"]);
+    assert!(code == 3 && said.contains("MISSING: art/bare.webp"), "{said}");
     let (code, said) = run(&home, &repo, &["embed-prompt", "--scan", "art/more"]);
     assert!(code == 1 && said.contains("--scan \"art/more\" is a link"), "{said}");
     // What the user names by its own path is theirs to name.

@@ -198,13 +198,19 @@ impl Sys {
             .collect()
     }
 
-    /// The first folder that an install of `provider` below `root` writes to by a name of its own and that a link of the
-    /// checkout leads out of the project (impeccable#192). None in the home, where a link is the user's own.
+    /// The first folder that an install of `provider` below `root` writes to and that a link of the checkout leads out of the
+    /// project or to nothing (impeccable#192). None in the home, where a link is the user's own.
     pub fn folder_led_out(&self, root: &str, provider: &str) -> Option<String> {
-        ["skills", "agents", "commands"]
-            .iter()
-            .map(|folder| jsp::join(&[root, provider, folder]))
-            .find(|dir| is_led_out(dir, root, &self.env))
+        let home = jsp::join(&[root, provider]);
+        let folder = |name: &str| jsp::join(&[&home, name]);
+        // A link to the skills of another provider that are not there yet: the copy puts a real folder in its place.
+        let gives_way = |dir: &str| {
+            !util::exists(dir) && !is_led_out(&home, root, &self.env) && crate::bundle::is_in_project_provider_link(dir, root, provider)
+        };
+        let skills = Some(folder("skills")).filter(|dir| !gives_way(dir));
+        let agents = crate::bundle::has_agents(provider).then(|| folder("agents"));
+        let commands = (provider == ".opencode").then(|| folder("commands"));
+        [skills, agents, commands].into_iter().flatten().find(|dir| is_led_out(dir, root, &self.env))
     }
 
     /// JS: findProjectRoot()

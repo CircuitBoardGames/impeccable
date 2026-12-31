@@ -229,9 +229,13 @@ pub fn steered(io: &Io, out: &str) -> Option<String> {
 }
 
 /// Whether `file`, which an argument names to be sent or kept elsewhere, is a link of a project that leads out of it, or lies behind
-/// one. What it leads to is the user's, and nobody named it.
+/// one. What it leads to is the user's, and nobody named it. So is what can be opened but not followed (`-> /dev/stdin`).
 pub fn leads_out(io: &Io, file: &str) -> bool {
-    matches!(follow(Path::new(file), &io.cwd, io.home().as_deref()), Way::LeadsOut { .. })
+    match follow(Path::new(file), &io.cwd, io.home().as_deref()) {
+        Way::LeadsOut { .. } => true,
+        Way::Unknown => Path::new(file).exists(),
+        _ => false,
+    }
 }
 
 pub fn leads_out_message(argument: &str, file: &str) -> String {
