@@ -1508,7 +1508,7 @@ impl<'a> CssHostIndex<'a> {
                         && !value.split_whitespace().next().is_some_and(|t| matches!(t, "0" | "0px"))
                 })
             })
-            .last();
+            .next_back();
         if decls.is_empty() && draws_frame.is_none() {
             return;
         }
@@ -1911,7 +1911,7 @@ impl<'a> CssHostIndex<'a> {
         self.declaration_hosts(pos)
             .is_some_and(|hosts| {
                 // The last tied rule that says anything of the frame wins.
-                self.tied_rules(&hosts).iter().filter_map(|id| self.rules[*id].draws_frame).last().unwrap_or(false)
+                self.tied_rules(&hosts).iter().filter_map(|id| self.rules[*id].draws_frame).next_back().unwrap_or(false)
             })
     }
 

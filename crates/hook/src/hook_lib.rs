@@ -2167,6 +2167,7 @@ pub fn design_system_options_for_file_content(
     file_path: &str,
     content: Option<&str>,
 ) -> HookScanOptions {
+    #[allow(clippy::type_complexity)]
     let ignored_linked_stylesheet: Option<Rc<dyn Fn(&str) -> bool>> = {
         let (proc_cwd, globs, cwd) =
             (rt.proc_cwd.clone(), config.ignore_files.clone(), project_cwd.to_string());

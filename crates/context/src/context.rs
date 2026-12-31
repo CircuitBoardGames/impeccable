@@ -191,9 +191,8 @@ pub fn load_context(cwd: &str, options: &TargetOptions, env: &Env) -> Ctx {
                     .filter(|p| !p.is_empty())
                     .and_then(|p| safe_read(p))
                     .filter(|d| !js_trim(d).is_empty())
-                    .map(|d| {
+                    .inspect(|_d| {
                         design_from_account = true;
-                        d
                     })
             } else {
                 None

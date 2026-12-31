@@ -27,7 +27,7 @@
 
 use crate::checks::css_scan::{
     collect_css_custom_props, css_length_to_px, is_zero_offset, parse_css_decl_block, resolve_var_refs,
-    CustomProps, DeclMap, PatternFinding, CSS_RULE_BLOCK_SOURCE,
+    CustomProps, DeclMap, PatternFinding,
 };
 use crate::checks::row_stripe::{self, is_row_or_cell_part, is_table_or_aria_row_part};
 use crate::checks::rules::{
@@ -42,7 +42,7 @@ use regex::Regex;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
-        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(&$pat).expect(stringify!($name)));
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new(r"^100(?:\.0*)?%$").expect(stringify!($name)));
     };
 }
 
@@ -117,7 +117,7 @@ pub fn is_bar_beside(px: f64, other: f64) -> bool {
 /// resolve, a stylesheet the engine could not load) are not known to round
 /// it, so a hairline there stays silent.
 pub fn corners_round(corners: Option<&Corners>) -> bool {
-    corners.map_or(false, |c| {
+    corners.is_some_and(|c| {
         [c.top_left, c.top_right, c.bottom_right, c.bottom_left].iter().any(|r| *r > 0.0)
     })
 }
@@ -197,7 +197,7 @@ pub fn check_borders_with_side_bars(
         widths.get(i) > 0.0
             && colors
                 .get(i)
-                .map_or(true, |c| parse_any_color(Some(c)).map_or(true, |c| c.alpha_or_one() >= 0.1))
+                .is_none_or(|c| parse_any_color(Some(c)).is_none_or(|c| c.alpha_or_one() >= 0.1))
     };
     // A transparent side beside a drawn one is a CSS triangle (a caret, an
     // arrow), not a bar.
@@ -267,7 +267,7 @@ fn colour_paints(value: &str) -> bool {
     if v.is_empty() || NO_PAINT_RE.is_match(v) {
         return false;
     }
-    parse_any_color(Some(v)).map_or(true, |c| c.alpha_or_one() >= 0.1)
+    parse_any_color(Some(v)).is_none_or(|c| c.alpha_or_one() >= 0.1)
 }
 
 /// An inset shadow layer that is a bar down the left or right edge:
@@ -286,7 +286,7 @@ fn inset_bar(value: &str) -> Option<(f64, &'static str)> {
             Some(var) => (true, Some((var.start(), var.end()))),
             None => match find_shadow_color(layer) {
                 Some(info) => (
-                    info.color.map_or(true, |c| c.alpha_or_one() >= 0.1)
+                    info.color.is_none_or(|c| c.alpha_or_one() >= 0.1)
                         && !NO_PAINT_RE.is_match(&layer[info.start..info.end]),
                     Some((info.start, info.end)),
                 ),
@@ -303,7 +303,7 @@ fn inset_bar(value: &str) -> Option<(f64, &'static str)> {
         if y != 0.0 || blur != 0.0 || spread != 0.0 || !(1.0..=SIDE_BAR_MAX_PX).contains(&x.abs()) {
             continue;
         }
-        if best.map_or(true, |(px, _)| x.abs() > px) {
+        if best.is_none_or(|(px, _)| x.abs() > px) {
             best = Some((x.abs(), if x > 0.0 { "left" } else { "right" }));
         }
     }
@@ -431,7 +431,7 @@ pub fn scan_css_text_for_side_bars_with(content: &str, state_borders: bool) -> V
     // offset maps back onto `content`.
     let text = COMMENT_RE.replace_all(content, |m: &regex::Captures| {
         m[0].chars()
-            .flat_map(|c| std::iter::repeat(if c == '\n' { '\n' } else { ' ' }).take(if c == '\n' { 1 } else { c.len_utf16() }))
+            .flat_map(|c| std::iter::repeat_n(if c == '\n' { '\n' } else { ' ' }, if c == '\n' { 1 } else { c.len_utf16() }))
             .collect::<String>()
     });
     let props = collect_css_custom_props(&text);

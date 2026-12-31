@@ -522,6 +522,7 @@ pub(crate) fn find_stale_path_binaries_cached_in(
     scan.stale
 }
 
+#[allow(dead_code)]
 pub(crate) fn find_stale_path_binaries_in(
     path_env: &str,
     current_exe: Option<&Path>,
@@ -856,22 +857,20 @@ pub(crate) fn consolidate_with_exe(
     //    `codex-hooks/bin/impeccable` (when present). Propagate errors so the
     //    stamp is only written when every refresh succeeded cleanly.
     let mut all_ok = true;
-    if bin_root.join("mcp-engine").exists() || bin_root.join("mcp").exists() {
-        if crate::loop_connect::write_launcher_with_bytes(io, &exe_bytes, current_version, true).is_err() {
+    if (bin_root.join("mcp-engine").exists() || bin_root.join("mcp").exists())
+        && crate::loop_connect::write_launcher_with_bytes(io, &exe_bytes, current_version, true).is_err() {
             all_ok = false;
         }
-    }
     let codex_hooks_bin = impeccable_home
         .join("codex-hooks")
         .join("bin")
         .join(exe_name);
-    if fs::symlink_metadata(&codex_hooks_bin).is_ok() {
-        if has_symlink_ancestor(impeccable_home, &codex_hooks_bin)
-            || refresh_existing_copy_monotonic(&codex_hooks_bin, &exe_bytes, &current_ver).is_err()
+    if fs::symlink_metadata(&codex_hooks_bin).is_ok()
+        && (has_symlink_ancestor(impeccable_home, &codex_hooks_bin)
+            || refresh_existing_copy_monotonic(&codex_hooks_bin, &exe_bytes, &current_ver).is_err())
         {
             all_ok = false;
         }
-    }
 
     all_ok
 }

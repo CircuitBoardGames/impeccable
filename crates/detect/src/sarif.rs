@@ -304,7 +304,7 @@ mod tests {
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
     }
 
-    fn result_at<'a>(log: &'a Value, i: usize) -> &'a Value {
+    fn result_at(log: &Value, i: usize) -> &Value {
         &log["runs"][0]["results"][i]
     }
 

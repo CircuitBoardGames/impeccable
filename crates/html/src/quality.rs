@@ -700,7 +700,7 @@ fn insulates_side(
     };
     if insulates(PAD_KEYS[s])
         || (margins_count && insulates(MARGIN_KEYS[s]))
-        || (s % 2 == 0 && !is_offset_static(style) && centres_clear_of_edges(el, style))
+        || (s.is_multiple_of(2) && !is_offset_static(style) && centres_clear_of_edges(el, style))
         || (s % 2 == 1 && !is_offset_static(style) && centred_width_gap(el, style).is_some_and(|g| g >= CHILD_INSULATE_THRESHOLD))
     {
         return true;

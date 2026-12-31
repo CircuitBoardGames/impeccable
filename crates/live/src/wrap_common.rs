@@ -149,7 +149,7 @@ pub fn build_search_queries(
 
 /// A tag fallback uses one prefix query; element matching checks its boundary.
 pub fn is_tag_only_search(queries: &[String], tag: Option<&str>) -> bool {
-    tag.map_or(false, |tag| queries.len() == 1 && queries[0] == format!("<{}", tag))
+    tag.is_some_and(|tag| queries.len() == 1 && queries[0] == format!("<{}", tag))
 }
 
 /// Lowercase ASCII names are HTML tags; component names retain their case.
@@ -173,7 +173,7 @@ fn tag_prefix_positions(line: &str, prefix: &str, html_tag: bool) -> Vec<usize> 
             matches && line[start + prefix.len()..]
                 .chars()
                 .next()
-                .map_or(true, |c| c.is_whitespace() || c == '>' || c == '/')
+                .is_none_or(|c| c.is_whitespace() || c == '>' || c == '/')
         })
         .map(|(start, _)| start)
         .collect()
@@ -412,7 +412,7 @@ fn in_opening_tag(lines: &[String], opener: usize, match_line: usize, query: &st
         }
         _ => false,
     });
-    end.map_or(false, |end| locator < end)
+    end.is_some_and(|end| locator < end)
 }
 
 static TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]*>").unwrap());
@@ -507,7 +507,7 @@ fn collect_candidates(lines: &[String], queries: &[String], tag: Option<&str>, d
 
 /// JS: findOpenerLine(lines, matchLine, tag)
 pub fn find_opener_line(lines: &[String], match_line: usize, tag: Option<&str>, components: bool) -> Option<usize> {
-    let accepts = |name: &str| tag.map_or(true, |want| renders_tag(name, want, components));
+    let accepts = |name: &str| tag.is_none_or(|want| renders_tag(name, want, components));
     if let Some(t) = opener_tag(&lines[match_line]) {
         return accepts(&t).then_some(match_line);
     }
@@ -796,7 +796,7 @@ fn lex_markup(
                         hidden_from = j;
                         continue;
                     }
-                    if !plain && c == '{' && dialect == Dialect::Components && next == Some('/') && chars.get(j + 2).map_or(false, |c| c.is_ascii_alphabetic()) {
+                    if !plain && c == '{' && dialect == Dialect::Components && next == Some('/') && chars.get(j + 2).is_some_and(|c| c.is_ascii_alphabetic()) {
                         // A Svelte block close (`{/if}`) holds no JS.
                         j = chars[j..].iter().position(|&c| c == '}').map_or(n, |k| j + k + 1);
                         continue;
@@ -818,7 +818,7 @@ fn lex_markup(
                             j += 3;
                             continue;
                         }
-                        if chars.get(j + 2).map_or(false, |c| c.is_ascii_alphabetic()) {
+                        if chars.get(j + 2).is_some_and(|c| c.is_ascii_alphabetic()) {
                             let end = name_end(&chars, j + 2);
                             let name: String = chars[j + 2..end].iter().collect();
                             match chars[end..].iter().position(|c| !is_js_whitespace(*c)) {
@@ -838,7 +838,7 @@ fn lex_markup(
                                 _ => {}
                             }
                         }
-                    } else if c == '<' && next.map_or(false, |c| c.is_ascii_alphabetic()) {
+                    } else if c == '<' && next.is_some_and(|c| c.is_ascii_alphabetic()) {
                         let end = name_end(&chars, j + 1);
                         if bounded(&chars, end) {
                             let name: String = chars[j + 1..end].iter().collect();
@@ -965,7 +965,7 @@ fn lex_markup(
                     }
                     if c == '<' && expects_operand(prev, &word) {
                         let opens = next == Some('>')
-                            || next.map_or(false, |c| c.is_ascii_alphabetic()) && bounded(&chars, name_end(&chars, j + 1));
+                            || next.is_some_and(|c| c.is_ascii_alphabetic()) && bounded(&chars, name_end(&chars, j + 1));
                         if opens {
                             stack.push(Frame::Markup { jsx: true, depth: 0, base: false });
                             continue;
@@ -1052,11 +1052,10 @@ fn lex_markup(
             }
             j += 1;
         }
-        if matches!(stack.last(), Some(Frame::HtmlComment | Frame::BlockComment | Frame::Raw(_))) && hidden_from < n {
-            if on(Lexed::Hidden { line: i, from: hidden_from, to: n }) {
+        if matches!(stack.last(), Some(Frame::HtmlComment | Frame::BlockComment | Frame::Raw(_))) && hidden_from < n
+            && on(Lexed::Hidden { line: i, from: hidden_from, to: n }) {
                 return true;
             }
-        }
         if on(Lexed::LineEnd { line: i }) {
             return true;
         }
@@ -1087,7 +1086,7 @@ pub(crate) fn mask_source(lines: &[String], dialect: Dialect) -> Option<String> 
         }
         for (c, hidden) in line {
             if hidden {
-                source.extend(std::iter::repeat(' ').take(c.len_utf8()));
+                source.extend(std::iter::repeat_n(' ', c.len_utf8()));
             } else {
                 source.push(c);
             }
@@ -1187,7 +1186,7 @@ pub fn find_file_with_query(
 ) -> Option<String> {
     let extensions = resolve_live_template_extensions(cwd);
     let filter = |p: &str| include_generated || !is_generated_file(p, cwd);
-    if !tag.map_or(false, |tag| query == format!("<{}", tag)) {
+    if !tag.is_some_and(|tag| query == format!("<{}", tag)) {
         return find_source_file(query, cwd, &extensions, &NEVER_SOURCE_DIRS, &filter);
     }
     // The walker prefilter must allow uppercase HTML tags. Element matching

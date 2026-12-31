@@ -201,7 +201,7 @@ fn one_kind_on_sends_only_that_kind_and_server_settings_sync_toggles_cleanly() {
         "GET",
         "/cli/v1/sharing",
         200,
-        vec![("content-type".into(), "application/json".into())],
+        vec![("content-type", "application/json".into())],
         r#"{"version":1,"rev":1,"sharing":{"design":true,"critiques":false}}"#,
     );
     let _ = run(&env, &root, &["status", "--json"]);
@@ -430,7 +430,7 @@ fn non_terminal_uploads_sync_settings_on_and_off_without_terminal_status() {
         "GET",
         "/cli/v1/sharing",
         200,
-        vec![("content-type".into(), "application/json".into())],
+        vec![("content-type", "application/json".into())],
         r#"{"version":1,"rev":1,"sharing":{"critiques":true,"design":true}}"#,
     );
 
@@ -480,7 +480,7 @@ fn non_terminal_uploads_sync_settings_on_and_off_without_terminal_status() {
         "GET",
         "/cli/v1/sharing",
         200,
-        vec![("content-type".into(), "application/json".into())],
+        vec![("content-type", "application/json".into())],
         r#"{"version":1,"rev":2,"sharing":{"critiques":false,"design":false,"setup":false}}"#,
     );
 

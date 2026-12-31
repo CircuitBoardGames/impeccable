@@ -381,8 +381,8 @@ fn blend_px(img: &mut Image, x: i64, y: i64, rgba: [f64; 4]) {
         img.data[o + 2] = u8w(rgba[2]);
         img.data[o + 3] = 255;
     } else {
-        for c in 0..3 {
-            img.data[o + c] = u8w(rgba[c] * a + img.data[o + c] as f64 * (1.0 - a));
+        for (c, ink) in rgba.iter().take(3).enumerate() {
+            img.data[o + c] = u8w(ink * a + img.data[o + c] as f64 * (1.0 - a));
         }
         img.data[o + 3] = u8w((img.data[o + 3] as f64).max(a * 255.0));
     }
@@ -436,6 +436,7 @@ pub fn fill_rounded_rect(img: &mut Image, x: f64, y: f64, w: f64, h: f64, r: f64
 }
 
 /// Draw a stroked rounded rectangle outline of `thickness` px.
+#[allow(clippy::too_many_arguments)]
 pub fn stroke_rounded_rect(
     img: &mut Image,
     x: f64,
@@ -506,6 +507,7 @@ pub fn stroke_rounded_rect(
 }
 
 /// Dashed vertical line from `y0` to `y1` at `x`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_dashed_vline(
     img: &mut Image,
     x: f64,
@@ -527,6 +529,7 @@ pub fn draw_dashed_vline(
 }
 
 /// Dashed horizontal line from `x0` to `x1` at `y`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_dashed_hline(
     img: &mut Image,
     y: f64,
@@ -611,7 +614,7 @@ pub fn contact_sheet(items: &[(&str, &Image)]) -> Image {
     } else {
         3
     };
-    let rows = (n + cols - 1) / cols;
+    let rows = n.div_ceil(cols);
 
     let max_src_w = items.iter().map(|(_, i)| i.width).max().unwrap_or(1);
     let target_w = match cols {
@@ -660,8 +663,7 @@ pub fn contact_sheet(items: &[(&str, &Image)]) -> Image {
     let title_fg = [244.0, 246.0, 250.0, 255.0];
 
     let mut y = pad;
-    for r in 0..rows {
-        let rh = row_heights[r];
+    for (r, &rh) in row_heights.iter().enumerate().take(rows) {
         for c in 0..cols {
             let idx = r * cols + c;
             if idx >= tiles.len() {
@@ -732,7 +734,7 @@ mod tests {
         let a = gray(&s);
         let b = gray(&s);
         assert_eq!(a.data, b.data);
-        for px in a.data.chunks_exact(4) {
+        for px in a.data.as_chunks::<4>().0 {
             assert_eq!(px[0], px[1]);
             assert_eq!(px[1], px[2]);
             assert_eq!(px[3], 255);
@@ -743,7 +745,7 @@ mod tests {
     fn notan_has_at_most_three_values() {
         let s = sample_scene();
         let n = notan(&s);
-        let unique: BTreeSet<[u8; 4]> = n.data.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+        let unique: BTreeSet<[u8; 4]> = n.data.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect();
         assert_eq!(unique.len(), 3, "expected 3 notan values, got {unique:?}");
     }
 

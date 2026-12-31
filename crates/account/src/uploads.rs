@@ -661,7 +661,7 @@ fn push_choice_best_effort(account: &Account, expected_login: u64, kind: Kind, e
         "version": 1,
         "sharing": { kind.id(): enabled },
     });
-    let _ = Client::with_deadline(account, wait).post_json(&url, &token, body);
+    let _ = Client::with_deadline(account, wait).post_json(&url, token, body);
 }
 
 /// Best-effort pull of the person's Settings toggles from `GET /cli/v1/sharing` (called after
@@ -721,7 +721,7 @@ pub fn sync_from_server_for_upload(
         return;
     };
     let url = format!("{}{SHARING_PATH}", account.issuer);
-    let Ok(v) = Client::with_deadline(account, wait).get_json(&url, Some(&token)) else {
+    let Ok(v) = Client::with_deadline(account, wait).get_json(&url, Some(token)) else {
         return;
     };
     let _ = apply_server_sharing(account, expected_login, start_local_rev, Some(deadline), &v);

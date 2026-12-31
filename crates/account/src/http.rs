@@ -371,7 +371,7 @@ pub fn valid_token(token: &str) -> bool {
 /// Loopback rehearsal names resolve to loopback, without a resolver
 /// (RFC 6761 section 6.3); any other name is refused rather than looked up.
 fn resolve_loopback(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
-    let refuse = || std::io::Error::new(std::io::ErrorKind::Other, "not a loopback host");
+    let refuse = || std::io::Error::other("not a loopback host");
     let (host, port) = netloc.rsplit_once(':').ok_or_else(refuse)?;
     let port: u16 = port.parse().map_err(|_| refuse())?;
     let host = host.trim_start_matches('[').trim_end_matches(']');

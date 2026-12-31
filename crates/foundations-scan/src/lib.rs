@@ -148,6 +148,7 @@ pub trait Source {
 }
 
 /// The result of summarizing one file from a source.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Default)]
 pub enum FactRead {
     /// The listing has not supplied this file yet.
@@ -540,8 +541,8 @@ impl FileFacts {
                 &DOWN,
                 r"\b(exports\.down|function\s+down|async\s+down\s*\(|\bdown\s*[:=]\s*(async\s*)?(\(|function)|public\s+async\s+down\s*\()",
             );
-            facts.migration_seen = up.is_match(&text);
-            facts.migration_missing = facts.migration_seen && !down.is_match(&text);
+            facts.migration_seen = up.is_match(text);
+            facts.migration_missing = facts.migration_seen && !down.is_match(text);
         } else if ext(path) == "sql"
             && !lower_path.ends_with(".up.sql")
             && !lower_path.ends_with(".down.sql")
@@ -2302,7 +2303,6 @@ impl<'a> Project<'a> {
                 SecretRead::Text { facts, .. } => facts,
                 SecretRead::Skipped { .. } | SecretRead::Missing => continue,
                 SecretRead::OverBudget { .. } => {
-                    drop(hit);
                     return (hits, found.then_some(State::Failing), !in_git);
                 }
             };
@@ -2330,7 +2330,6 @@ impl<'a> Project<'a> {
                 );
             }
         }
-        drop(hit);
         // A capped list proves no pass.
         let state = if found {
             Some(State::Failing)

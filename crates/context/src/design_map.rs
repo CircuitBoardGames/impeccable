@@ -480,11 +480,10 @@ fn first_sentence(text: &str) -> String {
             '`' => code = !code,
             '(' | '[' if !code => depth += 1,
             ')' | ']' if !code => depth -= 1,
-            '.' | '!' | '?' if !code && depth <= 0 => {
-                if chars.get(i + 1).is_none_or(|n| n.is_whitespace()) {
+            '.' | '!' | '?' if !code && depth <= 0
+                && chars.get(i + 1).is_none_or(|n| n.is_whitespace()) => {
                     return chars[..=i].iter().collect();
                 }
-            }
             _ => {}
         }
     }

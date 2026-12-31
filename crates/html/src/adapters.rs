@@ -1261,7 +1261,7 @@ pub fn check_element_colors(
         }
     }
     // A control's placeholder, when the rule scores one (`scored_placeholder`).
-    if let Some((placeholder, ph_style)) = scored_placeholder(el, &tag, &direct_text) {
+    if let Some((placeholder, ph_style)) = scored_placeholder(el, tag, &direct_text) {
         let ph_color = custom_props
             .and_then(|m| measures::parse_color_resolved(sv_opt(ph_style, "color"), Some(m)))
             .or_else(|| parse_rgb(sv_opt(ph_style, "color")))
@@ -1514,8 +1514,8 @@ pub(crate) fn text_may_be_sampled(el: &StaticElement<'_>) -> bool {
     }
     match placeholder {
         Some((_, ph_style)) => parse_any_color(sv_opt(ph_style, "color"))
-            .map_or(true, |c| placeholder_ink(c, ph_style).alpha_or_one() > 0.1),
-        None => parse_any_color(sv_opt(style, "color")).map_or(true, |c| c.alpha_or_one() > 0.1),
+            .is_none_or(|c| placeholder_ink(c, ph_style).alpha_or_one() > 0.1),
+        None => parse_any_color(sv_opt(style, "color")).is_none_or(|c| c.alpha_or_one() > 0.1),
     }
 }
 
@@ -2082,7 +2082,7 @@ fn static_is_breadcrumb_el(el: &StaticElement<'_>) -> bool {
 }
 
 fn static_has_breadcrumb_above(sibling: &StaticElement<'_>) -> bool {
-    let mut cur = Some(sibling.clone());
+    let mut cur = Some(*sibling);
     for _ in 0..2 {
         let Some(node) = cur else { break };
         let mut prev = node.previous_element_sibling();
@@ -2241,19 +2241,19 @@ pub fn check_element_hero_eyebrow(
     let Some(sibling) = el.previous_element_sibling() else {
         return Vec::new();
     };
-    let pill = static_resolve_hero_pill(sibling.clone());
+    let pill = static_resolve_hero_pill(sibling);
     let sibling_is_icon_pill = pill
         .as_ref()
         .is_some_and(|p| static_is_icon_pill_eyebrow(el, &sibling, p));
     let target = if sibling_is_icon_pill {
-        pill.unwrap_or_else(|| sibling.clone())
+        pill.unwrap_or(sibling)
     } else {
-        sibling.clone()
+        sibling
     };
     let ty = if sibling_is_icon_pill {
-        static_label_type_element(target.clone())
+        static_label_type_element(target)
     } else {
-        target.clone()
+        target
     };
     let sib_style = ty.style();
     // customPropMap is null in the static engine: raw values pass through.

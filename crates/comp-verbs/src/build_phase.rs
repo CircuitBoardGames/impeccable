@@ -2490,7 +2490,7 @@ fn responsive_diff_dir(io: &Io) -> &'static str {
 }
 
 fn image_is_blank(img: &r::Image) -> bool {
-    let mut chunks = img.data.chunks_exact(4);
+    let mut chunks = img.data.as_chunks::<4>().0.iter();
     let Some(first) = chunks.next() else { return true };
     chunks.all(|p| {
         p[0].abs_diff(first[0]) <= 3

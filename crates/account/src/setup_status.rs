@@ -9,8 +9,6 @@ use crate::{
 };
 use impeccable_common::Io;
 use serde_json::Value;
-/// What signing in brings, under signed-out `status` while sign-in is offered.
-
 
 const PATH: &str = "/cli/v1/setup";
 /// The project this folder is, sent in a header so no log carries it.

@@ -198,11 +198,10 @@ pub(crate) fn install_all(io: &Io) {
     let Ok(_mcp) = crate::loop_connect::mcp_guard(io) else { return };
     for root in config_dirs(io) {
         install_for(io, &root);
-        if crate::switch_sync::claude_user_hook_wired(io, &root) {
-            if crate::loop_connect::migrate_claude_taste_to_hook(io, &root).is_ok() {
+        if crate::switch_sync::claude_user_hook_wired(io, &root)
+            && crate::loop_connect::migrate_claude_taste_to_hook(io, &root).is_ok() {
                 let _ = crate::agent_block::write_switches(&root.join("CLAUDE.md"), &[]);
             }
-        }
     }
 }
 

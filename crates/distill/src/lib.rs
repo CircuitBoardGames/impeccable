@@ -320,7 +320,7 @@ pub fn run_detect_fix(args_in: &[String], io: &mut Io) -> i32 {
         json,
         quiet,
         cwd: Some(io.cwd.clone()),
-        home: io.home().map(PathBuf::from),
+        home: io.home(),
         config_enabled,
         inline_ignores_enabled,
         design_system_enabled,
@@ -2756,7 +2756,7 @@ body { background: #0a0a16; color: #fff; }
         .unwrap();
         assert_eq!(res.summary.files_scanned, 1, "vendor/ignored.html must be skipped by ignoreFiles");
         assert_eq!(res.summary.files_changed, 1);
-        assert!(res.summary.edits_by_rule.get("codex-grid-background").is_none(), "ignoreRules must suppress codex-grid-background");
+        assert!(!res.summary.edits_by_rule.contains_key("codex-grid-background"), "ignoreRules must suppress codex-grid-background");
         assert_eq!(res.summary.edits_by_rule.get("extreme-negative-tracking"), Some(&1));
         assert!(res.files[0].diff.contains("+.tight-fix"), "unwaived heading fixed: {}", res.files[0].diff);
         assert!(!res.files[0].diff.contains("-.tight-keep"), "inline-ignored heading untouched: {}", res.files[0].diff);
@@ -2773,7 +2773,7 @@ body { background: #0a0a16; color: #fff; }
         })
         .unwrap();
         assert_eq!(res_raw.summary.files_scanned, 2, "--no-config scans vendor/ignored.html too");
-        assert!(res_raw.summary.edits_by_rule.get("codex-grid-background").is_some());
+        assert!(res_raw.summary.edits_by_rule.contains_key("codex-grid-background"));
 
         // 3. `--scope type` fixes extreme-negative-tracking and does NOT touch codex-grid-background.
         let res_scope = execute(&DistillOptions {
@@ -2787,8 +2787,8 @@ body { background: #0a0a16; color: #fff; }
             ..Default::default()
         })
         .unwrap();
-        assert!(res_scope.summary.edits_by_rule.get("codex-grid-background").is_none(), "--scope type must exclude codex-grid-background");
-        assert!(res_scope.summary.edits_by_rule.get("extreme-negative-tracking").is_some());
+        assert!(!res_scope.summary.edits_by_rule.contains_key("codex-grid-background"), "--scope type must exclude codex-grid-background");
+        assert!(res_scope.summary.edits_by_rule.contains_key("extreme-negative-tracking"));
 
         // 4. `--changed` resolves returned relative paths against `opts.cwd` (not process cwd).
         let repo_dir = std::env::temp_dir().join(format!("distill-changed-cwd-{}", std::process::id()));

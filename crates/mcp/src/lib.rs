@@ -883,6 +883,7 @@ fn answered(
 /// card arrives first, looks land one by one); without that flag, a round with unshot looks is refused before posting.
 /// With `wait_seconds`, the card's answer is read once every picture is up; a round still drawing returns at once, so
 /// the agent can shoot.
+#[allow(clippy::too_many_arguments)]
 fn rounded(
     request: &Value,
     key: &str,
@@ -1130,6 +1131,7 @@ fn publish_studio_artifact(
 /// 0.4 s apart, is no older than the payload, and reads as a whole picture (`shot` writes in place). A failed send is
 /// tried three times in all; any look that fails or never lands within `budget` is recorded in `watching` so
 /// `loop.answer` reaches the agent with the fix.
+#[allow(clippy::too_many_arguments)]
 fn land_one(
     file: std::path::PathBuf,
     named: String,
@@ -1516,6 +1518,7 @@ struct Service {
     env: HashMap<String, String>,
     cwd: Option<PathBuf>,
     browser: bool,
+    #[allow(clippy::type_complexity)]
     open: Mutex<Box<dyn FnMut(&str) -> bool + Send>>,
     /// A sign-in whose browser did not open, still waiting out its own deadline on its worker (which holds the
     /// machine's sign-in lock): until it ends, every call answers without starting another.

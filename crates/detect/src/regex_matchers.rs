@@ -22,7 +22,7 @@ use impeccable_core::checks::css_scan::css_length_to_px;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::util::{line_of_offset, re, ANY, B, D, W, WS, WS_CHARS};
+use crate::util::{line_of_offset, re, B, WS};
 
 /// A regex match handed to a matcher's `test` / `fmt`: the whole match and
 /// its capture groups (JS `m[0]`, `m[1]`, ...; `None` where a group did not
@@ -1044,6 +1044,7 @@ pub fn side_tab_scope_corners(m: &MatchCtx, source: &SourceText, i: usize, sass:
 /// text (`index_text`), by the rules tied to its host (`.it` rounds
 /// `.it[aria-pressed]`). A declaration in a rule for a table row or cell is
 /// the row scan's: a grid line, or a status stripe it reports.
+#[allow(clippy::too_many_arguments)]
 pub fn side_tab_match_stands<'s>(
     m: &MatchCtx,
     source: &SourceText,
@@ -1067,7 +1068,7 @@ pub fn side_tab_match_stands<'s>(
                 .2
                 .map(|open| {
                     let head = &source.text()[..open];
-                    let from = head.rfind(|c| matches!(c, '{' | '}' | ';' | '`')).map_or(0, |p| p + 1);
+                    let from = head.rfind(['{', '}', ';', '`']).map_or(0, |p| p + 1);
                     vec![js::trim(&head[from..]).to_string()]
                 })
                 .unwrap_or_default()

@@ -288,97 +288,6 @@ fn refresh_inner(focus: Option<&str>, io: &Io, background: bool) -> Result<Value
     Ok(next)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_change_to_paused_alone_changes_the_revision() {
-        let body = json!({"version":1, "state":"ready", "rules":[], "say":""});
-        let mut paused = body.clone();
-        paused["paused"] = json!(true);
-        assert_ne!(cache(&body, "https://i.invalid", None).unwrap()["rev"], cache(&paused, "https://i.invalid", None).unwrap()["rev"]);
-    }
-
-    #[test]
-    fn settled_is_kept_only_for_a_ready_taste_that_says_so() {
-        // Catches (REN-3182): the service's `settled` dropped on the way into the cache context reads.
-        let ready = json!({"version":1, "state":"ready", "rules":[], "say":"", "settled":true});
-        assert_eq!(cache(&ready, "https://i.invalid", None).unwrap()["settled"], true);
-        for body in [
-            json!({"version":1, "state":"ready", "rules":[], "say":""}),
-            json!({"version":1, "state":"ready", "rules":[], "say":"", "settled":"true"}),
-            json!({"version":1, "state":"empty", "rules":[], "say":"", "settled":true}),
-        ] {
-            assert_eq!(cache(&body, "https://i.invalid", None).unwrap()["settled"], false, "{body}");
-        }
-    }
-
-    #[test]
-    fn cached_revisions_are_stable_and_keep_the_say_line() {
-        let body = json!({"version":1, "state":"ready", "rules":[], "say":"Applied your taste: <rule>"});
-        let first = cache(&body, "https://i.invalid", None).unwrap();
-        assert_eq!(cache(&body, "https://i.invalid", None).unwrap()["rev"], first["rev"]);
-        assert_eq!(first["say"], body["say"]);
-        let mut changed = body.clone();
-        changed["repositoryRules"] = json!([{"id":"r", "direction":"prefer", "text":"Square"}]);
-        assert_ne!(cache(&changed, "https://i.invalid", None).unwrap()["rev"], first["rev"]);
-        assert_eq!(cache(&body, "https://i.invalid", Some("\"v1\"".into())).unwrap()["rev"], "\"v1\"");
-    }
-
-    #[test]
-    fn note_payload_has_stable_events_and_validates_lengths() {
-        let (io, _) = Io::captured("", std::env::temp_dir(), Default::default());
-        let mut args: Vec<String> = ["note", "--chose", "Square", "--rule", "Keep corners square", "--repository", "owner/repo"].map(String::from).into();
-        let first = note_body(&args, &io).unwrap();
-        assert_eq!(note_body(&args, &io).unwrap(), first);
-        assert_eq!(first.as_object().unwrap().len(), 4);
-        assert_eq!(first["event"].as_str().unwrap().len(), 64);
-        args.extend(["--over", "Round"].map(String::from));
-        assert_ne!(note_body(&args, &io).unwrap()["event"], first["event"]);
-        args.extend(["--event", "explicit"].map(String::from));
-        assert_eq!(note_body(&args, &io).unwrap()["event"], "explicit");
-        for (flag, max) in [("--event", 120), ("--chose", 200), ("--rule", 240), ("--over", 200), ("--repository", 201)] {
-            let mut long = args.clone();
-            long.extend([flag.into(), "é".repeat(max + 1)]);
-            assert!(note_body(&long, &io).unwrap_err().contains(&max.to_string()));
-        }
-    }
-
-    #[test]
-    fn a_lost_grant_clears_only_the_same_sign_ins_copy() {
-        let state = |signed_in: bool, login: u64, taste: bool| -> State {
-            serde_json::from_value(json!({
-                "schema": 1, "issuer": "https://i.invalid", "generation": 4,
-                "signed_in": signed_in, "backend": "file", "token_endpoint": "",
-                "login": login, "taste": taste,
-            }))
-            .unwrap()
-        };
-        let before = state(true, 2, true);
-        assert_eq!(held(&before, Some(&state(true, 2, true))), Held::Current);
-        assert_eq!(held(&before, Some(&state(true, 2, false))), Held::Revoked);
-        assert_eq!(held(&before, Some(&state(true, 3, false))), Held::Replaced);
-        assert_eq!(held(&before, Some(&state(true, 3, true))), Held::Replaced);
-        assert_eq!(held(&before, Some(&state(false, 2, false))), Held::Replaced);
-        assert_eq!(held(&before, None), Held::Replaced);
-    }
-
-    #[test]
-    fn late_replies_cannot_replace_changed_or_deleted_copies() {
-        let ready = json!({"etag":"v1", "fetchedAt":1, "state":"ready"});
-        assert!(reply_is_current(None, None));
-        assert!(reply_is_current(Some(&ready), Some(&ready)));
-        assert!(!reply_is_current(Some(&ready), None));
-        assert!(!reply_is_current(None, Some(&ready)));
-        for (key, value) in [("etag", json!("v2")), ("fetchedAt", json!(2)), ("state", json!("paused"))] {
-            let mut newer = ready.clone();
-            newer[key] = value;
-            assert!(!reply_is_current(Some(&ready), Some(&newer)), "{key}");
-        }
-    }
-}
-
 const USAGE: &str = "Usage: impeccable taste [--focus web|slides|motion] [--since <rev>] [--json]\n       impeccable taste note --chose <text> --rule <text> [--over <text>] [--repository owner/name] [--event <id>] [--json]\n";
 
 pub(crate) fn valid_repository(value: &str) -> bool {
@@ -577,4 +486,95 @@ fn note(args: &[String], io: &Io) -> Result<Value, String> {
         clear_bg_paused_for_login(&Store::new(&account), session_login);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_to_paused_alone_changes_the_revision() {
+        let body = json!({"version":1, "state":"ready", "rules":[], "say":""});
+        let mut paused = body.clone();
+        paused["paused"] = json!(true);
+        assert_ne!(cache(&body, "https://i.invalid", None).unwrap()["rev"], cache(&paused, "https://i.invalid", None).unwrap()["rev"]);
+    }
+
+    #[test]
+    fn settled_is_kept_only_for_a_ready_taste_that_says_so() {
+        // Catches (REN-3182): the service's `settled` dropped on the way into the cache context reads.
+        let ready = json!({"version":1, "state":"ready", "rules":[], "say":"", "settled":true});
+        assert_eq!(cache(&ready, "https://i.invalid", None).unwrap()["settled"], true);
+        for body in [
+            json!({"version":1, "state":"ready", "rules":[], "say":""}),
+            json!({"version":1, "state":"ready", "rules":[], "say":"", "settled":"true"}),
+            json!({"version":1, "state":"empty", "rules":[], "say":"", "settled":true}),
+        ] {
+            assert_eq!(cache(&body, "https://i.invalid", None).unwrap()["settled"], false, "{body}");
+        }
+    }
+
+    #[test]
+    fn cached_revisions_are_stable_and_keep_the_say_line() {
+        let body = json!({"version":1, "state":"ready", "rules":[], "say":"Applied your taste: <rule>"});
+        let first = cache(&body, "https://i.invalid", None).unwrap();
+        assert_eq!(cache(&body, "https://i.invalid", None).unwrap()["rev"], first["rev"]);
+        assert_eq!(first["say"], body["say"]);
+        let mut changed = body.clone();
+        changed["repositoryRules"] = json!([{"id":"r", "direction":"prefer", "text":"Square"}]);
+        assert_ne!(cache(&changed, "https://i.invalid", None).unwrap()["rev"], first["rev"]);
+        assert_eq!(cache(&body, "https://i.invalid", Some("\"v1\"".into())).unwrap()["rev"], "\"v1\"");
+    }
+
+    #[test]
+    fn note_payload_has_stable_events_and_validates_lengths() {
+        let (io, _) = Io::captured("", std::env::temp_dir(), Default::default());
+        let mut args: Vec<String> = ["note", "--chose", "Square", "--rule", "Keep corners square", "--repository", "owner/repo"].map(String::from).into();
+        let first = note_body(&args, &io).unwrap();
+        assert_eq!(note_body(&args, &io).unwrap(), first);
+        assert_eq!(first.as_object().unwrap().len(), 4);
+        assert_eq!(first["event"].as_str().unwrap().len(), 64);
+        args.extend(["--over", "Round"].map(String::from));
+        assert_ne!(note_body(&args, &io).unwrap()["event"], first["event"]);
+        args.extend(["--event", "explicit"].map(String::from));
+        assert_eq!(note_body(&args, &io).unwrap()["event"], "explicit");
+        for (flag, max) in [("--event", 120), ("--chose", 200), ("--rule", 240), ("--over", 200), ("--repository", 201)] {
+            let mut long = args.clone();
+            long.extend([flag.into(), "é".repeat(max + 1)]);
+            assert!(note_body(&long, &io).unwrap_err().contains(&max.to_string()));
+        }
+    }
+
+    #[test]
+    fn a_lost_grant_clears_only_the_same_sign_ins_copy() {
+        let state = |signed_in: bool, login: u64, taste: bool| -> State {
+            serde_json::from_value(json!({
+                "schema": 1, "issuer": "https://i.invalid", "generation": 4,
+                "signed_in": signed_in, "backend": "file", "token_endpoint": "",
+                "login": login, "taste": taste,
+            }))
+            .unwrap()
+        };
+        let before = state(true, 2, true);
+        assert_eq!(held(&before, Some(&state(true, 2, true))), Held::Current);
+        assert_eq!(held(&before, Some(&state(true, 2, false))), Held::Revoked);
+        assert_eq!(held(&before, Some(&state(true, 3, false))), Held::Replaced);
+        assert_eq!(held(&before, Some(&state(true, 3, true))), Held::Replaced);
+        assert_eq!(held(&before, Some(&state(false, 2, false))), Held::Replaced);
+        assert_eq!(held(&before, None), Held::Replaced);
+    }
+
+    #[test]
+    fn late_replies_cannot_replace_changed_or_deleted_copies() {
+        let ready = json!({"etag":"v1", "fetchedAt":1, "state":"ready"});
+        assert!(reply_is_current(None, None));
+        assert!(reply_is_current(Some(&ready), Some(&ready)));
+        assert!(!reply_is_current(Some(&ready), None));
+        assert!(!reply_is_current(None, Some(&ready)));
+        for (key, value) in [("etag", json!("v2")), ("fetchedAt", json!(2)), ("state", json!("paused"))] {
+            let mut newer = ready.clone();
+            newer[key] = value;
+            assert!(!reply_is_current(Some(&ready), Some(&newer)), "{key}");
+        }
+    }
 }

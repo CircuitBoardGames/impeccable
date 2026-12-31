@@ -698,7 +698,7 @@ fn selector_part_is_data_mark_or_legend(part: &str) -> bool {
         "swatch",
         "legend",
     ];
-    MARK_TOKENS.iter().any(|tok| has_ident_token(&lower, tok))
+    MARK_TOKENS.iter().any(|tok| has_ident_token(lower, tok))
 }
 
 fn selector_is_data_mark_or_legend(selector: &str) -> bool {

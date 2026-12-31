@@ -164,7 +164,7 @@ pub fn extract_site_brand_names(doc: &impeccable_html::dom::StaticDocument) -> V
     let mut push_candidate = |raw: &str| {
         let norm = normalize_label_text(raw);
         let words = norm.split_whitespace().count();
-        if norm.len() >= 2 && norm.len() <= 40 && words >= 1 && words <= 5 && !names.contains(&norm) {
+        if norm.len() >= 2 && norm.len() <= 40 && (1..=5).contains(&words) && !names.contains(&norm) {
             names.push(norm);
         }
     };
@@ -1012,7 +1012,7 @@ pub fn element_is_live_status_dot(el: &StaticElement<'_>) -> bool {
         }
         // Inspect neighboring / enclosing badge text (parent and grandparent containers
         // up to 120 chars) so dots beside "LIVE", "2 nodes", "Online", etc. are protected.
-        if depth >= 1 && depth <= 2 {
+        if (1..=2).contains(&depth) {
             let txt = node.text_content();
             if text_implies_live_status(&txt) {
                 return true;

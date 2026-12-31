@@ -1114,7 +1114,7 @@ fn global_codex_hook_honors_codex_home() {
     let written = copy_provider_hooks(&sys, &fx.bundle, &fx.project, &[".agents"], false, Some(&fx.home), Some(&fx.project)).unwrap().written;
 
     let dest = std::path::Path::new(&fx.project).join(&codex_home).join("hooks.json").to_string_lossy().into_owned();
-    assert_eq!(written, [dest.clone()]);
+    assert_eq!(written, std::slice::from_ref(&dest));
     assert!(all_commands_name(&dest, &jsp::join(&[&fx.home, ".agents", "skills", "impeccable"])), "{}", read(&dest));
     assert!(!exists(&jsp::join(&[&fx.home, ".codex", "hooks.json"])));
     assert!(!exists(&jsp::join(&[&fx.project, ".codex"])));
@@ -1463,7 +1463,7 @@ fn antigravity_user_install_writes_the_global_manifest_and_prunes_a_dead_project
     assert!(!hook_installed_for_provider_at_scope(&sys, &home, ".agent", true));
     let written = copy_provider_hooks(&sys, &bundle, &project, &[".agent"], false, Some(&home), Some(&project)).unwrap().written;
     let global = jsp::join(&[&home, ".gemini", "config", "hooks.json"]);
-    assert_eq!(written, [global.clone()]);
+    assert_eq!(written, std::slice::from_ref(&global));
     let after: Value = serde_json::from_str(&read(&global)).unwrap();
     let cmd = after["impeccable"]["Stop"][0]["command"].as_str().unwrap();
     assert!(cmd.contains(&jsp::join(&[&home, ".gemini", "config", "skills", "impeccable", "scripts", "impeccable"])) || cfg!(windows), "{cmd}");

@@ -226,15 +226,14 @@ pub fn detect_plugin_host_with(cwd: &str, env: &Env, probe: &dyn HostProbe) -> P
     if SANDBOX_ENV_KEYS.iter().any(|k| non_empty_env(env, k).is_some()) {
         return PluginHost::Web;
     }
-    if !probe.is_windows() {
-        if probe.path_exists("/.dockerenv")
+    if !probe.is_windows()
+        && (probe.path_exists("/.dockerenv")
             || probe.path_exists("/run/.containerenv")
             || probe.path_exists("/mnt/data")
-            || probe.path_exists("/home/oai")
+            || probe.path_exists("/home/oai"))
         {
             return PluginHost::Web;
         }
-    }
 
     // 3. Require a real user home directory (unless CODEX_HOME is set).
     let home = homedir(env);

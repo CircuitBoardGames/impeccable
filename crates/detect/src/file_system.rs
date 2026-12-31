@@ -11,7 +11,7 @@ use regex::Regex;
 
 use crate::config::{match_configured_extension, ExtensionEntry};
 use crate::jsp;
-use crate::util::{re, read_text, ANY, D, WS};
+use crate::util::{re, read_text, ANY, WS};
 
 /// JS `SKIP_DIRS`.
 pub const SKIP_DIRS: &[&str] = &["node_modules", "dist", "build", "__pycache__"];

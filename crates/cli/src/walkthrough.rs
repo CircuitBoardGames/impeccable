@@ -679,6 +679,61 @@ pub(crate) fn run(args: &[String], io: &mut Io) -> i32 {
     0
 }
 
+/// Move the new poster and film into place together. An existing poster is moved to `prev`
+/// first and restored when either move fails; it is deleted only once both moves succeeded.
+fn place_pair(
+    poster_tmp: &Path,
+    poster: &Path,
+    film_tmp: &Path,
+    film: &Path,
+    prev: &Path,
+) -> std::io::Result<()> {
+    let kept = match std::fs::rename(poster, prev) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    let restore = || {
+        if kept {
+            let _ = std::fs::rename(prev, poster);
+        }
+    };
+    if let Err(e) = std::fs::rename(poster_tmp, poster) {
+        restore();
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(film_tmp, film) {
+        let _ = std::fs::remove_file(poster);
+        restore();
+        return Err(e);
+    }
+    if kept {
+        let _ = std::fs::remove_file(prev);
+    }
+    Ok(())
+}
+
+/// The turn one run holds on a film and poster name while it makes them: an exclusive lock
+/// on a hidden file beside them. The file stays when the run ends and the kernel releases
+/// the lock: unlinking it would let a third run lock a fresh file while a second still waits
+/// on the old one.
+struct OutputTurn {
+    _file: std::fs::File,
+}
+
+impl OutputTurn {
+    fn take(dir: &Path, stem: &str) -> std::io::Result<OutputTurn> {
+        let path = dir.join(format!(".{stem}.walkthrough.lock"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        file.lock()?;
+        Ok(OutputTurn { _file: file })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,61 +832,6 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("clip.mp4")).unwrap(), b"film");
         assert!(!prev.exists());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// Move the new poster and film into place together. An existing poster is moved to `prev`
-/// first and restored when either move fails; it is deleted only once both moves succeeded.
-fn place_pair(
-    poster_tmp: &Path,
-    poster: &Path,
-    film_tmp: &Path,
-    film: &Path,
-    prev: &Path,
-) -> std::io::Result<()> {
-    let kept = match std::fs::rename(poster, prev) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e),
-    };
-    let restore = || {
-        if kept {
-            let _ = std::fs::rename(prev, poster);
-        }
-    };
-    if let Err(e) = std::fs::rename(poster_tmp, poster) {
-        restore();
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(film_tmp, film) {
-        let _ = std::fs::remove_file(poster);
-        restore();
-        return Err(e);
-    }
-    if kept {
-        let _ = std::fs::remove_file(prev);
-    }
-    Ok(())
-}
-
-/// The turn one run holds on a film and poster name while it makes them: an exclusive lock
-/// on a hidden file beside them. The file stays when the run ends and the kernel releases
-/// the lock: unlinking it would let a third run lock a fresh file while a second still waits
-/// on the old one.
-struct OutputTurn {
-    _file: std::fs::File,
-}
-
-impl OutputTurn {
-    fn take(dir: &Path, stem: &str) -> std::io::Result<OutputTurn> {
-        let path = dir.join(format!(".{stem}.walkthrough.lock"));
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)?;
-        file.lock()?;
-        Ok(OutputTurn { _file: file })
     }
 }
 

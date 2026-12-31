@@ -45,6 +45,7 @@ pub fn repo_top(dir: &str) -> Option<String> {
 
 /// [`repo_top`], telling a git that didn't answer in time (`Err`) from a folder
 /// outside any repository (`Ok(None)`).
+#[allow(clippy::result_unit_err)]
 pub fn repo_top_in_time(dir: &str) -> Result<Option<String>, ()> {
     git_run(dir, &["rev-parse", "--show-toplevel"], git_deadline())
 }

@@ -111,7 +111,7 @@ fn init_target(io: &Io) -> Result<()> {
     let home = (!cfg!(unix))
         .then(|| impeccable_account::config::impeccable_home(&io.env).map(|h| h.display().to_string()))
         .flatten();
-    TARGET.set(Some(Target { account: *account.as_ref().unwrap_or(&ACCOUNTS[0]), command, home }));
+    TARGET.set(Some(Target { account: account.as_ref().unwrap_or(&ACCOUNTS[0]), command, home }));
     account.map(|_| ())
 }
 
@@ -3599,11 +3599,10 @@ fn upgrade_folder_hooks(
     }
     if target.harness == "claude" {
         record_extra_account(support, target.harness, &target.root)?;
-        if crate::switch_sync::claude_user_hook_wired(io, &target.root) {
-            if migrate_claude_taste_to_hook(io, &target.root).is_ok() {
+        if crate::switch_sync::claude_user_hook_wired(io, &target.root)
+            && migrate_claude_taste_to_hook(io, &target.root).is_ok() {
                 let _ = agent_block::write_switches(&target.root.join("CLAUDE.md"), &[]);
             }
-        }
     }
     let after = fs::read(&settings).ok();
     let changed = match (before.as_deref().and_then(|b| serde_json::from_slice::<Value>(b).ok()), after.as_deref().and_then(|b| serde_json::from_slice::<Value>(b).ok())) {
@@ -4661,6 +4660,7 @@ mod account_tests {
         Io::captured("", std::env::temp_dir(), env).0
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn plist(path: &Path, key: &str, value: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>{key}</key><string>{value}</string></dict></plist>"#)).unwrap();

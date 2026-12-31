@@ -2606,7 +2606,7 @@ mod hook_not_installed_tests {
         let fixture = Fixture::new("claude-code");
         fixture.put("project/.claude/skills/impeccable/SKILL.md", "");
         fixture.put("other/.git/HEAD", "");
-        let options = TargetOptions { target_path: Some(fixture.root.join("other").to_string_lossy().into_owned()), ..Default::default() };
+        let options = TargetOptions { target_path: Some(fixture.root.join("other").to_string_lossy().into_owned()) };
         let fix = || {
             let ctx = load_context(&fixture.project, &options, &fixture.env);
             let provider = crate::provider::detect(&fixture.env, &fixture.project);

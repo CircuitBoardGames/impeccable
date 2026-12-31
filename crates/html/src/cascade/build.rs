@@ -620,9 +620,6 @@ static COLOR_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
         .expect("COLOR_TOKEN_RE")
 });
 static ZERO_LEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^0(?:px)?$").expect("ZERO_LEN_RE"));
-// The custom property each `var()` in a value names.
-static VAR_NAME_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)var\(\s*(--[^\s,)]+)").expect("VAR_NAME_RE"));
 static WS_SPLIT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(&format!("{}+", js::WS)).expect("WS_SPLIT_RE"));
 static GRADIENT_RE: Lazy<Regex> = Lazy::new(|| Regex::new("(?i)gradient").expect("GRADIENT_RE"));
@@ -1952,6 +1949,11 @@ mod budget_tests {
             // Of a hover state and of a placeholder only what paints them is kept.
             ("a:hover{margin:0;opacity:1}::placeholder{margin:0}".into(), "<a>x</a>", 0, 0, (0, 0), ""),
             ("a:hover{color:red}::placeholder{color:red}".into(), "<a>x</a>", 0, 99, (2, 0), ""),
+            // So is what draws a pseudo-element, and what completes one that is drawn.
+            ("a::before{top:0}".into(), "<a>x</a>", 0, 99, (1, 0), ""),
+            (format!("a::before{{content:'{long}'}}"), "<a>x</a>", 0, 99, (0, 0), ""),
+            (format!("a::before{{top:0}}a::before{{content:'{long}'}}"), "<a>x</a>", 1_000, 99, (1, 0), ""),
+            (format!("a::before{{top:0}}a::before{{content:'{long}'}}"), "<a>x</a>", 5_100, 99, (0, 0), ""),
             // A `style` attribute costs what it comes to.
             (String::new(), "<a style='border:1px solid red;--x9:1'>x</a>", 2_000, 99, (0, 1), ""),
             (String::new(), "<a style='border:1px solid red;--x9:1'>x</a>", 20_000, 99, (0, 0), "1"),

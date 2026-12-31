@@ -54,7 +54,7 @@ pub fn rewrite_jsx_file(
     let (elements, text_nodes) = scan_jsx(source);
     let mut edits = Vec::new();
     let mut skipped = Vec::new();
-    let allows = |id: &str| rules_filter.map_or(true, |set| set.contains(id));
+    let allows = |id: &str| rules_filter.is_none_or(|set| set.contains(id));
 
     let dark_page = source.contains("bg-slate-9")
         || source.contains("bg-gray-9")

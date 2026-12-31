@@ -1722,8 +1722,7 @@ mod tests {
 
     #[test]
     fn no_repo_refusal_names_npx_impeccable() {
-        let mut ctx = Ctx::default();
-        ctx.repo = "acme/web".into();
+        let ctx = Ctx { repo: "acme/web".into(), ..Ctx::default() };
         let line = refusal_line("no-repo", &ctx).expect("no-repo refusal line");
         assert!(line.contains("`npx impeccable`"), "{line}");
         assert!(!line.contains("@impeccable/reviews"), "{line}");

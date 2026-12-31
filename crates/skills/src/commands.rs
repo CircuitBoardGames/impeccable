@@ -1058,7 +1058,7 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
     };
     // A run scoped away from Codex says nothing about its `.codex/skills` copy:
     // the `.agents` install that note weighs it against is not in view.
-    let codex_in_scope = only.as_ref().map_or(true, |o| o.contains(&".agents"));
+    let codex_in_scope = only.as_ref().is_none_or(|o| o.contains(&".agents"));
 
     let project_root = sys.find_project_root();
     let home = sys.home.clone();

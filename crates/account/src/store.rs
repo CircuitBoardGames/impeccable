@@ -1376,6 +1376,7 @@ pub(crate) enum KeychainDeleteOutcome {
     Removed,
     /// Keychain was locked or required user interaction, so the entry could not
     /// be deleted non-interactively.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Skipped,
 }
 
@@ -1938,7 +1939,10 @@ mod release_gate_tests {
         // Catches (REN-2638): every fresh unsigned build is a new app to macOS
         // Keychain, so a source build reading the sign-in prompted on Paul's screen.
         // Tests carry no release marker, so they are such a build.
-        assert!(!keychain::AVAILABLE);
+        #[allow(clippy::assertions_on_constants)]
+        {
+            assert!(!keychain::AVAILABLE);
+        }
         assert_eq!(
             requested_backend(&env(None)),
             Ok(ChosenBackend { backend: Backend::File, file_until_signed: false })

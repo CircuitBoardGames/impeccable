@@ -472,7 +472,7 @@ impl Sys {
     /// JS: resolveUpdateTarget({projectRoot, home, explicitScope}). `only`
     /// (`update --providers`) keeps just those providers' installs.
     pub fn resolve_update_target(&self, project_root: &str, explicit_scope: Option<Scope>, only: Option<&[&'static str]>) -> Option<UpdateTarget> {
-        let keep = |found: Vec<&'static str>| -> Vec<&'static str> { found.into_iter().filter(|p| only.map_or(true, |o| o.contains(p))).collect() };
+        let keep = |found: Vec<&'static str>| -> Vec<&'static str> { found.into_iter().filter(|p| only.is_none_or(|o| o.contains(p))).collect() };
         let home = self.home.clone();
         let home_rooted = self.is_home_dir(project_root);
         if home_rooted && explicit_scope.is_none() {
@@ -1126,9 +1126,9 @@ mod tests {
         let sys = Sys { env: Env::new(), cwd: home.into(), home: home.into() };
 
         // User scope: Muse custom skills live in ~/workspace/custom-skills.
-        assert_eq!(sys.user_provider_skills_dir(&home, "workspace"), jsp::join(&[home, "workspace", "custom-skills"]));
+        assert_eq!(sys.user_provider_skills_dir(home, "workspace"), jsp::join(&[home, "workspace", "custom-skills"]));
         assert_eq!(
-            sys.provider_skills_dir_candidates(&home, "workspace", Some(Scope::User)),
+            sys.provider_skills_dir_candidates(home, "workspace", Some(Scope::User)),
             vec![jsp::join(&[home, "workspace", "custom-skills"])]
         );
 
@@ -1145,7 +1145,7 @@ mod tests {
         assert!(sys.provider_skills_dir_candidates("/some/project", "workspace", Some(Scope::Project)).is_empty());
         assert!(sys.provider_skills_dir_candidates("/some/project", "workspace", None).is_empty());
         assert_eq!(
-            sys.provider_skills_dir_candidates(&home, "workspace", None),
+            sys.provider_skills_dir_candidates(home, "workspace", None),
             vec![jsp::join(&[home, "workspace", "custom-skills"])]
         );
     }

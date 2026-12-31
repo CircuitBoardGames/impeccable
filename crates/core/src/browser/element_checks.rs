@@ -702,7 +702,7 @@ pub fn check_element_inset_stripe_dom(dom: &dyn Dom, el: ElId) -> Vec<RuleHit> {
 /// or cell, 2-6px, as a finding's detail.
 fn row_inset_detail(dom: &dyn Dom, el: ElId, shadow: &str) -> Option<String> {
     measures::parse_shadow_layers(shadow).into_iter().find_map(|layer| {
-        let visible = layer.color.map_or(true, |c| c.alpha_or_one() >= 0.1);
+        let visible = layer.color.is_none_or(|c| c.alpha_or_one() >= 0.1);
         (layer.inset
             && layer.blur == 0.0
             && layer.spread == 0.0
@@ -728,7 +728,7 @@ fn inset_stripe_detail(dom: &dyn Dom, el: ElId, tag: &str, shadow: &str, width: 
         if !layer.inset || layer.blur != 0.0 || layer.spread != 0.0 {
             continue;
         }
-        let visible = layer.color.map_or(true, |c| c.alpha_or_one() >= 0.1);
+        let visible = layer.color.is_none_or(|c| c.alpha_or_one() >= 0.1);
         let (ax, ay) = (layer.x.abs(), layer.y.abs());
         let (thickness, edge) = match (ax > 0.0, ay > 0.0) {
             (true, false) => {
@@ -3607,10 +3607,10 @@ fn dom_is_leading_mark(pill_rect: Rect, mark_rect: Rect, rtl: bool) -> bool {
     }
     if rtl {
         let from_right = pill_rect.right - mark_rect.right;
-        from_right >= -2.0 && from_right <= 28.0 && mark_rect.left > pill_rect.left + 20.0
+        (-2.0..=28.0).contains(&from_right) && mark_rect.left > pill_rect.left + 20.0
     } else {
         let from_left = mark_rect.left - pill_rect.left;
-        from_left >= -2.0 && from_left <= 28.0 && mark_rect.right < pill_rect.right - 20.0
+        (-2.0..=28.0).contains(&from_left) && mark_rect.right < pill_rect.right - 20.0
     }
 }
 

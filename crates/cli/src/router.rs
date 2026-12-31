@@ -238,8 +238,8 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             let code = impeccable_account::setup_status::run_with(rest, io, local_mcp, &|io| {
                 format!("Impeccable lines in your agents' rule files:\n{}", crate::agent_block::listing(io))
             });
-            if code == 0 && !help_or_json && impeccable_account::uploads::at_terminal(io) {
-                if impeccable_account::uploads::ask_in_place(
+            if code == 0 && !help_or_json && impeccable_account::uploads::at_terminal(io)
+                && impeccable_account::uploads::ask_in_place(
                     io,
                     impeccable_account::uploads::Kind::Setup,
                     None,
@@ -247,7 +247,6 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 ) {
                     crate::setup_report::schedule(io);
                 }
-            }
             code
         }
         "taste" => impeccable_account::taste::run(rest, io),

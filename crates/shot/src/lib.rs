@@ -509,36 +509,33 @@ fn collect_sibling_gaps(dom: &dyn Dom, css_w: f64, css_h: f64) -> Vec<GapBar> {
             let mut best_v: Option<(f64, Rect)> = None;
             let mut best_h: Option<(f64, Rect)> = None;
 
-            for j in 0..kids.len() {
+            for (j, &(_, b)) in kids.iter().enumerate() {
                 if i == j {
                     continue;
                 }
-                let (_, b) = kids[j];
 
                 // Vertical gap: b sits below a with meaningful horizontal overlap.
                 let vg = b.top - a.bottom;
-                if vg >= 1.5 && vg <= 128.0 {
+                if (1.5..=128.0).contains(&vg) {
                     let ox0 = a.left.max(b.left);
                     let ox1 = a.right.min(b.right);
                     let ox = ox1 - ox0;
-                    if ox >= 4.0 && ox >= a.width.min(b.width) * 0.25 {
-                        if best_v.map_or(true, |(d, _)| vg < d) {
+                    if ox >= 4.0 && ox >= a.width.min(b.width) * 0.25
+                        && best_v.is_none_or(|(d, _)| vg < d) {
                             best_v = Some((vg, b));
                         }
-                    }
                 }
 
                 // Horizontal gap: b sits right of a with meaningful vertical overlap.
                 let hg = b.left - a.right;
-                if hg >= 1.5 && hg <= 128.0 {
+                if (1.5..=128.0).contains(&hg) {
                     let oy0 = a.top.max(b.top);
                     let oy1 = a.bottom.min(b.bottom);
                     let oy = oy1 - oy0;
-                    if oy >= 4.0 && oy >= a.height.min(b.height) * 0.25 {
-                        if best_h.map_or(true, |(d, _)| hg < d) {
+                    if oy >= 4.0 && oy >= a.height.min(b.height) * 0.25
+                        && best_h.is_none_or(|(d, _)| hg < d) {
                             best_h = Some((hg, b));
                         }
-                    }
                 }
             }
 
@@ -837,7 +834,7 @@ mod tests {
         draw_verified_align_highlights(&mut img, &[&f], 1.0, &mut placed);
         let red_px = img
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|p| p[0] > 180 && p[1] < 70 && p[2] < 70)
             .count();
         assert!(red_px > 200, "expected crisp red highlight + pill, got {red_px}");

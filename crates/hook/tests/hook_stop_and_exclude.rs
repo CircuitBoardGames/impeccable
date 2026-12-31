@@ -56,7 +56,7 @@ impl Drop for Tmp {
     }
 }
 
-fn rt(cwd: &str, home: &PathBuf) -> Runtime<'static> {
+fn rt(cwd: &str, home: &std::path::Path) -> Runtime<'static> {
     let mut env = HashMap::new();
     let h = home.to_string_lossy().into_owned();
     env.insert("HOME".into(), h.clone());

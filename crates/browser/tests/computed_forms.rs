@@ -124,7 +124,8 @@ fn a_side_border_on_a_status_row_or_cell_is_a_side_tab() {
     let port = serve();
     let found = findings(&engine, port, "side-tab-status-rows.html", "side-tab");
     let snippets: Vec<&str> = found.iter().map(|(snippet, _)| snippet.as_str()).collect();
-    for expected in ["border-left 3px stripe on a row or cell (left edge)"] {
+    {
+        let expected = "border-left 3px stripe on a row or cell (left edge)";
         assert!(snippets.iter().any(|s| s.contains(expected)), "missing {expected} in {snippets:#?}");
     }
     for silent in ["td.bounded", "is-void"] {

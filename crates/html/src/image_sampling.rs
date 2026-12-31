@@ -513,7 +513,7 @@ fn read_entry(file: &Path, stat: Option<(u64, u128)>) -> Option<CacheEntry> {
         return None;
     }
     let points = raw
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|p| Rgba::new(p[0] as f64, p[1] as f64, p[2] as f64, p[3] as f64 / 255.0))
         .collect();
     Some(CacheEntry {

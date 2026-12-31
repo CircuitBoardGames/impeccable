@@ -122,6 +122,7 @@ pub fn scan_text_or_html(
 /// scan `current_findings` is empty (clean file after edit), `reconcile` would
 /// leave `counts: {}` regardless of what existed before, so no pre-edit scan
 /// is needed.
+#[allow(clippy::too_many_arguments)]
 pub fn capture_from_scope(
     rt: &Runtime,
     cache: &mut Cache,

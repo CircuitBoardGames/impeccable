@@ -889,7 +889,7 @@ fn stop_output_respects_small_budget_and_stale_sidecar_notice() {
         assert!(text.contains("[side-tab]"), "{text}");
         assert!(text.contains("card.css"), "{text}");
         if stale {
-            assert_eq!(text.contains("DESIGN.md is newer"), true, "{text}");
+            assert!(text.contains("DESIGN.md is newer"), "{text}");
             let cache: Value = serde_json::from_str(&t.read(".impeccable/hook.cache.json")).unwrap();
             assert_eq!(cache["sessions"]["s1"]["designNoteShown"], json!(true));
         }

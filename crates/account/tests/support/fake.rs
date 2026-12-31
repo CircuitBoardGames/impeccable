@@ -51,6 +51,7 @@ pub struct Knobs {
     pub health_denied: bool,
     /// Extra routes, answered before the built-in ones:
     /// `(method, path) -> (status, headers, body)`.
+    #[allow(clippy::type_complexity)]
     pub routes: HashMap<(String, String), (u16, Vec<(String, String)>, Vec<u8>)>,
     /// Paths whose answers wait until their gate opens (see [`Fake::hold`]).
     pub gates: HashMap<String, Arc<Gate>>,

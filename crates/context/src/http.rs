@@ -57,6 +57,7 @@ pub fn agent_builder(url: &str) -> ureq::AgentBuilder {
 /// may need the other one. Like ureq, a redirect from https to http is not
 /// followed; that response, or the last 3xx when the hops run out, is
 /// returned for the caller to treat as the failure it is.
+#[allow(clippy::result_large_err)]
 pub fn get_following(
     url: &str,
     max_redirects: u32,

@@ -140,6 +140,7 @@ impl RootState {
 
     /// Serializes this root's state while guaranteeing the output fits within
     /// [`MAX_STATE_BYTES`] so [`load_session_state`] can always read it back.
+    #[allow(clippy::wrong_self_convention)]
     fn to_json_bounded(&mut self) -> String {
         let mut body = self.to_json();
         while body.len() as u64 > MAX_STATE_BYTES {

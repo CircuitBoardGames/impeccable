@@ -226,7 +226,7 @@ fn colour_paints(value: &str, resolve: &dyn Fn(&str) -> String) -> bool {
     }
     parse_any_color(Some(resolved))
         .or_else(|| find_shadow_color(resolved).and_then(|c| c.color))
-        .map_or(true, |c| c.alpha_or_one() >= 0.1)
+        .is_none_or(|c| c.alpha_or_one() >= 0.1)
 }
 
 fn in_band(px: f64) -> bool {

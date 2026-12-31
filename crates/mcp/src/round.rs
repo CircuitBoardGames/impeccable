@@ -1209,7 +1209,7 @@ impl Watching {
         }?;
         let deadline = std::time::Instant::now() + settle;
         loop {
-            let Some(round) = inner.rounds.iter().find(|r| r.token == token) else { return None };
+            let round = inner.rounds.iter().find(|r| r.token == token)?;
             if round.looks.iter().all(|l| l.state == WatchState::Sent) {
                 return None;
             }

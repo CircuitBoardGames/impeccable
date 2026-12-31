@@ -289,7 +289,7 @@ fn component_entries(doc: &str, rel: &str, out: &mut Vec<Entry>) {
                     .trim_start_matches(&name)
                     .trim_start_matches("**")
                     .trim_start_matches('`')
-                    .trim_start_matches(|c: char| matches!(c, ' ' | '|' | ':' | '-' | '—' | '–'))
+                    .trim_start_matches([' ', '|', ':', '-', '—', '–'])
                     .trim();
                 out.push(Entry {
                     name: format!("{name} (component)"),

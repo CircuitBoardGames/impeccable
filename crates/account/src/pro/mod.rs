@@ -899,7 +899,7 @@ fn compatible_previous_pro(
         })
         .collect();
     // Newest compatible patch first.
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
 
     for (_, prev_engine) in candidates {
         let prev_paths = Paths::for_engine(account, &prev_engine);

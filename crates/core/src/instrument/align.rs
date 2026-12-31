@@ -994,6 +994,7 @@ fn family(how: &str) -> u8 {
 /// the reported one is the move, which prefers advances (and boxes) over ink,
 /// since text is set by its advance and ink differs from glyph to glyph by
 /// design.
+#[allow(clippy::type_complexity)]
 fn closest(ra: &[Reading], rb: &[Reading]) -> (f64, Option<(Reading, Reading, f64)>) {
     let mut nearest = f64::INFINITY;
     let mut best: Option<((bool, f64), (Reading, Reading, f64))> = None;
@@ -1009,7 +1010,7 @@ fn closest(ra: &[Reading], rb: &[Reading]) -> (f64, Option<(Reading, Reading, f6
                 continue;
             }
             let key = (fx == 2 || fy == 2, d);
-            if best.as_ref().map(|(k, _)| key.0 < k.0 || (key.0 == k.0 && key.1 < k.1)).unwrap_or(true) {
+            if best.as_ref().map(|(k, _)| !key.0 & k.0 || (key.0 == k.0 && key.1 < k.1)).unwrap_or(true) {
                 best = Some((key, (*x, *y, d)));
             }
         }
@@ -1109,7 +1110,7 @@ fn has_row_predecessor(atoms: &[Atom], group: &[usize], idx: usize) -> bool {
         }
         let hgap = a.rect.l - s.rect.r;
         let voverlap = a.rect.b.min(s.rect.b) - a.rect.t.max(s.rect.t);
-        hgap >= -1.0 && hgap <= 32.0 && voverlap >= 0.4 * a.rect.h().min(s.rect.h())
+        (-1.0..=32.0).contains(&hgap) && voverlap >= 0.4 * a.rect.h().min(s.rect.h())
     })
 }
 
@@ -1978,7 +1979,7 @@ fn has_row_successor(atoms: &[Atom], group: &[usize], idx: usize) -> bool {
         }
         let hgap = s.rect.l - a.rect.r;
         let voverlap = a.rect.b.min(s.rect.b) - a.rect.t.max(s.rect.t);
-        hgap >= -1.0 && hgap <= 32.0 && voverlap >= 0.4 * a.rect.h().min(s.rect.h())
+        (-1.0..=32.0).contains(&hgap) && voverlap >= 0.4 * a.rect.h().min(s.rect.h())
     })
 }
 
@@ -2322,7 +2323,7 @@ fn chart_and_row_right_pass(
                     .filter(|&k| {
                         let o = atoms[k].rect;
                         let vgap = o.t - h.rect.b;
-                        vgap >= -1.0 && vgap <= 48.0 && o.r.min(h.rect.r) - o.l.max(h.rect.l) > 0.0
+                        (-1.0..=48.0).contains(&vgap) && o.r.min(h.rect.r) - o.l.max(h.rect.l) > 0.0
                     })
                     .min_by(|&p, &q| atoms[p].rect.t.total_cmp(&atoms[q].rect.t));
                 if let Some(k) = nearest {
@@ -2551,7 +2552,7 @@ fn column_top_pass(atoms: &[Atom], rows: &[LayoutRow], container_name: &dyn Fn(E
                             let cap_d = (k_cap - h_cap).abs();
                             let base_d = (kt.baseline - ht.baseline).abs();
                             let top_d = (ka.rect.t - ha.rect.t).abs();
-                            if cap_d >= 4.0 && cap_d <= 18.0 && base_d >= 4.0 && top_d >= 4.0 {
+                            if (4.0..=18.0).contains(&cap_d) && base_d >= 4.0 && top_d >= 4.0 {
                                 found.push(Miss {
                                     edge: Edge::Top,
                                     grid: false,

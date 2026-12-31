@@ -196,7 +196,7 @@ pub fn rewrite_html_file_with_options(
     );
     edits.extend(overlay_edits);
 
-    let allows = |id: &str| rules_filter.map_or(true, |set| set.contains(id));
+    let allows = |id: &str| rules_filter.is_none_or(|set| set.contains(id));
 
     // 2. Hero eyebrows (`hero-eyebrow-chip`). (`kicker-above-heading` is disabled.)
     if allows("hero-eyebrow-chip") {
@@ -533,7 +533,7 @@ fn cleanup_dead_overlay_elements_in_doc(
                 .collect();
             let style_non_painting = span
                 .attr("style")
-                .map_or(true, |s| inline_style_is_non_painting_overlay(&s.value));
+                .is_none_or(|s| inline_style_is_non_painting_overlay(&s.value));
             let has_functional_attr = span.attr("id").is_some()
                 || span.attr("role").is_some()
                 || span.attr("tabindex").is_some()
@@ -682,7 +682,7 @@ fn rewrite_eyebrows_and_kickers(
     edits: &mut Vec<SpanEdit>,
     skipped: &mut Vec<SkipRecord>,
 ) {
-    let allows = |id: &str| rules_filter.map_or(true, |set| set.contains(id));
+    let allows = |id: &str| rules_filter.is_none_or(|set| set.contains(id));
 
     // First collect all candidate `(rule_id, eyebrow_el, eyebrow_text, heading_text, series_key)`.
     let mut candidates: Vec<(&'static str, StaticElement<'_>, String, String, Option<String>)> =
@@ -848,6 +848,7 @@ fn rewrite_eyebrows_and_kickers(
     }
 
     // First evaluate every candidate, tracking which kicker series have any skipped sibling.
+    #[allow(clippy::type_complexity)]
     let mut evaluated: Vec<(Option<String>, Result<(SpanEdit, String), SkipRecord>)> =
         Vec::with_capacity(candidates.len());
     let mut series_total: HashMap<String, usize> = HashMap::new();
@@ -1087,8 +1088,8 @@ fn rewrite_blinking_cursors(
             }
             let w = pf0(sv(s, "width"));
             let h = pf0(sv(s, "height"));
-            let vertical = w >= 1.0 && w <= 24.0 && h >= 6.0 && h <= 48.0 && h >= w;
-            let underscore = h >= 1.0 && h <= 6.0 && w >= 4.0 && w <= 24.0;
+            let vertical = (1.0..=24.0).contains(&w) && (6.0..=48.0).contains(&h) && h >= w;
+            let underscore = (1.0..=6.0).contains(&h) && (4.0..=24.0).contains(&w);
             if !vertical && !underscore {
                 continue;
             }
@@ -1572,7 +1573,7 @@ fn rewrite_inline_rule(
         if let Some(class_attr) = span.attr("class") {
             if !class_attr.value.contains('{') {
                 let toks: Vec<&str> = class_attr.value.split_whitespace().collect();
-                let tailwind_handles_gradient = toks.iter().any(|&t| t == "bg-clip-text")
+                let tailwind_handles_gradient = toks.contains(&"bg-clip-text")
                     && toks.iter().any(|&t| {
                         t.starts_with("bg-gradient-to-") || t.starts_with("bg-[linear-gradient(")
                     });
@@ -1793,7 +1794,7 @@ fn decide_tailwind_gradient_fallback(
     stylesheet_rules: &[CssRuleSpan],
 ) -> Result<Option<(String, Option<String>)>, &'static str> {
     let tokens: Vec<&str> = class_val.split_whitespace().collect();
-    let has_clip = tokens.iter().any(|&t| t == "bg-clip-text");
+    let has_clip = tokens.contains(&"bg-clip-text");
     let has_grad = tokens
         .iter()
         .any(|&t| t.starts_with("bg-gradient-to-") || t.starts_with("bg-[linear-gradient("));
@@ -1880,7 +1881,7 @@ pub fn rewrite_tailwind_class_attr(
     edits: &mut Vec<SpanEdit>,
     skipped: &mut Vec<SkipRecord>,
 ) {
-    let allows = |id: &str| rules_filter.map_or(true, |set| set.contains(id));
+    let allows = |id: &str| rules_filter.is_none_or(|set| set.contains(id));
     let tokens: Vec<&str> = class_val.split_whitespace().collect();
     if tokens.is_empty() {
         return;
@@ -1892,7 +1893,7 @@ pub fn rewrite_tailwind_class_attr(
 
     // 1. Tailwind `gradient-text` (`bg-clip-text` + `bg-gradient-to-*`).
     if allows("gradient-text") {
-        let has_clip = tokens.iter().any(|&t| t == "bg-clip-text");
+        let has_clip = tokens.contains(&"bg-clip-text");
         let has_grad = tokens
             .iter()
             .any(|&t| t.starts_with("bg-gradient-to-") || t.starts_with("bg-[linear-gradient("));
@@ -1967,7 +1968,7 @@ pub fn rewrite_tailwind_class_attr(
         let has_rounded = tokens
             .iter()
             .any(|&t| t.starts_with("rounded") && t != "rounded-none" && t != "rounded-full");
-        let is_circle = tokens.iter().any(|&t| t == "rounded-full");
+        let is_circle = tokens.contains(&"rounded-full");
         let has_other_boundary = tokens.iter().any(|&t| {
             t == "border"
                 || t.starts_with("bg-")
@@ -1993,7 +1994,7 @@ pub fn rewrite_tailwind_class_attr(
             if allows(primary_rule) {
                 let border_reason = meaningful_border
                     .or_else(|| guards::selector_is_meaningful_border(class_val))
-                    .or_else(|| {
+                    .or({
                         if matches!(role, Some("alert" | "status" | "tab" | "tablist")) {
                             Some("meaningful ARIA role border")
                         } else if matches!(tag_lower, "blockquote" | "nav" | "tr" | "td" | "th") {
@@ -2106,7 +2107,7 @@ pub fn rewrite_tailwind_class_attr(
 
     // 4. Tailwind `pulsing-dot` (`animate-ping` / `animate-pulse` on small rounded dot).
     if allows("pulsing-dot") {
-        let has_round = tokens.iter().any(|&t| t == "rounded-full");
+        let has_round = tokens.contains(&"rounded-full");
         let is_small = tokens
             .iter()
             .any(|&t| matches!(t, "w-1.5" | "w-2" | "w-2.5" | "w-3" | "h-1.5" | "h-2" | "h-2.5" | "h-3"));
@@ -2149,7 +2150,7 @@ pub fn rewrite_tailwind_class_attr(
     let mut kept: Vec<String> = tokens
         .iter()
         .enumerate()
-        .filter_map(|(i, &t)| (!remove_indices.contains(&i)).then(|| t.to_string()))
+        .filter(|&(i, &_t)| !remove_indices.contains(&i)).map(|(_i, &t)| t.to_string())
         .collect();
     kept.extend(added_tokens);
     let primary_rule = reasons[0].0;
@@ -2567,9 +2568,9 @@ pub fn rewrite_prose_em_dashes(raw: &str) -> Option<String> {
 
     // Case 1: Exactly two em-dashes forming a parenthetical aside `left — mid — right`.
     if parts.len() == 3 {
-        let left = parts[0].trim_end_matches(|c| c == ' ' || c == '\t');
+        let left = parts[0].trim_end_matches([' ', '\t']);
         let mid = parts[1].trim();
-        let right = parts[2].trim_start_matches(|c| c == ' ' || c == '\t');
+        let right = parts[2].trim_start_matches([' ', '\t']);
         if !left.is_empty() && !mid.is_empty() && !right.is_empty() {
             let out = if mid.contains(',') {
                 format!("{left} ({mid}) {right}")
@@ -2585,8 +2586,8 @@ pub fn rewrite_prose_em_dashes(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(working.len());
     out.push_str(parts[0]);
     for seg in &parts[1..] {
-        let left_trimmed = out.trim_end_matches(|c| c == ' ' || c == '\t').len();
-        let right_trimmed = seg.trim_start_matches(|c| c == ' ' || c == '\t');
+        let left_trimmed = out.trim_end_matches([' ', '\t']).len();
+        let right_trimmed = seg.trim_start_matches([' ', '\t']);
         if left_trimmed > 0 && !right_trimmed.is_empty() {
             out.truncate(left_trimmed);
             if comma_safe_after_dash(right_trimmed) {

@@ -635,6 +635,7 @@ impl Session {
 /// Outcome of a non-interactive background credential load, distinguishing a
 /// transient lock contention / deadline miss or signed-out state from a
 /// credential/keychain refusal.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum UploadLoad {
     Ready(Session),
     /// Not signed in (no recorded sign-in or signed out).
@@ -1532,6 +1533,7 @@ mod migration_tests {
         cleanup_attempts: usize,
         stderr: Vec<String>,
         /// Optional hook run on the second `try_state` call (inside the lock) to simulate a racing migrator or logout.
+        #[allow(clippy::type_complexity)]
         on_second_state_read: Option<Box<dyn FnOnce(&Store)>>,
         state_reads: usize,
     }

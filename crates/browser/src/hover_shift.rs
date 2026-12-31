@@ -418,6 +418,7 @@ fn read(page: &mut Page<'_>, k: usize) -> Result<Option<Measure>, CdpError> {
 /// initial `rest` snapshot, then release forced states. Only performs the
 /// post-release rest check when a shift was detected, keeping quiet controls
 /// fast while still suppressing moving carousels/tickers.
+#[allow(clippy::type_complexity)]
 fn element(
     page: &mut Page<'_>,
     k: usize,

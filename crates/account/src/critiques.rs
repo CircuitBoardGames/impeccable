@@ -273,7 +273,7 @@ pub(crate) fn send(
             .filter(|d| !d.is_zero())
     };
     let wait = left().ok_or(Stop::Slow)?;
-    let session = Session::load_for_upload(&account, wait).ok_or(Stop::Unreadable)?;
+    let session = Session::load_for_upload(account, wait).ok_or(Stop::Unreadable)?;
     let has_scope =
         |s: &crate::store::State| s.scopes.iter().any(|s| s == crate::oauth::CRITIQUES_SCOPE);
     // A service that does not take critiques at all has nothing to sign in for.
@@ -287,7 +287,7 @@ pub(crate) fn send(
             .flatten()
             .is_some()
             || (crate::stale_grant::offers(
-                &account,
+                account,
                 crate::oauth::CRITIQUES_SCOPE,
                 left().unwrap_or_default(),
             ) && {
@@ -297,15 +297,15 @@ pub(crate) fn send(
         let say = offered && enabled(io);
         // A quiet save prints nothing, so the shared notice stays owed.
         if say && !quiet {
-            crate::stale_grant::mark_shown(&account, state.login);
+            crate::stale_grant::mark_shown(account, state.login);
         }
         if say { Stop::NoScope } else { Stop::Silent }
     };
-    if !has_scope(&state) {
+    if !has_scope(state) {
         return Err(missing_scope(io));
     }
     let session = if session.existing_access_token().is_none() {
-        match crate::session::renew_for_upload(io, &account, started, budget, "critiques-refresh") {
+        match crate::session::renew_for_upload(io, account, started, budget, "critiques-refresh") {
             Some(fresh) => fresh,
             // Out of time, the refresh carries on and may still succeed.
             None if left().is_none() => return Err(Stop::Slow),
@@ -314,7 +314,7 @@ pub(crate) fn send(
     } else {
         session
     };
-    if !session.matches_upload(&state) {
+    if !session.matches_upload(state) {
         return Err(Stop::Switched);
     }
     let token = session.existing_access_token().ok_or(Stop::Expired)?;
@@ -330,7 +330,7 @@ pub(crate) fn send(
         return Err(missing_scope(io));
     }
     let wait = left().ok_or(Stop::Slow)?;
-    let answer = Client::with_deadline(&account, wait).post_json(
+    let answer = Client::with_deadline(account, wait).post_json(
         &format!("{}{path}", account.issuer),
         token,
         body,
@@ -522,6 +522,42 @@ pub fn run_refresh(args: &[String], io: &mut Io) -> i32 {
     crate::session::run_upload_refresh(args, io)
 }
 
+/// Credentials for the detached frame job: the sign-in the critique uploaded
+/// under (`login`), with `critiques:write` and the same upload opt-outs. No
+/// renewal or prompt: an expired or switched session simply drops frames.
+pub fn frame_session(io: &Io, login: u64, wait: Duration) -> Option<Session> {
+    let (account, state) = ready(io, Some(&io.cwd)).ok()?;
+    let session = Session::load_for_upload(&account, wait)?;
+    if !session.matches_upload(&state)
+        || session.state.login != login
+        || !session.state.scopes.iter().any(|s| s == crate::oauth::CRITIQUES_SCOPE)
+        || session.existing_access_token().is_none()
+    { return None; }
+    Some(session)
+}
+
+/// One frame request, ordered against `critiques off` and `forget` like a
+/// report upload: it rechecks the sign-in and consent under the upload lock
+/// and sends while holding it. `None` when any check fails or the lock is busy.
+pub fn frame_request<R>(
+    io: &Io,
+    login: u64,
+    wait: Duration,
+    send: impl FnOnce(&Client, &str) -> R,
+) -> Option<R> {
+    // Under the lock, like a report upload: two seconds at most, so `critiques
+    // off` and `forget`, which wait three, always get their turn.
+    let wait = wait.min(Duration::from_secs(2));
+    let session = frame_session(io, login, wait)?;
+    let account = session.account();
+    let _admission = crate::store::Store::critique_lock_for(&account.home, Duration::ZERO).ok()?;
+    // Under the lock `uploads off screenshots` also takes: a switch turned off while this job waited stops it here.
+    if !enabled(io) || !crate::uploads::allowed(io, crate::uploads::Kind::Screenshots, None) {
+        return None;
+    }
+    Some(send(&Client::with_deadline(account, wait), session.existing_access_token()?))
+}
+
 #[cfg(test)]
 mod preference_tests {
     use super::*;
@@ -581,40 +617,4 @@ mod preference_tests {
         assert!(!enabled(&io));
         std::fs::remove_dir_all(home).unwrap();
     }
-}
-
-/// Credentials for the detached frame job: the sign-in the critique uploaded
-/// under (`login`), with `critiques:write` and the same upload opt-outs. No
-/// renewal or prompt: an expired or switched session simply drops frames.
-pub fn frame_session(io: &Io, login: u64, wait: Duration) -> Option<Session> {
-    let (account, state) = ready(io, Some(&io.cwd)).ok()?;
-    let session = Session::load_for_upload(&account, wait)?;
-    if !session.matches_upload(&state)
-        || session.state.login != login
-        || !session.state.scopes.iter().any(|s| s == crate::oauth::CRITIQUES_SCOPE)
-        || session.existing_access_token().is_none()
-    { return None; }
-    Some(session)
-}
-
-/// One frame request, ordered against `critiques off` and `forget` like a
-/// report upload: it rechecks the sign-in and consent under the upload lock
-/// and sends while holding it. `None` when any check fails or the lock is busy.
-pub fn frame_request<R>(
-    io: &Io,
-    login: u64,
-    wait: Duration,
-    send: impl FnOnce(&Client, &str) -> R,
-) -> Option<R> {
-    // Under the lock, like a report upload: two seconds at most, so `critiques
-    // off` and `forget`, which wait three, always get their turn.
-    let wait = wait.min(Duration::from_secs(2));
-    let session = frame_session(io, login, wait)?;
-    let account = session.account();
-    let _admission = crate::store::Store::critique_lock_for(&account.home, Duration::ZERO).ok()?;
-    // Under the lock `uploads off screenshots` also takes: a switch turned off while this job waited stops it here.
-    if !enabled(io) || !crate::uploads::allowed(io, crate::uploads::Kind::Screenshots, None) {
-        return None;
-    }
-    Some(send(&Client::with_deadline(account, wait), session.existing_access_token()?))
 }

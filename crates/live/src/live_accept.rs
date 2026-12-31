@@ -765,7 +765,7 @@ fn check_marker_lines(id: &str, lines: &[String]) -> Result<(), String> {
                 let line = line.trim();
                 let clean = [("<!--", "-->"), ("{/*", "*/}")].iter().any(|(open, close)| {
                     line.strip_prefix(*open).and_then(|body| body.strip_suffix(*close))
-                        .map_or(false, |body| body.trim() == marker)
+                        .is_some_and(|body| body.trim() == marker)
                 });
                 if !clean {
                     return Err(MARKERS_SHARE_LINE.to_string());

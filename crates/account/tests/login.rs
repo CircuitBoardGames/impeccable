@@ -13,7 +13,7 @@ fn login_round_trip_stores_a_private_sign_in() {
     let fake = Fake::start();
     let env = fake.env("round-trip");
     let done = login(&env, &mut |url| browser(url), WAIT).expect("login");
-    assert_eq!(done.entitlement.unwrap().pro, true);
+    assert!(done.entitlement.unwrap().pro);
     let account = Account::from_env(&env).unwrap();
     assert!(Session::load(&account).is_ok());
     #[cfg(unix)]

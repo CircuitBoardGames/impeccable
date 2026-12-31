@@ -119,7 +119,7 @@ pub fn flat_type_hierarchy_severity_for_doc(doc: &StaticDocument) -> Option<&'st
 }
 
 fn is_in_footer_landmark(el: &StaticElement<'_>) -> bool {
-    let mut current = Some(el.clone());
+    let mut current = Some(*el);
     while let Some(node) = current {
         if node.tag_lower() == "footer"
             || node.get_attribute("role").is_some_and(|role| {

@@ -983,11 +983,10 @@ fn is_simple_compound_selector(selector: &str) -> bool {
             ']' => bracket_depth = bracket_depth.saturating_sub(1),
             '(' => paren_depth += 1,
             ')' => paren_depth = paren_depth.saturating_sub(1),
-            c if bracket_depth == 0 && paren_depth == 0 => {
-                if c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~' | ',') {
+            c if bracket_depth == 0 && paren_depth == 0
+                && (c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~' | ',')) => {
                     return false;
                 }
-            }
             _ => {}
         }
     }
@@ -1295,6 +1294,7 @@ fn walk_list(
     walk_list_nested(list, at_rule_stack, &[], rules, order, url_base, 0);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_style_children(
     children: &[Node],
     at_rule_stack: &[String],

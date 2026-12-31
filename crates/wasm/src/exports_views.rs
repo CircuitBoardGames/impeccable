@@ -156,7 +156,7 @@ mod tests {
         for kind in ["boxes", "guides", "gaps"] {
             let out = drawn(kind, &snapshot(0.0), 400, 300);
             assert_eq!(out.len(), 400 * 300 * 4, "{kind}");
-            assert!(out.chunks_exact(4).any(|p| p[..3] != [255, 255, 255]), "{kind} drew something");
+            assert!(out.as_chunks::<4>().0.iter().any(|p| p[..3] != [255, 255, 255]), "{kind} drew something");
         }
         // A picture at half the CSS size draws at half the scale: the first bar's left edge is at x 50, not 100.
         let half = drawn("boxes", &snapshot(0.0), 200, 150);
@@ -174,13 +174,13 @@ mod tests {
     #[test]
     fn guides_draw_the_same_picture_wherever_the_page_is_scrolled() {
         let top = drawn("guides", &snapshot(0.0), 400, 300);
-        let red = top.chunks_exact(4).filter(|p| p[0] > 180 && p[1] < 70 && p[2] < 70).count();
+        let red = top.as_chunks::<4>().0.iter().filter(|p| p[0] > 180 && p[1] < 70 && p[2] < 70).count();
         assert!(red > 50, "the miss is called out ({red} red px)");
         assert!(drawn("guides", &snapshot(900.0), 400, 300) == top, "scrolled 900 px, the same picture");
         // Scrolled so the two bars it should meet are above the picture and the one that's off is at its top: still
         // called out where it is.
         let past = drawn("guides", &snapshot_at(1000.0, -140.0), 400, 300);
-        let red = past.chunks_exact(4).filter(|p| p[0] > 180 && p[1] < 70 && p[2] < 70).count();
+        let red = past.as_chunks::<4>().0.iter().filter(|p| p[0] > 180 && p[1] < 70 && p[2] < 70).count();
         assert!(red > 50, "the miss is called out with its anchors scrolled away ({red} red px)");
     }
 }

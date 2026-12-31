@@ -536,7 +536,7 @@ fn report_after_sign_in(io: &mut Io, done: &LoggedIn, env: &std::collections::Ha
         {
             match &done.entitlement {
                 Ok(Entitlement { pro: true, .. }) => {
-                    let outcome = pro::refresh(&done.account, &pro::verify::pinned_keys(&env));
+                    let outcome = pro::refresh(&done.account, &pro::verify::pinned_keys(env));
                     pro::report_after_sign_in(io, &outcome);
                 }
                 Ok(_) => {
@@ -728,7 +728,7 @@ pub fn run_whoami(args: &[String], io: &mut Io) -> i32 {
             }
         }
         io.out(&format!("{v}\n"));
-        return if matches!(result, Ok(_)) { 0 } else { 1 };
+        return if result.is_ok() { 0 } else { 1 };
     }
     match result {
         Ok(e) => {

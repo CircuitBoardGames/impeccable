@@ -182,7 +182,7 @@ pub(super) fn resolve(files: Vec<SourceFile>, queries: &[String], tag: Option<&s
         for components_pass in [false, true] {
             if components_pass && !component_fallback_allowed(queries, tag, dialect) { break; }
             // The first pass took the elements of the tag itself.
-            let accepts = |n: &Token| tag.map_or(true, |tag| renders_tag(&n.name, tag, components_pass) && !(components_pass && renders_tag(&n.name, tag, false)))
+            let accepts = |n: &Token| tag.is_none_or(|tag| renders_tag(&n.name, tag, components_pass) && !(components_pass && renders_tag(&n.name, tag, false)))
                 && !(components_pass && holds_nested_element(&masked.as_deref().unwrap_or(&source)[n.start..n.end]));
             let opener_query = queries.iter().position(|q| ts.iter().any(|n| !n.close
                 && accepts(n)
@@ -200,7 +200,7 @@ pub(super) fn resolve(files: Vec<SourceFile>, queries: &[String], tag: Option<&s
                         let at = t.end + offset;
                         !ts[ti + 1..].iter().enumerate().any(|(i, n)| !n.close
                             && n.start < end && n.start <= at
-                            && ends[ti + 1 + i].map_or(true, |child_end| at < child_end))
+                            && ends[ti + 1 + i].is_none_or(|child_end| at < child_end))
                     }))
                 };
                 let Some(rank) = rank else { continue };
@@ -221,11 +221,11 @@ pub(super) fn resolve(files: Vec<SourceFile>, queries: &[String], tag: Option<&s
                 // Check each inserted newline independently. A body parent alone
                 // cannot make an adjacent pair of inline siblings whitespace-safe.
                 let left_safe = before.trim().is_empty() || before.ends_with(char::is_whitespace)
-                    || (is_block(t) && ts.iter().filter(|n| n.end <= t.start && n.end > ls).last()
-                        .map_or(false, |n| is_block(n)));
+                    || (is_block(t) && ts.iter().rfind(|n| n.end <= t.start && n.end > ls)
+                        .is_some_and(&is_block));
                 let right_safe = after.trim().is_empty() || after.starts_with(char::is_whitespace)
                     || (is_block(t) && ts.iter().find(|n| n.start >= end && n.start < le)
-                        .map_or(false, |n| is_block(n)));
+                        .is_some_and(is_block));
                 // JSX drops whitespace that holds a newline, so a split is safe only
                 // where the element touches a tag or an expression container (or the
                 // line's edge): never next to text, a space, or a JS keyword such as
@@ -243,7 +243,7 @@ pub(super) fn resolve(files: Vec<SourceFile>, queries: &[String], tag: Option<&s
     }
     let text = text.filter(|t| !t.trim().is_empty());
     let normalize = |s: &str| WS_RUN_RE.replace_all(&s.to_lowercase(), " ").trim().to_string();
-    let carries_text = |files: &[SourceFile], c: &Candidate| text.map_or(false, |text| {
+    let carries_text = |files: &[SourceFile], c: &Candidate| text.is_some_and(|text| {
         let source = files[c.file].lines.join("\n");
         let actual = normalize(&TAG_RE.replace_all(&source[c.start..c.end], " "));
         let wanted = normalize(text);

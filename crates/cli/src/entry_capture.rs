@@ -588,6 +588,7 @@ pub fn static_inventory(root: &Path) -> Result<Vec<String>, String> {
 /// On a landscape comp, desktop (1440 wide at the comp's aspect) matches the comp
 /// and mobile reflows. On a portrait comp, mobile (390 wide at the comp's aspect)
 /// matches the comp and desktop renders at 1440x900 as the reflow frame.
+#[allow(clippy::type_complexity)]
 fn responsive_frames(width: f64, height: f64, portrait: bool) -> (Vec<(&'static str, Option<[u32; 2]>)>, &'static str) {
     if portrait {
         (

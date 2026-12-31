@@ -21,7 +21,7 @@ fn terms(input: &mut Parser<'_, '_>, depth: usize) -> Vec<Term> {
     while let Ok(token) = input.next().cloned() {
         out.push(match token {
             Token::Ident(s) => Term::Ident(s.to_ascii_lowercase()),
-            Token::Number { value, .. } if value == 0.0 => Term::Length(0.0),
+            Token::Number { value: 0.0, .. } => Term::Length(0.0),
             Token::Dimension { value, unit, .. } => {
                 let scale = match unit.to_ascii_lowercase().as_str() {
                     "px" => 1.0,
@@ -174,7 +174,7 @@ fn condition(t: &[Term]) -> Option<bool> {
             Some(!feature(inner).or_else(|| condition(inner))?)
         }
         _ => {
-            if t.len() < 3 || t.len() % 2 == 0 {
+            if t.len() < 3 || t.len().is_multiple_of(2) {
                 return None;
             }
             let is_and = ident(&t[1], "and");
@@ -182,7 +182,7 @@ fn condition(t: &[Term]) -> Option<bool> {
                 return None;
             }
             let mut value = condition(&t[..1])?;
-            for chunk in t[1..].chunks_exact(2) {
+            for chunk in t[1..].as_chunks::<2>().0 {
                 if !ident(&chunk[0], if is_and { "and" } else { "or" }) {
                     return None;
                 }
@@ -241,7 +241,7 @@ fn matches_query(t: &[Term]) -> bool {
             }
         })
     } else {
-        condition(&t) == Some(true)
+        condition(t) == Some(true)
     }
 }
 

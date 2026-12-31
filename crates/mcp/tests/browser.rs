@@ -59,7 +59,7 @@ fn lists_browser_tools_only_while_the_extension_is_connected() {
     let dir = short_dir("list");
     let socket = dir.join("browser").join("host.sock");
     let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
-    assert_eq!(names(&agent_session(&socket, &[list.clone()])[0]), ["taste.get"]);
+    assert_eq!(names(&agent_session(&socket, std::slice::from_ref(&list))[0]), ["taste.get"]);
 
     // A file left by a crashed relay is replaced, not a reason to fail.
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
@@ -477,7 +477,7 @@ fn desktop_with_chrome_lists_browser_tools_and_explains_why_bridge_is_unreachabl
         .to_string(),
     )
     .unwrap();
-    let conflicted = session_with_env(Some(&socket), &env, &home, &[open.clone()]);
+    let conflicted = session_with_env(Some(&socket), &env, &home, std::slice::from_ref(&open));
     assert_eq!(conflicted[0]["result"]["isError"].as_bool(), Some(true));
     let conflict_text = conflicted[0]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(conflict_text.contains(&conflict_manifest.display().to_string()), "{conflict_text}");

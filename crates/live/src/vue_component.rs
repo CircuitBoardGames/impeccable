@@ -200,12 +200,10 @@ pub fn scaffold(
             "componentDir":relative,"componentDirAbs":jsp::to_posix(&directory.to_string_lossy()),"runtimeModule":format!("/{runtime}"),"runtimeModuleAbs":jsp::join(&[cwd,&runtime])});
             for n in 1..=count {
                 let variant = format!("<script setup>\n{script}\n</script>\n<template>\n{markup}\n</template>\n<style scoped>\n{seed}\n</style>\n");
-                if let Err(error) = analyze(&variant, &source_file, cwd).and_then(|_| {
+                analyze(&variant, &source_file, cwd).and_then(|_| {
                     std::fs::write(directory.join(format!("v{n}.vue")), &variant)
                         .map_err(|e| e.to_string())
-                }) {
-                    return Err(error);
-                }
+                })?;
             }
             std::fs::write(
                 directory.join("manifest.json"),
@@ -497,9 +495,7 @@ pub fn inline_vue_component_accept(
     let scoped = before["styles"]
         .as_array()
         .into_iter()
-        .flatten()
-        .filter(|s| s["scoped"] == true)
-        .last();
+        .flatten().rfind(|s| s["scoped"] == true);
     let (replaced, appended);
     let mut suffix = String::new();
     if let Some(block) = scoped {
@@ -513,7 +509,7 @@ pub fn inline_vue_component_accept(
         appended = merged.2;
         suffix = format!("\n<style scoped>\n{}\n</style>\n", merged.0);
     }
-    edits.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0.start));
     let mut accepted = source.clone();
     for (location, replacement) in edits {
         accepted.replace_range(location, &replacement);

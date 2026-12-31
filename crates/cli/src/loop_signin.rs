@@ -15,6 +15,7 @@
 use impeccable_common::Io;
 use std::path::Path;
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// CLI has no stored session for the target account: nothing attempted.

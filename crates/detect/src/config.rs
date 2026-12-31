@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::jsp;
-use crate::util::{as_plain_object, js_string, re, read_json, D, DOT, WS};
+use crate::util::{as_plain_object, js_string, re, read_json, DOT};
 
 /// JS: impeccable-config.mjs#getConfigPath
 pub fn get_config_path(root: &str) -> String {

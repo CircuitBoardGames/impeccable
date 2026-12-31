@@ -561,7 +561,7 @@ pub(crate) fn agents_with_loop(
     }
     let mut seen: Vec<&Proc> = procs.values().filter(|p| harness_of(p).is_some() && !parents.contains(&p.pid)).collect();
     // A harness's own helpers (a child of the same harness) are one agent, not two.
-    seen.retain(|p| procs.get(&p.ppid).map_or(true, |parent| harness_of(parent).is_none()));
+    seen.retain(|p| procs.get(&p.ppid).is_none_or(|parent| harness_of(parent).is_none()));
     seen.sort_by_key(|p| p.pid);
     for p in seen {
         let harness = harness_of(p).unwrap_or("agent");

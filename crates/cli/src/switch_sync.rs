@@ -251,41 +251,6 @@ fn user_launcher_exists(settings: &std::path::Path) -> bool {
     false
 }
 
-#[cfg(test)]
-mod tests {
-    // Catches (#1862 review): a home with an apostrophe (/Users/O'Brien) read as /Users/O, so a
-    // working user-level hook counted as missing.
-    #[test]
-    fn the_launcher_path_survives_an_apostrophe() {
-        assert_eq!(super::first_quoted("[ ! -f '/Users/O'\\''Brien/l' ] || '/Users/O'\\''Brien/l' hook").as_deref(), Some("/Users/O'Brien/l"));
-        assert_eq!(super::first_quoted("[ ! -f \"C:/Users/a/l\" ] || \"C:/Users/a/l\" hook").as_deref(), Some("C:/Users/a/l"));
-    }
-
-    // Catches (REN-2509, Greptile) Antigravity's Loop line dropped from ~/.gemini/GEMINI.md by the next refresh,
-    // which read that file as Gemini CLI's alone; and (REN-3045) the line kept there for Gemini CLI, which has no Loop.
-    #[test]
-    fn gemini_md_keeps_the_loop_line_while_antigravity_is_connected() {
-        let connected = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        assert!(super::keeps_loop_line("Gemini CLI", &connected(&["antigravity"])));
-        assert!(!super::keeps_loop_line("Gemini CLI", &connected(&["gemini"])));
-        assert!(!super::keeps_loop_line("Gemini CLI", &connected(&["claude", "codex"])));
-        assert!(super::keeps_loop_line("Claude Code", &connected(&["claude"])));
-        assert!(!super::keeps_loop_line("Claude Code", &connected(&["antigravity"])));
-    }
-
-    // Catches (REN-2877, impeccable-lead) a `loop connect` undone in silence by the next refresh because the
-    // page's set lacks Loop.
-    #[test]
-    fn a_loop_connected_agent_keeps_the_loop_line_whatever_the_page_holds() {
-        assert_eq!(super::file_set(&["use"], false, true), vec!["use", "loop"]);
-        // Where the hook is the one source, it carries the Loop line instead (Paul, #1862: only do one).
-        assert!(super::file_set(&["use"], true, true).is_empty());
-        assert_eq!(super::file_set(&["use", "loop"], false, true), vec!["use", "loop"]);
-        assert_eq!(super::file_set(&["use"], false, false), vec!["use"]);
-        assert!(super::file_set(&["use"], true, false).is_empty());
-    }
-}
-
 /// Whether the rule file listed as `agent` may hold the Loop line, the page's switch included. GEMINI.md's only Loop
 /// reader is Antigravity, so it may exactly while Antigravity is connected (`keeps`): Gemini CLI reads it too and has
 /// no Loop. Any other file may where its harness is offered Loop; Copilot's and opencode's aren't.
@@ -344,4 +309,39 @@ fn loop_connected_agents(io: &Io) -> Vec<String> {
         .filter(|a| a["connected"] == true && a["mcp"] == "registered")
         .filter_map(|a| a["agent"].as_str().map(str::to_string))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    // Catches (#1862 review): a home with an apostrophe (/Users/O'Brien) read as /Users/O, so a
+    // working user-level hook counted as missing.
+    #[test]
+    fn the_launcher_path_survives_an_apostrophe() {
+        assert_eq!(super::first_quoted("[ ! -f '/Users/O'\\''Brien/l' ] || '/Users/O'\\''Brien/l' hook").as_deref(), Some("/Users/O'Brien/l"));
+        assert_eq!(super::first_quoted("[ ! -f \"C:/Users/a/l\" ] || \"C:/Users/a/l\" hook").as_deref(), Some("C:/Users/a/l"));
+    }
+
+    // Catches (REN-2509, Greptile) Antigravity's Loop line dropped from ~/.gemini/GEMINI.md by the next refresh,
+    // which read that file as Gemini CLI's alone; and (REN-3045) the line kept there for Gemini CLI, which has no Loop.
+    #[test]
+    fn gemini_md_keeps_the_loop_line_while_antigravity_is_connected() {
+        let connected = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(super::keeps_loop_line("Gemini CLI", &connected(&["antigravity"])));
+        assert!(!super::keeps_loop_line("Gemini CLI", &connected(&["gemini"])));
+        assert!(!super::keeps_loop_line("Gemini CLI", &connected(&["claude", "codex"])));
+        assert!(super::keeps_loop_line("Claude Code", &connected(&["claude"])));
+        assert!(!super::keeps_loop_line("Claude Code", &connected(&["antigravity"])));
+    }
+
+    // Catches (REN-2877, impeccable-lead) a `loop connect` undone in silence by the next refresh because the
+    // page's set lacks Loop.
+    #[test]
+    fn a_loop_connected_agent_keeps_the_loop_line_whatever_the_page_holds() {
+        assert_eq!(super::file_set(&["use"], false, true), vec!["use", "loop"]);
+        // Where the hook is the one source, it carries the Loop line instead (Paul, #1862: only do one).
+        assert!(super::file_set(&["use"], true, true).is_empty());
+        assert_eq!(super::file_set(&["use", "loop"], false, true), vec!["use", "loop"]);
+        assert_eq!(super::file_set(&["use"], false, false), vec!["use"]);
+        assert!(super::file_set(&["use"], true, false).is_empty());
+    }
 }

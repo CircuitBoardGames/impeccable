@@ -19,7 +19,7 @@
 
 use impeccable_common::Io;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const USAGE: &str = "Usage: impeccable designer [--wait | next | answer <drawId> <file> | applied <txId> | stop]
 
@@ -39,8 +39,10 @@ Lets Impeccable Loop ask your coding agent for versions of what you pick in your
 /// One version, its HTML and CSS together.
 const VERSION_MAX: usize = 64 * 1024;
 /// One wire line: room for three full versions after JSON escaping.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const LINE_MAX: usize = 1024 * 1024;
 /// How long `next` waits before answering `idle`, under an agent's usual two-minute tool limit.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const NEXT_WAIT_SECS: u64 = 90;
 
 /// How this binary is spelled in the commands it prints: the launcher's IMPECCABLE_SELF (the npm
@@ -203,7 +205,7 @@ fn unrooted(css: &str) -> Option<String> {
             let rest = &text[pos..];
             let stop = scan(rest, |_, ch| ch == '{' || ch == ';' || ch == '}');
             let prelude = rest[..stop].trim_matches(WS);
-            let Some(ch) = rest[stop..].chars().next() else { return None };
+            let ch = rest[stop..].chars().next()?;
             if ch != '{' {
                 pos += stop + 1;
                 continue;
@@ -455,6 +457,7 @@ pub mod owner {
 }
 
 /// Loop's socket for this account's service: staging's when the CLI is pointed at staging.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn loop_socket(io: &Io) -> Option<PathBuf> {
     if let Some(p) = io.env("IMPECCABLE_LOOP_DESIGNER_SOCK").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p));

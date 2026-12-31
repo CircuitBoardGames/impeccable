@@ -176,7 +176,7 @@ fn only_a_keyed_post_takes_the_delivered_round() {
         let take = |target: &str, origin: &str| raw_request(port, "POST", target, &[("Origin", origin)], None).0;
         let own = format!("http://127.0.0.1:{port}");
         let first = get("/");
-        assert!(first.contains("First hand") && !first.contains("awaitNextRound(false, "), "a page with nothing to wait for");
+        assert!(first.contains("First hand") && !first.contains("awaitNextRound('', "), "a page with nothing to wait for");
         assert!(get("/next-status?round=1").contains(r#"{"ready":false}"#));
 
         std::fs::write(&next, round("Second hand")).unwrap();
@@ -184,7 +184,7 @@ fn only_a_keyed_post_takes_the_delivered_round() {
             let page = get("/");
             assert!(next.exists(), "a GET leaves the round");
             // What came up in between waits for the round, and long enough.
-            assert!(page.contains("First hand") && page.contains("awaitNextRound(false, 600000)") && page.contains("/next-round' + keyQ"));
+            assert!(page.contains("First hand") && page.contains("awaitNextRound('', 600000)") && page.contains("/next-round' + keyQ"));
         }
         assert_eq!((take("/next-round", &own), take("/next-round?key=k", "https://evil.example")), (401, 403));
         assert!(next.exists() && get("/next-status?round=1").contains(r#"{"ready":true}"#));
@@ -195,11 +195,11 @@ fn only_a_keyed_post_takes_the_delivered_round() {
         assert!(get("/next-status?round=1").contains(r#"{"ready":true}"#));
         assert_eq!(take("/next-round?key=k", &own), 204);
         let second = get("/");
-        assert!(second.contains("Second hand") && second.contains("/next-status?round=2") && !second.contains("awaitNextRound(false, "));
+        assert!(second.contains("Second hand") && second.contains("/next-status?round=2") && !second.contains("awaitNextRound('', "));
         assert!(get("/next-status?round=2").contains(r#"{"ready":false}"#));
 
         // A tab that still shows the first hand: `a` is a card of this hand too, and another one.
-        assert!(second.contains("'round=2'") && second.contains("res.status === 409"));
+        assert!(second.contains("'round=2'") && second.contains("why.status === 409"));
         let pick = |round: u8| raw_request(port, "POST", &format!("/answer?key=k&round={round}"), &[("Content-Type", "application/json")], Some(r#"{"optionId":"a"}"#)).0;
         assert_eq!(pick(1), 409);
         assert!(!questions.join("k.answer.json").exists());

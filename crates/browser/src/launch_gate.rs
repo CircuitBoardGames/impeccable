@@ -202,11 +202,10 @@ fn ensure_safe_slot_dir(dir: &Path) -> bool {
                 use std::os::unix::fs::DirBuilderExt;
                 let mut b = std::fs::DirBuilder::new();
                 b.mode(0o700);
-                if b.create(dir).is_err() {
-                    if std::fs::symlink_metadata(dir).is_err() {
+                if b.create(dir).is_err()
+                    && std::fs::symlink_metadata(dir).is_err() {
                         return false;
                     }
-                }
             }
             #[cfg(not(unix))]
             {
@@ -510,6 +509,7 @@ mod tests {
             Ok(Some(_held)) => {
                 if mode == "hold-with-grandchild" {
                     let exe = std::env::current_exe().expect("current_exe");
+                    #[allow(clippy::zombie_processes)] // it is to outlive this one
                     let mut sleeper = Command::new(exe)
                         .args([
                             "--exact",

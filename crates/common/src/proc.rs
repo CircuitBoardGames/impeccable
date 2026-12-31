@@ -263,6 +263,32 @@ pub fn tool_on_path(tool: &str) -> bool {
     cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
+/// Start a silent detached copy of this executable; never wait for its work.
+pub fn spawn_refresh_args(
+    io: &crate::Io,
+    cwd: &std::path::Path,
+    verb: &str,
+    args: &[&str],
+) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg(verb).args(args)
+        .current_dir(cwd)
+        .envs(&io.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    detach(&mut cmd);
+    let _ = spawn_worker(&mut cmd);
+}
+
+#[cfg(not(windows))]
+pub fn spawn_worker(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    cmd.spawn()
+}
+
 #[cfg(windows)]
 mod win {
     #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
@@ -320,32 +346,6 @@ mod tests {
         let mut child = cmd.spawn().expect("detached spawn");
         let _ = child.wait();
     }
-}
-
-/// Start a silent detached copy of this executable; never wait for its work.
-pub fn spawn_refresh_args(
-    io: &crate::Io,
-    cwd: &std::path::Path,
-    verb: &str,
-    args: &[&str],
-) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let mut cmd = Command::new(exe);
-    cmd.arg(verb).args(args)
-        .current_dir(cwd)
-        .envs(&io.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    detach(&mut cmd);
-    let _ = spawn_worker(&mut cmd);
-}
-
-#[cfg(not(windows))]
-pub fn spawn_worker(cmd: &mut Command) -> std::io::Result<std::process::Child> {
-    cmd.spawn()
 }
 
 #[cfg(windows)]

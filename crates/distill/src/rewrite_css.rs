@@ -80,7 +80,7 @@ pub struct CssRewriteCtx<'a> {
 impl<'a> CssRewriteCtx<'a> {
     pub fn allows(&self, rule_id: &str) -> bool {
         self.rules_filter
-            .map_or(true, |set| set.contains(rule_id))
+            .is_none_or(|set| set.contains(rule_id))
     }
 
     pub fn has_dom(&self) -> bool {
@@ -321,9 +321,7 @@ pub fn extract_trailing_single_class(selector: &str) -> Option<String> {
         return None;
     }
     let last_part = trimmed
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~'))
-        .filter(|s| !s.is_empty())
-        .last()?;
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~')).rfind(|s| !s.is_empty())?;
     // Strip optional trailing Vue/Svelte scoped attribute qualifier (`[data-v-...]`).
     let stripped = last_part.split('[').next().unwrap_or(last_part);
     let cls = stripped.strip_prefix('.')?;
@@ -513,16 +511,14 @@ fn extract_state_series_stem(selector: &str) -> Option<String> {
     let base = strip_all_state_pseudos(trimmed);
     let last = base
         .trim()
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~'))
-        .filter(|s| !s.is_empty())
-        .last()?;
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~')).rfind(|s| !s.is_empty())?;
     if !last.starts_with('.') {
         return None;
     }
     // Take first class token before any chained `.mod` or `[attr]` or `:pseudo`.
     let rest = &last[1..];
     let first_end = rest
-        .find(|c: char| matches!(c, '.' | '[' | ':' | '#'))
+        .find(['.', '[', ':', '#'])
         .unwrap_or(rest.len());
     let first_cls = &rest[..first_end];
     if first_cls.is_empty() {
@@ -1093,15 +1089,13 @@ fn cleanup_orphan_pseudo_modifiers(
         };
         for part in split_top_level_commas(&rule.selector) {
             let trimmed = part.trim();
-            if trimmed.ends_with("::before")
+            if (trimmed.ends_with("::before")
                 || trimmed.ends_with("::after")
                 || trimmed.ends_with(":before")
-                || trimmed.ends_with(":after")
-            {
-                if !deleted_pseudos.iter().any(|(s, _)| s == trimmed) {
+                || trimmed.ends_with(":after"))
+                && !deleted_pseudos.iter().any(|(s, _)| s == trimmed) {
                     deleted_pseudos.push((trimmed.to_string(), edit.rule.clone()));
                 }
-            }
         }
     }
     if deleted_pseudos.is_empty() {
@@ -2018,7 +2012,7 @@ pub fn cleanup_empty_at_rules(
             // Only collapse `@media` blocks where our edits actually touched the inside.
             let inside_edits: Vec<SpanEdit> = edits
                 .iter()
-                .filter(|e| e.start >= abs_open + 1 && e.end <= abs_close - 1)
+                .filter(|e| e.start > abs_open && e.end < abs_close)
                 .cloned()
                 .collect();
             if inside_edits.is_empty() {
@@ -2041,7 +2035,7 @@ pub fn cleanup_empty_at_rules(
                 let (del_start, del_end) =
                     expand_whole_line_deletion(source, abs_at_start, abs_close);
                 // Replace the inner edits with one clean deletion of the emptied `@media` block.
-                edits.retain(|e| !(e.start >= abs_open + 1 && e.end <= abs_close - 1));
+                edits.retain(|e| !(e.start > abs_open && e.end < abs_close));
                 edits.push(SpanEdit {
                     start: del_start,
                     end: del_end,
@@ -2206,9 +2200,7 @@ fn selector_has_other_css_rules(
     for part in split_top_level_commas(&rule.selector) {
         let base = strip_all_state_pseudos(&part);
         if let Some(last) = base
-            .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~'))
-            .filter(|s| !s.is_empty())
-            .last()
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~')).rfind(|s| !s.is_empty())
         {
             for cls in last.split('.').skip(1) {
                 let clean = cls.split([':', '[']).next().unwrap_or("");
@@ -2663,7 +2655,7 @@ fn collect_doc_script_toggled_classes(docs: &[&StaticDocument]) -> HashSet<Strin
                 for (idx, _) in js.match_indices(needle) {
                     if let Some(inner) = extract_balanced_paren_inner(&js[idx + needle.len()..]) {
                         if let Some(first) = split_commas_quoted(inner).into_iter().next() {
-                            push_lit(&first, &mut toggled);
+                            push_lit(first, &mut toggled);
                         }
                     }
                 }
@@ -2673,7 +2665,7 @@ fn collect_doc_script_toggled_classes(docs: &[&StaticDocument]) -> HashSet<Strin
                     extract_balanced_paren_inner(&js[idx + "classList.replace(".len()..])
                 {
                     for arg in split_commas_quoted(inner).into_iter().take(2) {
-                        push_lit(&arg, &mut toggled);
+                        push_lit(arg, &mut toggled);
                     }
                 }
             }
@@ -2681,7 +2673,7 @@ fn collect_doc_script_toggled_classes(docs: &[&StaticDocument]) -> HashSet<Strin
                 for (idx, _) in js.match_indices(needle) {
                     if let Some(inner) = extract_balanced_paren_inner(&js[idx + needle.len()..]) {
                         for arg in split_commas_quoted(inner) {
-                            push_lit(&arg, &mut added);
+                            push_lit(arg, &mut added);
                         }
                     }
                 }
@@ -2690,7 +2682,7 @@ fn collect_doc_script_toggled_classes(docs: &[&StaticDocument]) -> HashSet<Strin
                 for (idx, _) in js.match_indices(needle) {
                     if let Some(inner) = extract_balanced_paren_inner(&js[idx + needle.len()..]) {
                         for arg in split_commas_quoted(inner) {
-                            push_lit(&arg, &mut removed);
+                            push_lit(arg, &mut removed);
                         }
                     }
                 }
@@ -3346,6 +3338,7 @@ fn collapse_dead_css_rule_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_checks_for_rule(
     rule: &CssRuleSpan,
     all_rules: &[CssRuleSpan],
@@ -3830,9 +3823,7 @@ pub fn parse_tailwind_color_spec_with_rules(spec: &str, rules: &[CssRuleSpan]) -
                 if d.prop_lower != "color" || is_transparent_color_value(&d.value_raw) {
                     continue;
                 }
-                let Some(c) = parse_color_with_rule_context(&d.value_raw, Some(r), rules) else {
-                    return None;
-                };
+                let c = parse_color_with_rule_context(&d.value_raw, Some(r), rules)?;
                 if is_bare_utility {
                     has_bare_utility = true;
                 }
@@ -4455,9 +4446,7 @@ pub fn min_text_contrast_for_element_with_rules(
                 }
                 split_top_level_commas(&r.selector).iter().any(|part| {
                     let last = part
-                        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~'))
-                        .filter(|s| !s.is_empty())
-                        .last()
+                        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~')).rfind(|s| !s.is_empty())
                         .unwrap_or("");
                     last.split('.').skip(1).any(|c| {
                         let clean = c.split([':', '[']).next().unwrap_or("");
@@ -5879,7 +5868,7 @@ fn is_inset_side_stripe_layer(layer: &str) -> bool {
     let y = lengths[1].abs();
     let blur = lengths.get(2).copied().unwrap_or(0.0).abs();
     let spread = lengths.get(3).copied().unwrap_or(0.0).abs();
-    x >= 1.0 && x <= 12.0 && y <= 0.5 && blur <= 0.5 && spread <= 0.5
+    (1.0..=12.0).contains(&x) && y <= 0.5 && blur <= 0.5 && spread <= 0.5
 }
 
 #[allow(dead_code)]
@@ -6173,8 +6162,7 @@ fn is_companion_chromatic_halo_layer(layer: &str, is_box: bool, allow_inset: boo
         delta / (1.0 - (2.0 * lightness - 1.0).abs()).max(1e-6)
     };
     c.alpha_or_one() > 0.0
-        && lightness >= 0.35
-        && lightness <= 0.85
+        && (0.35..=0.85).contains(&lightness)
         && max_c >= 0.55
         && saturation >= 0.45
         && delta >= 0.20
@@ -6222,7 +6210,7 @@ fn element_has_visible_border_or_ring(el: &StaticElement<'_>) -> bool {
             .map(String::as_str)
             .unwrap_or(""),
     )
-    .map_or(true, |c| c.alpha_or_one() > 0.05);
+    .is_none_or(|c| c.alpha_or_one() > 0.05);
     if has_style && bw >= 0.5 && border_color_visible {
         return true;
     }
@@ -6742,9 +6730,7 @@ fn selector_is_state_flag_or_variant(
                     split_top_level_commas(&other.selector).iter().any(|op| {
                         let ob = strip_all_state_pseudos(op);
                         let ol = ob
-                            .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~'))
-                            .filter(|s| !s.is_empty())
-                            .last()
+                            .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~')).rfind(|s| !s.is_empty())
                             .unwrap_or("");
                         ol.strip_prefix('.').is_some_and(|oc| {
                             let oc_clean = oc.split(['.', ':', '[']).next().unwrap_or("");
@@ -8459,11 +8445,10 @@ fn css_rule_hides_layer(rule: &CssRuleSpan) -> bool {
                     is_abs_or_fixed = true;
                 }
             }
-            "transform" => {
-                if d.value_raw.to_ascii_lowercase().contains("translate") {
+            "transform"
+                if d.value_raw.to_ascii_lowercase().contains("translate") => {
                     has_translate = true;
                 }
-            }
             _ => {}
         }
     }
