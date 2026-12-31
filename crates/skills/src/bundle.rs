@@ -74,12 +74,13 @@ fn describe_io_error(e: &std::io::Error, url: &str, idle: std::time::Duration) -
     }
 }
 
-/// In-memory GET for the small payloads (`/api/commands`, the engine binary
-/// and its sidecars). Non-2xx → `HTTP <status>`. The bundle itself goes
+/// In-memory GET for the small payloads (`/api/commands`, the engine binary),
+/// over HTTPS only, as `download_file`: neither the URL nor a redirect may be
+/// plain HTTP (impeccable#48). Non-2xx → `HTTP <status>`. The bundle itself goes
 /// through `download_file`, which streams to disk. Reads are capped at
 /// [`MAX_DOWNLOAD_BYTES`]; a longer response is an error, not a truncation.
 pub fn download(url: &str) -> Result<Vec<u8>, String> {
-    let agent = download_agent(CONNECT_TIMEOUT, IDLE_TIMEOUT).build();
+    let agent = download_agent(CONNECT_TIMEOUT, IDLE_TIMEOUT).https_only(true).build();
     match agent.get(url).call() {
         Ok(res) => {
             let mut body = Vec::new();
