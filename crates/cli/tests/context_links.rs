@@ -400,6 +400,64 @@ fn doctor_moves_no_file_out_through_a_link() {
     assert!(repo.join(".impeccable/design.json").exists(), "control: {said}");
 }
 
+/// impeccable#190: `doctor --fix` said that it had moved or stamped a file, and `pin` that it had made one, also where it could not.
+#[test]
+fn what_could_not_be_written_is_not_said_to_be_done() {
+    let (_d, home, repo) = scratch("unwritten");
+    put(&repo.join("DESIGN.json"), "{}");
+    put(&repo.join("PRODUCT.md"), MINE);
+    let in_the_way = repo.join(".impeccable");
+    std::fs::remove_dir_all(&in_the_way).unwrap();
+    put(&in_the_way, "");
+    let mode = |readonly| {
+        let mut mode = std::fs::metadata(repo.join("PRODUCT.md")).unwrap().permissions();
+        mode.set_readonly(readonly);
+        std::fs::set_permissions(repo.join("PRODUCT.md"), mode).unwrap();
+    };
+    mode(true);
+    // Root writes a read-only file all the same.
+    let can_write = std::fs::OpenOptions::new().write(true).open(repo.join("PRODUCT.md")).is_ok();
+    let (_, said) = run(&home, &repo, &["doctor", "--fix"]);
+    assert!(!said.contains("Moved ") && said.contains("could not move DESIGN.json to .impeccable/design.json"), "{said}");
+    assert_eq!((said.contains("Stamped PRODUCT.md"), said.contains("could not write PRODUCT.md")), (can_write, !can_write), "{said}");
+    mode(false);
+    std::fs::remove_file(&in_the_way).unwrap();
+    let (_, said) = run(&home, &repo, &["doctor", "--fix"]);
+    assert!(said.contains("Moved DESIGN.json") && said.contains("Stamped PRODUCT.md") != can_write, "control: {said}");
+
+    for skills in [".claude/skills", ".cursor/skills", ".opencode/skills"] {
+        put(&repo.join(skills).join("impeccable/SKILL.md"), "x");
+    }
+    for file in [".claude/skills/audit", ".opencode/commands"] {
+        put(&repo.join(file), "");
+    }
+    let (code, said) = run(&home, &repo, &["pin", "pin", "audit"]);
+    assert!(code == 1 && said.matches("could not be written").count() == 2 && said.matches("  + ").count() == 1 && said.contains("in 1 location"), "{code} {said}");
+    for file in [".claude/skills/audit", ".opencode/commands"] {
+        std::fs::remove_file(repo.join(file)).unwrap();
+    }
+    let (code, said) = run(&home, &repo, &["pin", "pin", "audit"]);
+    assert!(code == 0 && said.contains("in 3 location"), "control: {code} {said}");
+
+    if can_write {
+        eprintln!("SKIPPED, not passed: root removes a pin from a read-only folder");
+        return;
+    }
+    let unpin = |locked: &str| {
+        let lock = |mode| std::fs::set_permissions(repo.join(locked), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        lock(0o555);
+        let answer = run(&home, &repo, &["pin", "unpin", "audit"]);
+        lock(0o755);
+        answer
+    };
+    let (code, said) = unpin(".claude/skills/audit");
+    assert!(code == 1 && said.contains("audit could not be removed") && said.contains("from 2 location"), "{code} {said}");
+    // The pin goes and its folder stays, so the next run has none to find.
+    let (code, said) = unpin(".claude/skills");
+    assert!(code == 0 && said.contains("LEFT: ") && said.contains("from 1 location"), "{code} {said}");
+    assert!(repo.join(".claude/skills/audit").exists() && !repo.join(".claude/skills/audit/SKILL.md").exists());
+}
+
 /// impeccable#163: it names files to delete, and writes the manifest of a harness anew.
 #[test]
 fn doctor_names_and_writes_no_file_of_the_users() {

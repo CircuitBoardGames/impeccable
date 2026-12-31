@@ -107,9 +107,14 @@ pub fn keep(io: &Io, comp: &str) -> Result<Option<Value>, String> {
     Ok(Some(record))
 }
 
-/// Forget the kept reference (a build restarted on a new comp round).
-pub fn forget(io: &Io) {
-    let _ = std::fs::remove_file(resolve(io, RECORD_PATH));
+/// Forget the kept reference (a build restarted on a new comp round). `Err` when it is still there: the new round would be measured
+/// against the comp of the old one.
+pub fn forget(io: &Io) -> Result<(), String> {
+    match std::fs::remove_file(resolve(io, RECORD_PATH)) {
+        // Where the build folder is a file there is no record either, and saving the state says what is wrong.
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Err(format!("cannot remove {RECORD_PATH}: {e}")),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the kept copy still decodes to the recorded hash.
@@ -356,7 +361,7 @@ mod tests {
         assert!(!dir.join(RECORD_PATH).exists(), "a spec at another path never pins the reference");
         assert_eq!(build_issue(&io, &spec, "impeccable"), None);
         assert!(dir.join(RECORD_PATH).exists() && dir.join(".impeccable/build/approved-comp.png").exists());
-        forget(&io);
+        forget(&io).unwrap();
         std::fs::write(dir.join(COMP), png([1, 2, 3, 255])).unwrap();
         let why = issue(&io, &spec, "impeccable").unwrap();
         assert!(why.contains("No intact engine copy"), "{why}");

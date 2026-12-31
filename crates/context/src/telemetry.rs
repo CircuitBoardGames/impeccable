@@ -1723,21 +1723,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stale_lock_that_cannot_be_removed_gives_up_within_the_deadline() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::path::PathBuf::from(temp_dir("lock-stuck"));
         let path = dir.join("ledger.json").to_string_lossy().into_owned();
         let lock_path = format!("{}.lock", path);
-        std::fs::write(&lock_path, "").unwrap();
+        // A folder in the place of the lock can be neither removed as a file nor replaced, by root too.
+        std::fs::create_dir(&lock_path).unwrap();
         let old = std::time::SystemTime::now() - Duration::from_secs(60);
-        std::fs::File::options().write(true).open(&lock_path).unwrap().set_modified(old).unwrap();
-        // A read-only folder: the stale lock can be neither removed nor replaced.
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        if std::fs::remove_file(&lock_path).is_ok() {
-            return; // running as root: permissions are not enforced
-        }
+        std::fs::File::open(&lock_path).unwrap().set_modified(old).unwrap();
         let start = std::time::Instant::now();
         assert!(lock(&path).is_none());
         assert!(start.elapsed().as_millis() < LOCK_WAIT_MS + 1_000, "{:?}", start.elapsed());
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
     }
 }

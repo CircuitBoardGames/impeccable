@@ -1869,7 +1869,7 @@ fn font_match_and_a_spec_less_comp_diff_refuse_an_edited_comp_too() {
 #[test]
 fn a_build_that_predates_the_copy_cannot_remeasure_an_edited_comp() {
     let ws = approved_build();
-    crate::approved_comp::forget(&ws.io());
+    crate::approved_comp::forget(&ws.io()).unwrap();
     composite_into_comp(&ws);
     let (mut io, c) = captured(&ws);
     assert_eq!(crate::comp_spec::run(&["--comp", APPROVED, "--regions", "regions.json"].map(String::from), &mut io), 2);

@@ -570,13 +570,13 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
         if let (Some(_), Some(best)) = (index.as_ref(), sel.catalog.first()) {
             let font_size_px = round(fp.cap_height_px / 0.70) as i64;
             io.out("RANK unavailable: no browser (playwright or puppeteer) resolvable from this project or the impeccable CLI; the CATALOG order stands as the ranking.\n");
-            io.out(&format!(
+            let advice = format!(
                 "USE font-family: '{}'; font-weight: {}; font-size: {font_size_px}px;{} NOTE font-size is estimated (cap {}px / 0.70); render one headline word at that size, compare its cap height to the comp crop, and correct the size before building on it.\n",
                 best.family,
                 fmt_num(best.weight),
                 if transform != "none" { format!(" text-transform: {transform};") } else { String::new() },
                 fmt_num(fp.cap_height_px)
-            ));
+            );
             let mut chosen = Map::new();
             chosen.insert("family".into(), json!(best.family));
             chosen.insert("weight".into(), num(best.weight));
@@ -590,7 +590,9 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
                     ty.insert("chosen".into(), Value::Object(chosen));
                 }
             }
-            return if write_spec(io, &spec_path, spec_val) { 0 } else { 1 };
+            if !write_spec(io, &spec_path, spec_val) { return 1; }
+            io.out(&advice);
+            return 0;
         }
         io.out("RANK unavailable: no browser (playwright or puppeteer) resolvable from this project or the impeccable CLI, and no catalog index. Choose by the MEASURE line: match the width class first, then the weight class; render one headline word against the comp before building on it.\n");
         return 0;
@@ -702,14 +704,14 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
                 });
             }
         }
-        io.out(&format!(
+        let face = format!(
             "USE font-family: '{}'; font-weight: {}; font-size: {}px;{}{}\n",
             best.family,
             fmt_num(best.weight),
             best.font_size_px,
             if transform != "none" { format!(" text-transform: {transform};") } else { String::new() },
             if advice.is_empty() { String::new() } else { format!(" NOTE {}", advice.join("; ")) }
-        ));
+        );
         let mut chosen = Map::new();
         chosen.insert("family".into(), json!(best.family));
         chosen.insert("weight".into(), num(best.weight));
@@ -724,6 +726,7 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
             }
         }
         if !write_spec(io, &spec_path, spec_val) { return 1; }
+        io.out(&face);
     }
     0
 }
