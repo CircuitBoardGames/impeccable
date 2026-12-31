@@ -7,6 +7,7 @@
 //! sink counts what is made. A new formatting tag is compared with each that is open, and each attribute with those before it in its tag:
 //! no call to the sink tells of these, so they are put on the same budget by what the sink and the source show.
 
+use crate::dom::Lines;
 use ego_tree::NodeId;
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -46,8 +47,9 @@ struct Entry {
     above: Option<usize>,
 }
 
-struct Counted {
+struct Counted<'s> {
     sink: HtmlTreeSink,
+    lines: Lines<'s>,
     steps: Cell<usize>,
     /// How often something was put in the tree.
     calls: Cell<usize>,
@@ -58,7 +60,7 @@ struct Counted {
     list: RefCell<Vec<Entry>>,
 }
 
-impl Counted {
+impl Counted<'_> {
     fn parent(&self, node: &NodeId) -> Option<NodeId> {
         self.sink.0.borrow().tree.get(*node)?.parent().map(|parent| parent.id())
     }
@@ -217,8 +219,8 @@ impl Attributes {
     }
 }
 
-/// The tree of `source`, and whether the budget was too small for all of it.
-pub(crate) fn parse_within_budget(source: &str, opts: ParseOpts) -> (Html, bool) {
+/// The tree of `source`, the line of each element, and whether the budget was too small for all of it.
+pub(crate) fn parse_within_budget(source: &str, opts: ParseOpts) -> (Html, HashMap<NodeId, u32>, bool) {
     parse_within(source, opts, MAX_STEPS)
 }
 
@@ -228,11 +230,11 @@ fn tags(piece: &str) -> usize {
     piece.matches('>').count().min(begin + 1)
 }
 
-fn parse_within(source: &str, mut opts: ParseOpts, max_steps: usize) -> (Html, bool) {
+fn parse_within(source: &str, mut opts: ParseOpts, max_steps: usize) -> (Html, HashMap<NodeId, u32>, bool) {
     // html5ever would take a U+FEFF from the start of each piece, not of the first alone.
     opts.tokenizer.discard_bom = false;
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let sink = Counted { sink: HtmlTreeSink::new(Html::new_document()), steps: Cell::new(0), calls: Cell::new(0), made: Cell::new(0), open: RefCell::default(), list: RefCell::default() };
+    let sink = Counted { sink: HtmlTreeSink::new(Html::new_document()), lines: Lines::new(source), steps: Cell::new(0), calls: Cell::new(0), made: Cell::new(0), open: RefCell::default(), list: RefCell::default() };
     let (max_steps, max_made) = (max_steps + STEPS_A_BYTE * source.len(), MAX_MADE + source.len() / ATTRIBUTE_BYTES);
     let mut parser = html5ever::parse_document(sink, opts);
     let (mut rest, mut readings, mut again) = (source, Readings(vec![Attributes::default()]), 0);
@@ -251,21 +253,25 @@ fn parse_within(source: &str, mut opts: ParseOpts, max_steps: usize) -> (Html, b
         again += (sink.made.get() - made).saturating_sub(tags(piece));
         rest = after;
     }
-    (parser.finish(), !rest.is_empty())
+    let (html, lines) = parser.finish();
+    (html, lines, !rest.is_empty())
 }
 
 /// All as `HtmlTreeSink` does it.
-impl TreeSink for Counted {
+impl TreeSink for Counted<'_> {
     type Handle = NodeId;
-    type Output = Html;
-    type ElemName<'a> = Ref<'a, QualName>;
+    type Output = (Html, HashMap<NodeId, u32>);
+    type ElemName<'a> = Ref<'a, QualName> where Self: 'a;
 
     fn elem_name<'a>(&'a self, target: &'a NodeId) -> Ref<'a, QualName> {
         self.steps.set(self.steps.get() + 1);
         self.sink.elem_name(target)
     }
-    fn finish(self) -> Html {
-        self.sink.finish()
+    fn finish(self) -> Self::Output {
+        (self.sink.finish(), self.lines.into_inner())
+    }
+    fn set_current_line(&self, line: u64) {
+        self.lines.set_current(line);
     }
     fn parse_error(&self, msg: Cow<'static, str>) {
         self.sink.parse_error(msg)
@@ -284,7 +290,9 @@ impl TreeSink for Counted {
         self.calls.set(self.calls.get() + 1);
         let bytes: usize = attrs.iter().map(|attr| 16 + attr.name.local.len() + attr.value.len()).sum();
         self.made.set(self.made.get() + 1 + bytes / ATTRIBUTE_BYTES);
-        self.sink.create_element(name, attrs, flags)
+        let id = self.sink.create_element(name.clone(), attrs, flags);
+        self.lines.record(id, &name);
+        id
     }
     fn create_comment(&self, text: StrTendril) -> NodeId {
         self.calls.set(self.calls.get() + 1);
@@ -341,7 +349,8 @@ mod tests {
     }
 
     fn read(source: &str, steps: usize) -> (Html, bool) {
-        parse_within(source, ParseOpts::default(), steps)
+        let (html, _, cut) = parse_within(source, ParseOpts::default(), steps);
+        (html, cut)
     }
 
     fn bold(n: usize) -> String {

@@ -1,0 +1,211 @@
+/**
+ * scripts/release-finish.mjs against an in-memory GitHub: checksums go only
+ * to a release branch, and the beta pointer PR merges only when its whole
+ * diff is the pointer file and its checks passed, then waits for the live site.
+ */
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { checksumsToReleaseBranch, moveBetaPointer, pointerJson, POINTER } from '../scripts/release-finish.mjs';
+import { NeedsPerson } from '../scripts/release-pro.mjs';
+
+const enc = (s) => Buffer.from(s).toString('base64');
+const SUM = 'f'.repeat(64);
+let t = 0;
+const quick = { log: () => {}, sleep: async () => { t += 60_000; }, now: () => t };
+const notFound = () => { const e = new Error('404'); e.status = 404; return e; };
+
+function fakeGit({ files: start = {}, extraFile = null, checks = 'success' } = {}) {
+  const repo = { files: { ...start }, branches: { main: {} }, prs: [], calls: [] };
+  const api = async (method, route, body) => {
+    repo.calls.push(`${method} ${route.split('?')[0]}`);
+    const contents = route.match(/\/contents\/([^?]+)(?:\?ref=(.+))?$/);
+    if (contents && method === 'GET') {
+      const ref = decodeURIComponent(contents[2]);
+      const text = (repo.branches[ref] ?? {})[contents[1]] ?? (ref === 'main' ? repo.files[contents[1]] : repo.branches[ref] && repo.files[contents[1]]);
+      if (text === undefined) throw notFound();
+      return { content: enc(text), sha: `sha-${contents[1]}` };
+    }
+    if (contents && method === 'PUT') {
+      repo.branches[body.branch] ??= {};
+      repo.branches[body.branch][contents[1]] = Buffer.from(body.content, 'base64').toString('utf8');
+      return {};
+    }
+    if (route.endsWith('/git/ref/heads/main')) return { object: { sha: 'main-sha' } };
+    if (method === 'POST' && route.endsWith('/git/refs')) {
+      repo.branches[body.ref.replace('refs/heads/', '')] = {};
+      return {};
+    }
+    if (method === 'GET' && route.includes('/pulls?')) return repo.prs.filter((p) => !p.merged);
+    if (method === 'POST' && route.endsWith('/pulls')) {
+      const pr = { number: 7, node_id: 'PR_7', head: { sha: 'head-sha', ref: body.head }, body: body.body };
+      repo.prs.push(pr);
+      return pr;
+    }
+    if (method === 'GET' && route.endsWith('/pulls/7/files?per_page=100')) {
+      const changed = Object.keys(repo.branches[repo.prs[0].head.ref]).map((filename) => ({ filename }));
+      return extraFile ? [...changed, { filename: extraFile }] : changed;
+    }
+    if (method === 'GET' && route.endsWith('/pulls/7')) return { ...repo.prs[0], state: repo.prs[0].merged ? 'closed' : 'open', merged: !!repo.prs[0].merged };
+    if (method === 'GET' && route.includes('/check-runs')) return { check_runs: [{ name: 'build', status: 'completed', conclusion: checks }] };
+    if (method === 'PUT' && route.endsWith('/pulls/7/merge')) {
+      repo.prs[0].merged = true;
+      Object.assign(repo.files, repo.branches[repo.prs[0].head.ref]);
+      return {};
+    }
+    throw new Error(`unexpected ${method} ${route}`);
+  };
+  return { api, repo };
+}
+
+const { createHash } = await import('node:crypto');
+const { CHECKSUM_COPY_RE } = await import('../scripts/release-finish.mjs');
+const blobSha = (text) => {
+  const buf = Buffer.from(text);
+  return createHash('sha1').update(Buffer.concat([Buffer.from(`blob ${buf.length}\0`), buf])).digest('hex');
+};
+const BRANCH = 'release/4.14.0';
+const COPIES = ['skill/scripts/engine-checksums.txt', 'plugin/skills/impeccable/scripts/engine-checksums.txt', '.claude/skills/impeccable/scripts/engine-checksums.txt'];
+const TEXT = '# digests\n' + ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64', 'windows-x64.exe'].map((target) => `4.14.0 impeccable-${target} ${SUM}\n`).join('');
+function checksumGit() {
+  const repo = {
+    files: Object.fromEntries(COPIES.map((file) => [file, 'old\n'])),
+    branches: { main: {}, [BRANCH]: {} },
+    commits: { 'base-sha': { tree: { sha: 'tree-sha' }, parents: [] } },
+    trees: {},
+    calls: [],
+  };
+  const api = async (method, route, body) => {
+    repo.calls.push(`${method} ${route.split('?')[0]}`);
+    if (method === 'GET' && route.includes('/git/ref/heads/release/')) return { object: { sha: repo.head ?? 'base-sha' } };
+    if (method === 'GET' && route.includes('/git/commits/')) {
+      const sha = route.split('/git/commits/')[1];
+      return repo.commits[sha] ?? { tree: { sha: 'tree-sha' }, parents: [] };
+    }
+    if (method === 'GET' && route.includes('/commits/')) {
+      const sha = route.split('/commits/')[1];
+      return repo.restCommits?.[sha] ?? { commit: { tree: { sha: 'tree-sha' }, verification: { verified: false } }, parents: [], author: null, committer: null };
+    }
+    if (method === 'GET' && route.includes('/git/trees/')) {
+      return repo.tree ?? { tree: Object.entries(repo.files).map(([path, text]) => ({
+        path, type: 'blob', mode: '100644', sha: blobSha(text),
+      })) };
+    }
+    if (method === 'POST' && route.endsWith('/git/blobs')) {
+      assert.equal(body.encoding, 'base64');
+      repo.blobText = Buffer.from(body.content, 'base64').toString('utf8');
+      return { sha: blobSha(repo.blobText) };
+    }
+    if (method === 'POST' && route.endsWith('/git/trees')) {
+      repo.newTree = body;
+      return { sha: 'new-tree' };
+    }
+    if (method === 'POST' && route.endsWith('/git/commits')) {
+      repo.newCommit = body;
+      repo.restCommits ??= {};
+      repo.restCommits['checksum-commit'] = {
+        commit: { tree: { sha: body.tree }, verification: { verified: true } },
+        parents: body.parents.map((sha) => ({ sha })),
+        author: { login: 'impeccable-release[bot]' },
+        committer: { login: 'web-flow' },
+      };
+      return { sha: 'checksum-commit' };
+    }
+    if (method === 'PATCH' && route.includes('/git/refs/heads/release/')) {
+      assert.equal(body.force, false);
+      repo.head = body.sha;
+      for (const entry of repo.newTree.tree) repo.branches[BRANCH][entry.path] = repo.blobText;
+      return {};
+    }
+    throw new Error(`unexpected ${method} ${route}`);
+  };
+  return { api, repo };
+}
+
+describe('release finish steps', () => {
+  it('checksums atomically update all copies on the release branch, and only once', async () => {
+    const { api, repo } = checksumGit();
+    const result = await checksumsToReleaseBranch(api, { branch: BRANCH, text: TEXT, expectedBase: 'base-sha', ...quick });
+    assert.deepEqual(result, { changed: true, sha: 'checksum-commit', updated: 3, total: 3 });
+    assert.deepEqual(repo.newCommit.parents, ['base-sha']);
+    assert.equal(repo.newCommit.tree, 'new-tree');
+    assert.equal(repo.newTree.base_tree, 'tree-sha');
+    assert.deepEqual(repo.newTree.tree.map((e) => e.path), COPIES);
+    for (const file of COPIES) {
+      assert.equal(repo.branches[BRANCH][file], TEXT);
+      assert.equal(repo.files[file], 'old\n');
+    }
+    // Rerun against the verified single-parent release-app commit reuses it without creating another commit.
+    assert.deepEqual(await checksumsToReleaseBranch(api, { branch: BRANCH, text: TEXT, expectedBase: 'base-sha', ...quick }), {
+      changed: false, sha: result.sha, updated: 0, total: 3,
+    });
+    assert.equal(repo.calls.filter((c) => c.endsWith('/git/commits')).length, 1);
+    assert.equal(repo.calls.filter((c) => c.startsWith('PATCH ')).length, 1);
+    await assert.rejects(checksumsToReleaseBranch(api, { branch: 'main', text: TEXT }), /only a release/);
+    await assert.rejects(checksumsToReleaseBranch(api, { branch: 'release/foo/../main', text: TEXT }), /only a release/);
+  });
+
+  it('checksums refuse unapproved lineage, non-app signed commits, unsigned commits, extra parents, and tree mismatches', async () => {
+    for (const restCommit of [
+      { commit: { tree: { sha: 'new-tree' }, verification: { verified: true } }, parents: [{ sha: 'other-parent' }], author: { login: 'impeccable-release[bot]' }, committer: { login: 'web-flow' } },
+      { commit: { tree: { sha: 'new-tree' }, verification: { verified: true } }, parents: [{ sha: 'base-sha' }, { sha: 'merge-parent' }], author: { login: 'impeccable-release[bot]' }, committer: { login: 'web-flow' } },
+      { commit: { tree: { sha: 'new-tree' }, verification: { verified: true } }, parents: [{ sha: 'base-sha' }], author: { login: 'some-writer' }, committer: { login: 'some-writer' } },
+      { commit: { tree: { sha: 'new-tree' }, verification: { verified: false } }, parents: [{ sha: 'base-sha' }], author: { login: 'impeccable-release[bot]' }, committer: { login: 'web-flow' } },
+      { commit: { tree: { sha: 'tampered-mode-or-file-tree' }, verification: { verified: true } }, parents: [{ sha: 'base-sha' }], author: { login: 'impeccable-release[bot]' }, committer: { login: 'web-flow' } },
+    ]) {
+      const { api, repo } = checksumGit();
+      repo.head = 'attacker-head';
+      repo.restCommits = { 'attacker-head': restCommit };
+      await assert.rejects(
+        checksumsToReleaseBranch(api, { branch: BRANCH, text: TEXT, expectedBase: 'base-sha', ...quick }),
+        /verified base commit|authenticated impeccable-release\[bot\] commit/,
+      );
+      assert.equal(repo.calls.some((c) => c.endsWith('/git/commits') && c.startsWith('POST ')), false);
+      assert.equal(repo.calls.some((c) => c.startsWith('PATCH ')), false);
+    }
+  });
+
+  it('checksums fail closed on malformed text, truncated trees and missing required copies', async () => {
+    const { api, repo } = checksumGit();
+    await assert.rejects(checksumsToReleaseBranch(api, { branch: BRANCH, text: 'invalid', ...quick }), /not five lines/);
+    assert.equal(repo.calls.length, 0);
+    for (const tree of [{ truncated: true, tree: [] }, { tree: [] }, { tree: [{ type: 'blob', path: COPIES[0], sha: 'old' }] }]) {
+      repo.tree = tree;
+      await assert.rejects(checksumsToReleaseBranch(api, { branch: BRANCH, text: TEXT, ...quick }), /truncated|missing required/);
+    }
+    assert.equal(repo.calls.some((c) => c.startsWith('POST')), false);
+    for (const file of [...COPIES, 'cursor-plugin/skills/impeccable/scripts/engine-checksums.txt', 'workspace/custom-skills/impeccable/scripts/engine-checksums.txt']) assert.equal(CHECKSUM_COPY_RE.test(file), true);
+    for (const file of ['scripts/engine-checksums.txt', 'other/skills/impeccable/scripts/engine-checksums.txt', 'skill/scripts/engine-checksums.txt.bak']) assert.equal(CHECKSUM_COPY_RE.test(file), false);
+  });
+
+  it('beta pointer: opens a one-file PR naming the ticket, merges it after checks, waits for the live site', async () => {
+    const { api, repo } = fakeGit({ files: { 'published-skill.json': '{"skills":"4.13.1","sha256":"x"}' } });
+    let live = '4.13.1';
+    const served = async () => {
+      if (repo.prs[0]?.merged) live = '4.14.0';
+      return live;
+    };
+    await moveBetaPointer(api, { version: '4.14.0', sha256: SUM, ticket: 'REN-2897', served, ...quick });
+    assert.equal(repo.files[POINTER], pointerJson('4.14.0', SUM));
+    assert.deepEqual(JSON.parse(repo.files[POINTER]), { skills: '4.14.0', sha256: SUM });
+    assert.match(repo.prs[0].body, /^REN-2897: /);
+  });
+
+  it('beta pointer: stops for a person on an extra file, failed checks, or a beta older than stable', async () => {
+    for (const [opts, why] of [
+      [{ extraFile: 'site/pages/index.astro' }, /changes more than published-skill-beta\.json/],
+      [{ checks: 'failure' }, /checks failed: build \(failure\)/],
+    ]) {
+      const { api, repo } = fakeGit({ files: { 'published-skill.json': '{"skills":"4.13.1","sha256":"x"}' }, ...opts });
+      await assert.rejects(moveBetaPointer(api, { version: '4.14.0', sha256: SUM, served: async () => '4.14.0', ...quick }), (e) => e instanceof NeedsPerson && why.test(e.message));
+      assert.equal(repo.prs[0].merged, undefined);
+    }
+    const { api } = fakeGit({ files: { 'published-skill.json': '{"skills":"4.15.0","sha256":"x"}' } });
+    await assert.rejects(moveBetaPointer(api, { version: '4.14.0', sha256: SUM, ...quick }), /older than stable 4\.15\.0/);
+  });
+
+  it('beta pointer: already on main means no PR, only the live check', async () => {
+    const { api, repo } = fakeGit({ files: { 'published-skill.json': '{"skills":"4.13.1","sha256":"x"}', [POINTER]: pointerJson('4.14.0', SUM) } });
+    await moveBetaPointer(api, { version: '4.14.0', sha256: SUM, served: async () => '4.14.0', ...quick });
+    assert.equal(repo.prs.length, 0);
+  });
+});

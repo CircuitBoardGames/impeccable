@@ -257,6 +257,9 @@ fn without_outside_hints(mut entry: Value, cwd: &str) -> Value {
         if let Some(hint) = op.get_mut("sourceHint") {
             *hint = checked_source_hint(hint, cwd);
         }
+        if let Some(hint) = op.get_mut("supersededOp").and_then(|prior| prior.get_mut("sourceHint")) {
+            *hint = checked_source_hint(hint, cwd);
+        }
     }
     entry
 }
@@ -293,6 +296,16 @@ fn checked_source_hint(hint: &Value, cwd: &str) -> Value {
         ins(&mut out, key, hint.get(key).filter(|v| v.is_number()).cloned());
     }
     Value::Object(out)
+}
+
+/// The same for a batch that is handed on: what was said of a hint that was taken away stays.
+pub(crate) fn sanitize_project_source_hint(hint: Option<&Value>, cwd: &str) -> Value {
+    let only_a_reason = |h: &Value| h.as_object().is_some_and(|m| m.len() == 1 && matches!(m.get("status").and_then(Value::as_str), Some("outside_project" | "file_missing")));
+    match hint {
+        Some(h) if only_a_reason(h) => h.clone(),
+        Some(h) => checked_source_hint(h, cwd),
+        None => Value::Null,
+    }
 }
 
 pub(crate) fn count_ops(entries: &[Value]) -> usize {

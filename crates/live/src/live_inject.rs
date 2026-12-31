@@ -10,7 +10,7 @@ use crate::inject::tag_strategy::{
 };
 use crate::inject::{
     adapter_apply, adapter_remove, describe_inject_artifacts, framework_ignore_patterns,
-    resolve_framework, resolve_source_traits,
+    resolve_framework, resolve_source_traits, FrameworkName,
 };
 use crate::journal::{
     clear_inject_journal, heal_inject_journal, healed_to_value, record_injection,
@@ -35,6 +35,58 @@ Modes:
 
 Output (JSON):
   { ok, file, inserted|removed, config? }";
+
+pub(crate) fn has_framework_config(cwd: &str) -> bool {
+    std::fs::read_dir(cwd).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            ["svelte.config.", "nuxt.config.", "next.config.", "astro.config.", "app.config.", "remix.config."]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+    })
+}
+
+/// Create only the common HTML/Vite config, using the same detectors as the
+/// injection and detect-csp verbs. Exclusive creation preserves an existing file.
+fn auto_configure(cwd: &str, path: &str) -> bool {
+    use std::io::Write;
+    // A framework's own config file means its adapter or setup guide decides, even when
+    // the framework resolver can't confirm it yet (dependencies not installed, say).
+    if has_framework_config(cwd) {
+        return false;
+    }
+    if !std::path::Path::new(&jsp::join(&[cwd, "index.html"])).is_file()
+        || !matches!(resolve_framework(cwd, None).map(|r| r.name),
+            Some(FrameworkName::ViteGeneric | FrameworkName::StaticHtml))
+        || !impeccable_context::detect_csp::detect_csp(cwd)["shape"].is_null()
+    {
+        return false;
+    }
+    let Some(content) = safe_read(&jsp::join(&[cwd, "index.html"])) else { return false };
+    // Match insert_tag's literal, case-sensitive insertBefore lookup.
+    if content.rfind("</body>").is_none() {
+        return false;
+    }
+    let path = std::path::Path::new(path);
+    // As for every state file (impeccable#116, #163): a checkout can commit a link that leads the write elsewhere.
+    if impeccable_common::git::through_a_link(path) {
+        return false;
+    }
+    let Some(parent) = path.parent() else { return false };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(path) else {
+        return false;
+    };
+    let config = r#"{"files":["index.html"],"insertBefore":"</body>","commentSyntax":"html","cspChecked":true}"#;
+    if file.write_all(config.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(path);
+        return false;
+    }
+    true
+}
 
 /// The verb entry: `enterLiveRoot()` then `injectCli()`.
 pub fn run(args: &[String], io: &mut Io) -> i32 {
@@ -96,6 +148,10 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
     let config_path = resolve_live_config_path(&cwd, &env);
 
     if has("--check") {
+        // Opt-in (`live --auto-config` passes it on): without the flag a missing config
+        // is reported exactly as before, and `--check` writes nothing.
+        let config_created =
+            has("--auto-config") && !exists(&config_path) && auto_configure(&cwd, &config_path);
         if !exists(&config_path) {
             println(io, &json_compact(&no_config("config_missing", None, &config_path)));
             return 0;
@@ -113,10 +169,13 @@ pub fn inject_cli(args: &[String], io: &mut Io) -> i32 {
             println(io, &json_compact(&no_config("config_invalid", Some(msg), &config_path)));
             return 0;
         }
-        let answer = match config_is_elsewhere(&config_path, &cwd, &env) {
+        let mut answer = match config_is_elsewhere(&config_path, &cwd, &env) {
             true => json!({ "ok": true, "config": NOT_QUOTED, "path": config_path }),
             false => json!({ "ok": true, "config": cfg, "path": config_path }),
         };
+        if config_created {
+            answer["configCreated"] = json!(true);
+        }
         println(io, &json_compact(&answer));
         return 0;
     }

@@ -2674,6 +2674,25 @@ fn a_config_that_is_a_link_is_not_called_missing_or_bad() {
     assert_eq!(p.json(&["live-inject", "--check"])["ok"], json!(true));
 }
 
+/// As impeccable#116, for the config that `live` writes by itself where a project has none.
+#[test]
+fn the_first_config_is_not_written_through_a_link() {
+    for linked in [false, true] {
+        let p = Project::html(&format!("auto-config-{linked}"));
+        put(&p.app("index.html"), "<!doctype html><html><body><h1>x</h1></body></html>\n");
+        let (live, theirs) = (p.app(".impeccable/live"), p.tmp.join("other/live"));
+        std::fs::remove_file(live.join("config.json")).unwrap();
+        if linked {
+            std::fs::create_dir_all(p.tmp.join("other")).unwrap();
+            std::fs::rename(&live, &theirs).unwrap();
+            std::os::unix::fs::symlink(&theirs, &live).unwrap();
+        }
+        let check = p.run(&["live-inject", "--check", "--auto-config"]);
+        assert_eq!(live.join("config.json").exists(), !linked, "{check:?}");
+        p.victim_untouched();
+    }
+}
+
 /// impeccable#116: without a `.git`, the ignore block goes to `.gitignore`.
 #[test]
 fn the_ignore_block_is_not_written_out_of_the_project() {

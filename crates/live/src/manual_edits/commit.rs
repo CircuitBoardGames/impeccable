@@ -43,7 +43,7 @@ pub struct CommitOptions<'a> {
     pub cwd: &'a str,
     pub env: &'a Env,
     pub page_url: Option<&'a str>,
-    /// Explicit provider ("codex" | "claude" | "mock" | "chat"); None = choose
+    /// Explicit provider ("chat" | "mock"); None = choose
     /// via `copy_edit_agent::choose_copy_edit_agent`.
     pub provider: Option<&'a str>,
     pub timeout_ms: Option<f64>,
@@ -157,7 +157,6 @@ impl Agent<'_> {
     }
 
     fn run_once(&mut self, batch: &Value) -> Result<Value, String> {
-        let stop = self.stop;
         let cb = self.apply_batch_to_source.as_mut().map(|f| &mut **f as &mut dyn FnMut(&Value, Option<&Value>) -> Result<Value, String>);
         run_copy_edit_batch_agent(
             batch,
@@ -167,7 +166,6 @@ impl Agent<'_> {
             self.timeout_ms,
             cb,
             self.chat_available,
-            stop.is_some().then_some(&|| stop.is_some_and(|asked| asked().is_some())),
         )
     }
 }

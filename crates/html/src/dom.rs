@@ -38,7 +38,7 @@
 use crate::select::{names, El, Selector, SelectorError, MAX_WORK, WORK_A_BYTE};
 use ego_tree::{NodeId, NodeRef};
 use html5ever::tree_builder::TreeBuilderOpts;
-use html5ever::ParseOpts;
+use html5ever::{ParseOpts, QualName};
 use impeccable_core::color::Rgba;
 use impeccable_core::js;
 use once_cell::sync::Lazy;
@@ -54,12 +54,16 @@ pub struct StaticDocument {
     pub html: Html,
     /// The parser gave up before the end of the source (impeccable#155).
     pub(crate) cut: bool,
+    /// 1-based source line of each element's start tag (empty for a tree
+    /// built by [`StaticDocument::new`]).
+    lines: HashMap<NodeId, u32>,
     styles: HashMap<NodeId, StyleValues>,
     hover_styles: HashMap<NodeId, StyleValues>,
     placeholder_styles: HashMap<NodeId, StyleValues>,
     accent_dash: HashSet<NodeId>,
     pseudo_surface: HashMap<NodeId, Rgba>,
     pseudo_picture: HashSet<NodeId>,
+    pseudo_overlay: HashSet<NodeId>,
     selector_cache: RefCell<HashMap<String, Result<Selector, SelectorError>>>,
     unsupported_selectors: RefCell<Vec<String>>,
     /// Elements some applied declaration gave a border radius.
@@ -113,8 +117,9 @@ pub fn parse_html(source: &str) -> Html {
     parse_html_within_budget(source).0
 }
 
-/// And whether the end of the source was left out, as the parser would have been busy for minutes.
-fn parse_html_within_budget(source: &str) -> (Html, bool) {
+/// And the 1-based source line of every element's start tag, and whether the end of the source was left out, as the parser would have
+/// been busy for minutes.
+fn parse_html_within_budget(source: &str) -> (Html, HashMap<NodeId, u32>, bool) {
     let opts = ParseOpts {
         tree_builder: TreeBuilderOpts {
             scripting_enabled: true,
@@ -122,11 +127,173 @@ fn parse_html_within_budget(source: &str) -> (Html, bool) {
         },
         ..Default::default()
     };
-    let (mut html, cut) = crate::parse::parse_within_budget(source, opts);
+    let (mut html, lines, cut) = crate::parse::parse_within_budget(source, opts);
     flatten_fragments(&mut html);
     unwrap_synthesized_wrappers(&mut html, source);
     limit_depth(&mut html);
-    (html, cut)
+    (html, lines, cut)
+}
+
+/// The line each element's start tag begins on, for the sink of the parser.
+/// html5ever reports the line a start tag ends on (its `>`), so the sink walks
+/// the source tag by tag alongside the parse to find where it opens; an
+/// element the source never spelled out (an implied `<tbody>`) keeps the line
+/// of the tag that implied it.
+pub(crate) struct Lines<'s> {
+    source: &'s str,
+    /// Byte offset of each line's first character.
+    line_starts: Vec<usize>,
+    line: Cell<u64>,
+    /// Byte offset of the next source tag not yet matched to an element.
+    cursor: Cell<usize>,
+    /// Where the scan from a cursor found the next `<`, and of a tag there its length and its end: each element that the parser makes
+    /// without a tag of its own looks at the same one again, and it can be as long as the page.
+    next: Cell<Option<NextTag>>,
+    lines: RefCell<HashMap<NodeId, u32>>,
+}
+
+#[derive(Clone, Copy)]
+struct NextTag {
+    from: usize,
+    at: Option<usize>,
+    len: usize,
+    close: Option<usize>,
+}
+
+impl<'s> Lines<'s> {
+    pub(crate) fn new(source: &'s str) -> Self {
+        let line_starts = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        Lines {
+            source,
+            line_starts,
+            line: Cell::new(1),
+            cursor: Cell::new(0),
+            next: Cell::new(None),
+            lines: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn set_current(&self, line: u64) {
+        self.line.set(line);
+    }
+
+    pub(crate) fn record(&self, id: NodeId, name: &QualName) {
+        self.lines.borrow_mut().insert(id, self.start_line(name) as u32);
+    }
+
+    pub(crate) fn into_inner(self) -> HashMap<NodeId, u32> {
+        self.lines.into_inner()
+    }
+
+    fn next_tag(&self, from: usize) -> NextTag {
+        if let Some(known) = self.next.get().filter(|next| next.from == from) {
+            return known;
+        }
+        let bytes = self.source.as_bytes();
+        let at = self.source.get(from..).and_then(|w| w.find('<')).map(|i| from + i);
+        let mut next = NextTag { from, at, len: 0, close: None };
+        if let Some(i) = at.filter(|i| bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)) {
+            next.len = bytes[i + 1..]
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+                .unwrap_or(bytes.len() - i - 1);
+            next.close = tag_close(bytes, i + 1 + next.len);
+        }
+        self.next.set(Some(next));
+        next
+    }
+
+    /// The 1-based line holding byte `offset`.
+    fn line_of(&self, offset: usize) -> u64 {
+        self.line_starts.partition_point(|&start| start <= offset) as u64
+    }
+
+    fn start_line(&self, name: &QualName) -> u64 {
+        // The element is HTML script, style or the like, whose content the tokenizer reads as text.
+        let raw_text = name.ns == html5ever::ns!(html) && RAW_TEXT.contains(&name.local.as_ref());
+        let name = name.local.as_ref();
+        let end_line = self.line.get();
+        let bytes = self.source.as_bytes();
+        // In markup, `<` and a letter always opens a tag, so the first one
+        // past the cursor (outside comments and `<!...>` / `<?...>`) is the
+        // tag html5ever is processing. A tag of another name means this
+        // element was implied by it; one that closed on an earlier line was
+        // a tag the tree builder dropped. Each step moves the cursor
+        // forward, so the scan stays linear on a one-line page.
+        let mut at = self.cursor.get();
+        let found = loop {
+            let known = self.next_tag(at);
+            let Some(i) = known.at else {
+                break None;
+            };
+            let next = bytes.get(i + 1).copied().unwrap_or(0);
+            if bytes[i..].starts_with(b"<!--") {
+                at = self.source[i + 4..].find("-->").map_or(self.source.len(), |end| i + 4 + end + 3);
+            } else if next == b'!' || next == b'?' {
+                at = self.source[i..].find('>').map_or(self.source.len(), |end| i + end + 1);
+            } else if next.is_ascii_alphabetic() {
+                let tag = &bytes[i + 1..i + 1 + known.len];
+                let close = known.close;
+                let close_line = close.map_or(end_line, |c| self.line_of(c));
+                let named = tag.eq_ignore_ascii_case(name.as_bytes())
+                    || (name == "img" && tag.eq_ignore_ascii_case(b"image"));
+                if named && close_line == end_line {
+                    break Some((i, close.map_or(bytes.len(), |c| c + 1)));
+                }
+                if close_line >= end_line {
+                    break None;
+                }
+                at = close.map_or(bytes.len(), |c| c + 1);
+            } else {
+                at = i + 1;
+            }
+            self.cursor.set(at);
+        };
+        match found {
+            Some((i, mut cursor)) => {
+                // Past the tag's attributes, and past a raw-text element's
+                // text (a `<p` in a script string).
+                if raw_text {
+                    let closing = format!("</{name}");
+                    cursor = bytes[cursor..]
+                        .windows(closing.len())
+                        .position(|w| w.eq_ignore_ascii_case(closing.as_bytes()))
+                        .map_or(cursor, |end| cursor + end);
+                }
+                self.cursor.set(cursor);
+                self.line_of(i)
+            }
+            None => end_line,
+        }
+    }
+}
+
+/// HTML elements whose content the tokenizer reads as text, not markup (an
+/// SVG `<title>` is markup).
+const RAW_TEXT: [&str; 7] = ["script", "style", "textarea", "title", "xmp", "noscript", "iframe"];
+
+/// The offset of the `>` that closes a start tag whose name ends at `from`,
+/// skipping quoted attribute values (`title="a > b"`).
+fn tag_close(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut quote = None;
+    // A quote opens a value only right after `=` (an apostrophe in an
+    // unquoted value, `title=don't`, is text).
+    let mut after_equals = false;
+    for (i, &b) in bytes.iter().enumerate().skip(from) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if after_equals && (b == b'"' || b == b'\'') => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        if quote.is_none() && !b.is_ascii_whitespace() {
+            after_equals = b == b'=';
+        }
+    }
+    None
 }
 
 /// Some elements, and how many pairs it takes to ask each of them once: one, and one more for eight classes.
@@ -243,12 +410,14 @@ impl StaticDocument {
         StaticDocument {
             html,
             cut: false,
+            lines: HashMap::new(),
             styles: HashMap::new(),
             hover_styles: HashMap::new(),
             placeholder_styles: HashMap::new(),
             accent_dash: HashSet::new(),
             pseudo_surface: HashMap::new(),
             pseudo_picture: HashSet::new(),
+            pseudo_overlay: HashSet::new(),
             selector_cache: RefCell::new(HashMap::new()),
             unsupported_selectors: RefCell::new(Vec::new()),
             radius_declared: HashSet::new(),
@@ -271,8 +440,8 @@ impl StaticDocument {
 
     /// Parse and wrap.
     pub fn parse(source: &str) -> Self {
-        let (html, cut) = parse_html_within_budget(source);
-        StaticDocument { cut, work: Cell::new(MAX_WORK + WORK_A_BYTE * source.len() as u64), pairs: Cell::new(MAX_PAIRS + PAIRS_A_BYTE * source.len()), bytes: source.len(), ..Self::new(html) }
+        let (html, lines, cut) = parse_html_within_budget(source);
+        StaticDocument { lines, cut, work: Cell::new(MAX_WORK + WORK_A_BYTE * source.len() as u64), pairs: Cell::new(MAX_PAIRS + PAIRS_A_BYTE * source.len()), bytes: source.len(), ..Self::new(html) }
     }
 
     fn root(&self) -> NodeRef<'_, Node> {
@@ -409,6 +578,24 @@ impl StaticDocument {
         Some(self.query_page_selector(selector).iter().map(|el| el.id()).collect())
     }
 
+    /// The ids among `candidates` whose element matches `selector`, parsed
+    /// quietly like [`Self::select_ids_quiet`]; `None` when the matcher
+    /// refuses it. For a selector tested against a handful of elements
+    /// rather than the whole document.
+    pub fn matching_ids_quiet(&self, selector: &str, candidates: &[NodeId]) -> Option<Vec<NodeId>> {
+        let sel = Selector::parse(selector).ok()?;
+        Some(
+            candidates
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.element(*id)
+                        .is_some_and(|el| sel.matches(&El(el.node)))
+                })
+                .collect(),
+        )
+    }
+
     /// JS `document.querySelector(selector)`.
     pub fn query_selector(&self, selector: &str) -> Option<StaticElement<'_>> {
         self.select_in(selector, self.root().children(), true, None)?.pop()
@@ -482,6 +669,16 @@ impl StaticDocument {
     /// paints a raster image: a hero photo drawn by a pseudo-element.
     pub fn set_pseudo_picture(&mut self, node: NodeId) {
         self.pseudo_picture.insert(node);
+    }
+    /// Mark a node whose `::before` or `::after` is stretched over it and
+    /// paints anything at all (a translucent fill, a gradient), even one too
+    /// faint or too varied to be read as a surface. The sampled-contrast
+    /// walk stops at such a node.
+    pub fn set_pseudo_overlay(&mut self, node: NodeId) {
+        self.pseudo_overlay.insert(node);
+    }
+    pub fn has_pseudo_overlay(&self, node: NodeId) -> bool {
+        self.pseudo_overlay.contains(&node)
     }
     pub fn has_pseudo_picture(&self, node: NodeId) -> bool {
         self.pseudo_picture.contains(&node)
@@ -564,6 +761,11 @@ fn node_is_plain_tag(n: &NodeRef<'_, Node>) -> bool {
 impl<'a> StaticElement<'a> {
     pub fn id(&self) -> NodeId {
         self.node.id()
+    }
+
+    /// The 1-based source line of this element's start tag, 0 when unknown.
+    pub fn source_line(&self) -> f64 {
+        self.doc.lines.get(&self.id()).copied().unwrap_or(0) as f64
     }
 
     fn elem(&self) -> &'a scraper::node::Element {
@@ -697,6 +899,23 @@ impl<'a> StaticElement<'a> {
                 s.push_str(&t.text);
             }
         }
+        s
+    }
+
+    /// `text_content` without descending into `<template>` elements: a
+    /// template's content is never laid out (#1693).
+    pub fn text_content_outside_templates(&self) -> String {
+        fn walk(n: NodeRef<'_, Node>, s: &mut String) {
+            for c in n.children() {
+                match c.value() {
+                    Node::Text(t) => s.push_str(&t.text),
+                    Node::Element(e) if e.name.local.as_ref() == "template" => {}
+                    _ => walk(c, s),
+                }
+            }
+        }
+        let mut s = String::new();
+        walk(self.node, &mut s);
         s
     }
 

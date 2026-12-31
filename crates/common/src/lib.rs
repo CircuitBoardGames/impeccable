@@ -6,15 +6,20 @@
 //! `io.stdout` / `io.stderr`, reads `io.stdin()` lazily, and returns the exit
 //! code. Only the `cli` binary calls `std::process::exit`.
 
+pub mod flow;
 pub mod fsx;
 pub mod git;
 pub mod http;
+pub mod jsonc;
 pub mod jsp;
 pub mod launcher;
 pub mod proc;
+pub mod prompt;
 pub mod scan_path;
 #[cfg(feature = "seed")]
 pub mod seed;
+pub mod steps;
+pub mod text;
 
 use std::collections::HashMap;
 use std::ffi::OsString;

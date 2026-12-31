@@ -475,6 +475,8 @@ pub struct Snapshot {
     pub v: u32,
     #[serde(default)]
     pub hostname: String,
+    #[serde(default)]
+    pub pathname: String,
     /// `document.compatMode === 'BackCompat'`.
     #[serde(default)]
     pub quirks: bool,
@@ -699,6 +701,11 @@ impl Snapshot {
                 self.shadow_kids.entry(host).or_default().push(i as u32 + 1);
             }
         }
+        for kids in self.shadow_kids.values() {
+            for (pos, kid) in kids.iter().enumerate() {
+                self.els[*kid as usize - 1].index_in_parent = pos;
+            }
+        }
     }
 
     /// The element `id`; an id outside `1..=len()` (a caller's, or a hit
@@ -732,19 +739,25 @@ impl Snapshot {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.clone())
     }
-    pub fn previous_element_sibling(&self, id: u32) -> Option<u32> {
+    /// The element siblings of `id` in order: its parent's children, or the
+    /// top-level nodes of its shadow tree.
+    fn siblings(&self, id: u32) -> Option<&Vec<u32>> {
         let n = self.node(id);
-        let p = self.node(n.parent?);
-        if n.index_in_parent == 0 {
+        match n.parent {
+            Some(p) => Some(&self.node(p).children),
+            None => self.shadow_kids.get(&n.shadow_host?),
+        }
+    }
+    pub fn previous_element_sibling(&self, id: u32) -> Option<u32> {
+        let i = self.node(id).index_in_parent;
+        if i == 0 {
             None
         } else {
-            p.children.get(n.index_in_parent - 1).copied()
+            self.siblings(id)?.get(i - 1).copied()
         }
     }
     pub fn next_element_sibling(&self, id: u32) -> Option<u32> {
-        let n = self.node(id);
-        let p = self.node(n.parent?);
-        p.children.get(n.index_in_parent + 1).copied()
+        self.siblings(id)?.get(self.node(id).index_in_parent + 1).copied()
     }
     /// The interned style value for `prop`, `None` when the capture did not
     /// record that property.
@@ -893,6 +906,23 @@ pub struct SnapshotDom {
     unknown_props: RefCell<Vec<String>>,
     shown_on_scroll: RefCell<HashMap<ElId, bool>>,
     scroll_probes: RefCell<Vec<ElId>>,
+    instrument: Option<InstrumentFacts>,
+}
+
+/// The geometry only the instruments read ([`Dom::glyph_edges`],
+/// [`Dom::drawn_bounds`]), measured in a second pass over a capture's
+/// elements and attached with [`SnapshotDom::attach_instrument_facts`]. A
+/// snapshot without it answers `None` to both, as every detect scan does.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct InstrumentFacts {
+    #[serde(default)]
+    pub dpr: Option<f64>,
+    #[serde(default)]
+    pub glyphs: Vec<(ElId, super::dom::GlyphEdges)>,
+    #[serde(default)]
+    pub drawn: Vec<(ElId, super::dom::DrawnBounds)>,
+    #[serde(default)]
+    pub centred_x: Vec<ElId>,
 }
 
 impl SnapshotDom {
@@ -925,10 +955,16 @@ impl SnapshotDom {
             unknown_props: RefCell::new(Vec::new()),
             shown_on_scroll: RefCell::new(HashMap::new()),
             scroll_probes: RefCell::new(Vec::new()),
+            instrument: None,
         };
         let inline: Vec<HitTest> = dom.snap.hits.clone();
         dom.add_hits(&inline);
         dom
+    }
+
+    /// Attach the instrument pass's facts (see [`InstrumentFacts`]).
+    pub fn attach_instrument_facts(&mut self, facts: InstrumentFacts) {
+        self.instrument = Some(facts);
     }
 
     pub fn from_json(json: &str) -> Result<SnapshotDom, serde_json::Error> {
@@ -1030,6 +1066,21 @@ impl SnapshotDom {
 }
 
 impl Dom for SnapshotDom {
+    fn glyph_edges(&self, el: ElId) -> Option<super::dom::GlyphEdges> {
+        let f = self.instrument.as_ref()?;
+        f.glyphs.iter().find(|(id, _)| *id == el).map(|(_, g)| g.clone())
+    }
+    fn drawn_bounds(&self, el: ElId) -> Option<super::dom::DrawnBounds> {
+        let f = self.instrument.as_ref()?;
+        f.drawn.iter().find(|(id, _)| *id == el).map(|(_, d)| d.clone())
+    }
+    fn device_pixel_ratio(&self) -> Option<f64> {
+        self.instrument.as_ref()?.dpr
+    }
+    fn centred_x(&self, el: ElId) -> Option<bool> {
+        let f = self.instrument.as_ref()?;
+        Some(f.centred_x.contains(&el))
+    }
     fn document_element(&self) -> Option<ElId> {
         self.snap.document_element
     }
@@ -1069,6 +1120,9 @@ impl Dom for SnapshotDom {
     }
     fn hostname(&self) -> String {
         self.snap.hostname.clone()
+    }
+    fn pathname(&self) -> String {
+        self.snap.pathname.clone()
     }
     fn text_wrap_pretty_supported(&self) -> Option<bool> {
         self.snap.pretty_wrap
@@ -1133,6 +1187,12 @@ impl Dom for SnapshotDom {
             .map(|kids| kids.iter().copied().filter(|k| self.valid(*k)).collect())
             .unwrap_or_default()
     }
+    fn shadow_host(&self, el: ElId) -> Option<ElId> {
+        if !self.valid(el) {
+            return None;
+        }
+        self.snap.node(el).shadow_host.filter(|h| self.valid(*h))
+    }
     fn shadow_trees_recorded(&self) -> bool {
         self.snap.shadow_trees_recorded
     }
@@ -1186,7 +1246,12 @@ impl Dom for SnapshotDom {
         self.snap.node(el).children.first().copied()
     }
     fn contains(&self, a: ElId, b: ElId) -> bool {
-        self.valid(a) && self.snap.ancestors_inclusive(b).any(|c| c == a)
+        // The links are a forest since `finish`, those into shadow trees included.
+        let up = |&c: &ElId| {
+            let node = self.snap.node(c);
+            node.parent.or(node.shadow_host)
+        };
+        self.valid(a) && self.valid(b) && std::iter::successors(Some(b), up).take(self.snap.els.len()).any(|c| c == a)
     }
     fn matches(&self, el: ElId, selector: &str) -> Result<bool, SelectorError> {
         self.with_selector(selector, |sel| {
@@ -1510,7 +1575,9 @@ mod tests {
         assert_eq!(d.text_slot(4), None);
         assert!(!d.query_all(None, "*").unwrap().contains(&5));
         assert!(crate::browser::dom::flat_contains(&d, 3, 6));
-        assert!(!d.contains(3, 6));
+        assert!(d.contains(3, 6));
+        assert_eq!(d.shadow_host(5), Some(3));
+        assert_eq!(d.shadow_host(4), None);
         assert!(!snap(SMALL).shadow_trees_recorded());
         assert_eq!(snap(SMALL).flat_parent(5), Some(4));
     }
@@ -1539,6 +1606,39 @@ mod tests {
         ] {
             assert_eq!(slots(els), none, "{els}");
         }
+    }
+
+    /// A selector can pass through hosts with ` >>> `, and the top-level nodes
+    /// of a shadow tree are each other's siblings, as in a ShadowRoot.
+    #[test]
+    fn deep_queries_and_shadow_siblings() {
+        use crate::browser::dom::{elements_deep, query_all_deep, query_one_deep, retarget};
+        let d = snap(r#"{
+          "v": 1, "innerWidth": 1280, "innerHeight": 800, "shadow": true,
+          "styleProps": ["display"], "strings": ["block"],
+          "documentElement": 1, "body": 2,
+          "els": [
+            {"t":"HTML","c":[2],"s":[0]},
+            {"t":"BODY","p":1,"c":[3,6],"s":[0]},
+            {"t":"TOPO-CARD","p":2,"c":[],"s":[0]},
+            {"t":"SPAN","a":[["class","lbl"]],"c":["a"],"s":[0],"sh":3},
+            {"t":"SPAN","a":[["class","lbl"]],"c":["b"],"s":[0],"sh":3},
+            {"t":"P","p":2,"c":[],"s":[0]}
+          ]
+        }"#);
+        assert_eq!(query_all_deep(&d, "topo-card >>> span.lbl"), Ok(vec![4, 5]));
+        assert_eq!(query_one_deep(&d, "topo-card >>> span.lbl"), Ok(Some(4)));
+        assert_eq!(query_all_deep(&d, "p"), Ok(vec![6]));
+        assert_eq!(query_all_deep(&d, "p >>> span"), Ok(vec![]));
+        assert_eq!(d.next_element_sibling(4), Some(5));
+        assert_eq!(d.previous_element_sibling(5), Some(4));
+        assert_eq!(d.previous_element_sibling(4), None);
+        assert_eq!(d.matches(5, "span:nth-of-type(2)"), Ok(true));
+        assert_eq!(elements_deep(&d), vec![1, 2, 3, 4, 5, 6]);
+        // A hit on the shadow span reads as its host from the light DOM.
+        assert_eq!(retarget(&d, 4, 6), 3);
+        assert_eq!(retarget(&d, 4, 5), 4);
+        assert_eq!(retarget(&d, 6, 4), 6);
     }
 
     /// The wire name is `prettyWrap`; a capture without it, or with `null`,

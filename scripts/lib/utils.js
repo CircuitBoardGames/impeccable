@@ -316,6 +316,7 @@ export function readSourceFiles(rootDir) {
         claudeName: agentFrontmatter['claude-name'] || name,
         description: agentFrontmatter.description || '',
         tools: agentFrontmatter.tools || '',
+        disallowedTools: agentFrontmatter['disallowed-tools'] || '',
         model: agentFrontmatter.model || '',
         effort: agentFrontmatter.effort || '',
         maxTurns: agentFrontmatter['max-turns'] ? Number(agentFrontmatter['max-turns']) : '',
@@ -552,6 +553,14 @@ export const PROVIDER_PLACEHOLDERS = {
     ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
     command_prefix: '/'
   },
+  'muse': {
+    // Muse reads ~/AGENTS.md for operating instructions and has no
+    // vendor-fixed assistant name in user-facing copy.
+    model: 'the model',
+    config_file: 'AGENTS.md',
+    ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
+    command_prefix: '/'
+  },
   veto: {
     model: 'the selected model',
     config_file: '~/.veto/config.json',
@@ -562,12 +571,6 @@ export const PROVIDER_PLACEHOLDERS = {
     model: 'Mistral',
     config_file: 'AGENTS.md',
     ask_instruction: 'Ask the user directly to clarify what you cannot infer.',
-    command_prefix: '/'
-  },
-  'grok': {
-    model: 'Grok',
-    config_file: 'AGENTS.md',
-    ask_instruction: 'Ask with the AskUserQuestion tool and wait for the answer before continuing.',
     command_prefix: '/'
   },
   'antigravity': {
@@ -604,9 +607,9 @@ export const PROVIDER_BLOCK_TAGS = new Set([
   'dsh',
   'gemini',
   'github',
-  'grok',
   'hermes',
   'kiro',
+  'muse',
   'opencode',
   'pi',
   'omp',

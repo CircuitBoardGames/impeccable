@@ -282,8 +282,13 @@ fn sniffed_type(bytes: &[u8]) -> Option<&'static str> {
 /// the caller names the URL.
 pub(crate) fn fetch_image(url: &str, timeout: std::time::Duration, redirects: u32) -> Result<(Vec<u8>, &'static str), String> {
     use std::io::Read;
-    let agent = crate::http::agent_builder().timeout_connect(timeout).timeout(timeout).redirects(redirects).build();
-    let response = match agent.get(url).call() {
+    // One deadline for the whole fetch, redirects included: each hop gets
+    // only the time that is left.
+    let started = std::time::Instant::now();
+    let response = match crate::http::get_following(url, redirects, |b| {
+        let left = timeout.saturating_sub(started.elapsed()).max(std::time::Duration::from_millis(1));
+        b.timeout_connect(left).timeout(left)
+    }) {
         Ok(r) => r,
         Err(ureq::Error::Status(code, _)) => return Err(format!("HTTP {}", code)),
         Err(_) => return Err("the request failed".into()),
@@ -375,6 +380,7 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
             return 1;
         }
         io.out(&format!("IMAGE: {} ({}x{}, fake synthetic comp, $0.00, no API call)\n", out, w, h));
+        io.out(&format!("{}\n", crate::context_cli::format_image_tools_directive(&io.env)));
         note_generated_slot(io, &out);
         return 0;
     }
@@ -407,7 +413,7 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
             }
         }
     }
-    let agent = crate::http::agent_builder().build();
+    let agent = crate::http::agent_builder(api_base).build();
     let response = if !refs.is_empty() {
         let boundary = format!("----impeccable{:x}", crate::util::now_ms() as u64);
         let mut body: Vec<u8> = Vec::new();
@@ -512,7 +518,7 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
     let embedded;
     {
         let mut sub_io = Io::captured("", io.cwd.clone(), io.env.clone()).0;
-        let ret = crate::embed_prompt::run(&[out.clone(), "--prompt".to_string(), prompt.clone()], &mut sub_io);
+        let ret = crate::embed_prompt::run_without_image_tools(&[out.clone(), "--prompt".to_string(), prompt.clone()], &mut sub_io);
         embedded = ret == 0;
         if !embedded {
             io.err("generate-image: failed to embed prompt in the image\n");
@@ -541,6 +547,7 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
         if embedded { "prompt embedded + sidecar" } else { "sidecar" },
         out
     ));
+    io.out(&format!("{}\n", crate::context_cli::format_image_tools_directive(&io.env)));
     0
 }
 

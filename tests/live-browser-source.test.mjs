@@ -8,6 +8,87 @@ const SOURCE = readFileSync(join(process.cwd(), 'skill/scripts/live-browser.js')
 const PENDING_DOCK_POSITION_SOURCE = SOURCE.match(/function positionPendingDock\(\) \{[\s\S]*?\n  \}/)?.[0] || '';
 const CAPTURE_AND_EMIT_SOURCE = SOURCE.match(/async function captureAndEmit\([\s\S]*?\n  \}/)?.[0] || '';
 
+describe('component preview remount parameters', () => {
+  it('persists the generation phase for a Svelte session', () => {
+    const source = SOURCE.match(/function saveSession\(\) \{[\s\S]*?\n  \}/)?.[0];
+    assert.ok(source);
+    let saved;
+    const context = {
+      currentSessionId: 'ab12cd34', APP_ROOT: '/app', state: 'GENERATING',
+      selectedAction: 'polish', selectedCount: 3, expectedVariants: 3, arrivedVariants: 1,
+      visibleVariant: 1, currentSourceFile: 'Card.svelte', currentPreviewFile: 'manifest.json',
+      currentPreviewMode: 'svelte-component', location: { pathname: '/', hash: '', search: '' },
+      paramsCurrentValues: { space: 23 }, parameterGenerationState: 'ready', generationPhase: 'first_reviewable',
+      sessionOrigin: null, insertPlaceholderSnapshot: null, pickedAnchorSnapshot: null, pickedAnchorViewportTop: null,
+      sessionState: { saveSession(value) { saved = JSON.parse(JSON.stringify(value)); } },
+    };
+    runInNewContext(`${source}\nsaveSession()`, context);
+    assert.equal(saved.generationPhase, 'first_reviewable');
+    assert.equal(saved.previewMode, 'svelte-component');
+    assert.equal(saved.paramValues.space, 23);
+  });
+  for (const framework of ['svelte', 'vue']) {
+    for (const deferred of [false, true]) {
+      for (const scenario of ['fresh', 'restore', 'same', 'switch', 'restore-other-session', 'restore-other-variant']) {
+        it(`mounts ${framework} with real saved parameter helpers (deferred=${deferred}, scenario=${scenario})`, async () => {
+          const source = SOURCE.match(/async function mountSvelteComponentVariant\([^\n]*\) \{[\s\S]*?\n  \}/)?.[0];
+          assert.ok(source);
+          const anchor = { values: { space: 8 } };
+          let mounted = false;
+          const frames = [];
+          const context = {
+            svelteComponentSession: {
+              sessionId: 'ab12cd34',
+              manifest: { previewMode: `${framework}-component`, componentExtension: framework }, mountTargetEl: {},
+              mountedVariant: scenario === 'same' ? 1 : scenario === 'switch' ? 2 : 0, propValues: {},
+            },
+            currentSessionId: 'ab12cd34', visibleVariant: 1, keptParamValues: null,
+            paramsCurrentValues: scenario === 'same' || scenario === 'switch' ? { space: 23 } : {},
+            selectedElement: {}, state: 'CYCLING',
+            componentModuleCandidates: (_manifest, path) => [path],
+            makeFrozenAnchor: value => value,
+            loadSvelteRuntime: async () => ({ mount() { mounted = true; return {}; } }),
+            importFirstReachable: async ([url]) => {
+              assert.equal(url, `/v1.${framework}`);
+              return { url, mod: { default: {} } };
+            },
+            getMountedSvelteComponentAnchor: () => mounted && !deferred ? anchor : null,
+            removeSvelteComponentVariantStyle() {}, syncCyclingControls() {},
+            isSvelteInsertManifest: () => false, applyOriginalAttrsToSvelteAnchor() {},
+            parseVariantParams: () => [{ id: 'space', kind: 'range', min: 4, max: 32 }],
+            applyParamValue(target, param, value) { target.values[param.id] = value; },
+            requestAnimationFrame: fn => frames.push(fn),
+            reportVariantMounted() {}, mountErrorState: null, console,
+          };
+          const helpers = ['rememberSavedParamValues', 'keptParamValuesForVisibleVariant', 'isValidSavedParamValue', 'applySavedParamValues'].map(name => {
+            const helper = SOURCE.match(new RegExp(`function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n  \\}`))?.[0];
+            assert.ok(helper, `missing production helper: ${name}`);
+            return helper;
+          }).join('\n');
+          const mount = runInNewContext(`${helpers}\n${source}\nmountSvelteComponentVariant`, context);
+          if (scenario.startsWith('restore')) {
+            context.savedSession = {
+              id: scenario === 'restore-other-session' ? 'other-session' : context.currentSessionId,
+              visible: scenario === 'restore-other-variant' ? 2 : 1,
+              paramValues: { space: 23 },
+            };
+            runInNewContext('rememberSavedParamValues(savedSession)', context);
+          }
+          assert.equal(await mount(1), true);
+          assert.equal(mounted, true);
+          if (deferred) assert.equal(anchor.values.space, 8, 'wait for the mounted anchor before restoring edits');
+          context.getMountedSvelteComponentAnchor = () => anchor;
+          for (const frame of frames) frame();
+          const retainsEdits = scenario === 'same' || scenario === 'restore';
+          assert.equal(anchor.values.space, retainsEdits ? 23 : 8);
+          if (retainsEdits) assert.equal(context.paramsCurrentValues.space, 23);
+          if (scenario.startsWith('restore-other-')) assert.equal(context.keptParamValues, null);
+        });
+      }
+    }
+  }
+});
+
 describe('live-browser source contracts', () => {
   it('does not checkpoint a generation before captureAndEmit creates its session', () => {
     for (const name of ['handleGo', 'handleInsertCreate']) {
@@ -15,6 +96,74 @@ describe('live-browser source contracts', () => {
       assert.ok(body);
       assert.doesNotMatch(body, /sendCheckpoint\('generate_started'\)/);
     }
+  });
+
+  it('leaves the steer input empty on a steer timeout, never asks to resend it, and confirms its late steer_done (#1566)', () => {
+    const fns = ['scheduleSteerAwaitTimeout', 'steerTimeoutMessage', 'settleSteer', 'maybeCompleteSteer']
+      .map((name) => SOURCE.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}`))?.[0]);
+    assert.ok(fns.every(Boolean));
+    const ctx = {
+      clearSteerAwaitTimer() {}, setTimeout: (fn) => fn(), STEER_AWAIT_TIMEOUT_MS: 1,
+      steerPendingMessage: 'make it bigger', steerTimedOutIds: new Set(),
+      unlockSteerChat(opts) { ctx.opts = opts; ctx.steerRequestId = null; },
+      sendSteerCheckpoint() {},
+      showToast(text) { ctx.toast = text; },
+    };
+    runInNewContext(fns.join('\n'), ctx);
+    for (const [id, queued, polling] of [['s1', true, true], ['s2', false, false]]) {
+      Object.assign(ctx, { steerLocked: true, steerRequestId: id, steerQueuedBehindGeneration: () => queued, agentPollingConnected: polling });
+      runInNewContext(`scheduleSteerAwaitTimeout('${id}')`, ctx);
+      assert.equal(ctx.opts.restoreMessage, '');
+      assert.doesNotMatch(ctx.toast, /send it again/i);
+    }
+    for (const id of ['s1', 's2']) {
+      assert.equal(runInNewContext(`maybeCompleteSteer({ type: 'steer_done', id: '${id}', message: 'done ${id}' })`, ctx), true);
+      assert.equal(ctx.toast, `done ${id}`);
+    }
+  });
+
+  it('settles a timed-out steer by id, records its real outcome, and leaves a newer steer locked (#1715)', () => {
+    const fns = ['scheduleSteerAwaitTimeout', 'steerTimeoutMessage', 'settleSteer', 'unlockSteerChat', 'maybeCompleteSteer']
+      .map((name) => SOURCE.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}`))?.[0]);
+    assert.ok(fns.every(Boolean));
+    const noop = () => {};
+    const ctx = {
+      setTimeout: (fn) => fn(), STEER_AWAIT_TIMEOUT_MS: 1, PAGE_CHAT_COLLAPSED_W: '104px',
+      steerTimedOutIds: new Set(), steerQueuedBehindGeneration: () => true, agentPollingConnected: true,
+      pageChatEl: { dataset: {}, style: {}, setAttribute: noop, removeAttribute: noop },
+      pageChatInput: null, pageChatVoiceBtn: null, pageChatHint: null, pageChatDotsEl: null, pageChatQueueHintEl: null,
+      pageChatExpandedWidth: () => '320px', touchPrimary: () => false,
+      clearSteerAwaitTimer: noop, syncGlobalBarExpandedLabels: noop, syncPageChatChrome: noop,
+      syncPageChatFocusRing: noop, syncPageChatFocus: noop, focusPageChatInput: noop, preparePageChatInputForTyping: noop,
+      checkpoints: [],
+      sendSteerCheckpoint(id, reason) { ctx.checkpoints.push(`${id}:${reason}`); },
+      showToast(text) { ctx.toast = text; },
+    };
+    runInNewContext(fns.join('\n'), ctx);
+    const submit = (id) => Object.assign(ctx, { steerLocked: true, steerRequestId: id, steerPendingMessage: `msg ${id}` });
+
+    submit('s1');
+    runInNewContext(`scheduleSteerAwaitTimeout('s1')`, ctx);
+    submit('s2');
+    assert.equal(runInNewContext(`maybeCompleteSteer({ type: 'error', id: 's1', message: 'boom' })`, ctx), true, 'a late error for s1 is consumed');
+    assert.equal(ctx.steerLocked, true, 's2 stays locked');
+    assert.equal(ctx.steerRequestId, 's2');
+    assert.equal(ctx.steerPendingMessage, 'msg s2');
+    assert.match(ctx.toast, /boom/);
+    assert.deepEqual(ctx.checkpoints, ['s1:steer_timed_out', 's1:steer_error'], 'the timeout is not logged as the outcome');
+
+    ctx.checkpoints.length = 0;
+    runInNewContext(`scheduleSteerAwaitTimeout('s2')`, ctx);
+    assert.equal(runInNewContext(`maybeCompleteSteer({ type: 'steer_done', id: 's2', message: 'done s2' })`, ctx), true);
+    assert.deepEqual(ctx.checkpoints, ['s2:steer_timed_out', 's2:steer_done'], 'a late success is logged as steer_done');
+    assert.equal(runInNewContext(`maybeCompleteSteer({ type: 'steer_done', id: 's2' })`, ctx), false, 'each id settles once');
+  });
+
+  it('points the person at their agent, never at a CLI the install may not put on PATH (#1705)', () => {
+    const literals = SOURCE.match(/'(?:[^'\\\n]|\\.)*'/g) || [];
+    assert.ok(literals.length > 100);
+    assert.deepEqual(literals.filter((s) => /\bimpeccable live-poll\b/.test(s)), []);
+    assert.equal(literals.filter((s) => s.includes('ask your agent to resume live mode')).length, 3);
   });
 
   it('picks the nearest pickable ancestor of a too-small hover but never leaves the live chrome (#1297)', () => {
@@ -484,13 +633,13 @@ describe('live-browser source contracts', () => {
     );
     assert.match(
       SOURCE,
-      /function scheduleAcceptCleanup\(accepted\)[\s\S]*?queueMicrotask\(function\(\) \{[\s\S]*?cleanupAcceptedSession\(\);[\s\S]*?setTimeout\(function\(\) \{[\s\S]*?ensureAcceptedDomClean\(accepted, recoveryRevision\);[\s\S]*?\}, 1200\);/,
-      'foreground cleanup should be immediate while the no-HMR DOM fallback stays deferred',
+      /function scheduleAcceptCleanup\(accepted\)[\s\S]*?queueMicrotask\(function\(\) \{[\s\S]*?findVariantsWrapper\(accepted\.id\)[\s\S]*?hasFrameworkHmrOwnership\(wrapper\)[\s\S]*?commitAcceptedVariantToDom\(wrapper, accepted\);[\s\S]*?cleanupAcceptedSession\(\);[\s\S]*?setTimeout\(function\(\) \{[\s\S]*?ensureAcceptedDomClean\(accepted, recoveryRevision\);[\s\S]*?\}, 1200\);/,
+      'foreground cleanup should be immediate and commit a non-HMR wrapper before the variant-state stylesheet goes, while the HMR and late-wrapper fallback stays deferred',
     );
     assert.match(
       SOURCE,
-      /function ensureAcceptedDomClean\(pending, recoveryRevision\)[\s\S]*?acceptedDomAlreadyClean\(pending\)[\s\S]*?findAcceptedRuntimeWrappers\(sessionId\)[\s\S]*?for \(const wrapper of wrappers\)[\s\S]*?parent\.insertBefore\(accepted\.firstChild, wrapper\);[\s\S]*?wrapper\.remove\(\);[\s\S]*?acceptedDomAlreadyClean\(pending\)/,
-      'post-cleanup fallback should unwrap the accepted variant instead of preserving live runtime wrappers',
+      /function ensureAcceptedDomClean\(pending, recoveryRevision\)[\s\S]*?acceptedDomAlreadyClean\(pending\)[\s\S]*?findAcceptedRuntimeWrappers\(sessionId\)[\s\S]*?for \(const wrapper of wrappers\)[\s\S]*?commitAcceptedVariantToDom\(wrapper, pending\);[\s\S]*?acceptedDomAlreadyClean\(pending\)/,
+      'post-cleanup fallback should commit the accepted variant instead of preserving live runtime wrappers',
     );
     assert.match(
       SOURCE,
@@ -504,8 +653,8 @@ describe('live-browser source contracts', () => {
     );
     assert.match(
       SOURCE,
-      /if \(!accepted\) \{[\s\S]{0,80}?wrapper\.remove\(\);[\s\S]{0,80}?continue;/,
-      'post-cleanup fallback should not leave a variants wrapper behind when the accepted variant node is missing',
+      /function commitAcceptedVariantToDom\(wrapper, pending\)[\s\S]*?style\[data-impeccable-css\][\s\S]*?setAttribute\('data-impeccable-accepted', pending\.id\)[\s\S]*?style\.display = 'contents'[\s\S]*?variantParamDecls\(pending\.paramValues\)[\s\S]*?\n    wrapper\.remove\(\);/,
+      'the commit should keep the scoped style and a display: contents shell with the tuned params, and always remove the wrapper, even when the accepted variant node is missing',
     );
     assert.match(
       SOURCE,
@@ -552,6 +701,27 @@ describe('live-browser source contracts', () => {
     assert.deepEqual(run('cafe0123', 'cafe0123', 'cafe0123'), ['toast Error: refused 5000', 'handled', 'cleanup']);
     assert.deepEqual(run('cafe0123', null, 'cafe0123'), ['toast Error: refused 5000', 'clear', ...reset]);
     assert.deepEqual(run(undefined, 'cafe0123', 'cafe0123'), ['toast Error: refused 5000', ...reset]);
+  });
+
+  it('moves every spelling of a variant selector to the accepted session scope (#1310)', () => {
+    const body = SOURCE.match(/function scopeAcceptedCss\([\s\S]*?\n  \}/)?.[0];
+    assert.ok(body);
+    const scopeAcceptedCss = new Function(`${body}\nreturn scopeAcceptedCss;`)();
+    const pending = { id: 's1', variant: '3' };
+    for (const spelling of [
+      '[data-impeccable-variant="3"]',
+      '[data-impeccable-variant = "3"]',
+      "[ data-impeccable-variant='3' ]",
+      '[data-impeccable-variant=3]',
+      '[data-impeccable-variant="3" i]',
+    ]) {
+      assert.equal(scopeAcceptedCss(`@scope (${spelling}) {}`, pending), '@scope ([data-impeccable-accepted="s1"]) {}', spelling);
+    }
+    assert.equal(
+      scopeAcceptedCss('[data-impeccable-variant = "2"] > h1 {}', pending),
+      '[data-impeccable-accepted="s1:2"] > h1 {}',
+      'rules for the other variants must match nothing',
+    );
   });
 
   it('never runs accept or discard structural fallbacks inside framework-owned HMR DOM', () => {
@@ -874,7 +1044,7 @@ describe('live-browser source contracts', () => {
       'function mountedParameterCount()',
       'function readVisibleVariantFromDOM(sessionId)',
       'function snapshotAcceptedVariantDom(sessionId, variantId)',
-      'function commitAcceptedVariantToDom(sessionId, variantId)',
+      'function commitAcceptedVariantToDom(wrapper, pending)',
     ]) {
       const at = SOURCE.indexOf(fn);
       assert.ok(at > 0, `${fn} should exist`);
@@ -1067,8 +1237,34 @@ describe('live-browser source contracts', () => {
     );
     assert.match(
       SOURCE,
-      /hasProjectContext = !!msg\.hasProjectContext;\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*if \(!hasProjectContext && !liveBarHiddenByHelper\) showToast\(/,
+      /hasProjectContext = !!msg\.hasProjectContext;[\s\S]{0,700}?if \(liveFirstRun && !liveBarHiddenByHelper\) \{[\s\S]{0,300}?\} else if \(!hasProjectContext && !liveBarHiddenByHelper && takeContextNotice\(\)\) showToast\(/,
       'the lane\'s quiet chrome also skips the "No PRODUCT.md" notice, which would send the user to init',
+    );
+    assert.match(
+      SOURCE,
+      /function takeContextNotice\(\) \{\s*if \(contextNoticeShown\) return false;\s*contextNoticeShown = true;\s*try \{\s*if \(localStorage\.getItem\(CONTEXT_NOTICE_KEY\)\) return false;\s*localStorage\.setItem\(CONTEXT_NOTICE_KEY, '1'\);/,
+      'the "No PRODUCT.md" notice shows once per browser, and once per page when storage is blocked',
+    );
+    assert.match(
+      SOURCE,
+      /function enterPickingIfArmed\(\) \{\s*if \(state === 'IDLE' && \(pickActive \|\| insertActive\) && !liveBarHiddenByHelper\) setLiveState\('PICKING'\);/,
+      'a Pick remembered from a visible session never captures clicks behind a hidden bar, where nothing can turn it off',
+    );
+    assert.ok(!/\(pickActive \|\| insertActive\)\) setLiveState\('PICKING'\)/.test(SOURCE), 'every resume into Pick goes through the hidden-bar guard');
+    assert.match(
+      SOURCE,
+      /if \(liveBarHiddenByHelper && !wasHidden && state === 'PICKING'\) \{\s*clearInsertPicking\(\);\s*hideHighlight\(\);\s*setLiveState\('IDLE'\);/,
+      'a bar hidden mid-Pick drops out of Pick at once',
+    );
+    assert.match(
+      SOURCE,
+      /return \{ pickActive: false, insertActive: false, firstRun: true \};/,
+      'a browser with no stored prefs does not start Pick before it knows the bar is visible',
+    );
+    assert.match(
+      SOURCE,
+      /if \(liveFirstRun && !liveBarHiddenByHelper\) \{\s*liveFirstRun = false;\s*if \(!insertActive\) pickActive = true;\s*saveInteractionPrefs\(\);\s*updateGlobalBarState\(\);\s*showToast\('Click anything on the page to restyle it\.'/,
+      'a visible first session turns Pick on and shows the hint once: the prefs are saved before it shows',
     );
     assert.match(
       SOURCE,
@@ -1356,6 +1552,7 @@ describe('live-browser source contracts', () => {
     const rule = (cssText) => ({ constructor: { name: 'CSSFontFaceRule' }, cssText });
     const context = {
       URL, btoa,
+      CSSStyleSheet: class { replaceSync(text) { this.cssRules = [rule(text)]; } },
       document: {
         baseURI: 'http://h/app/page',
         styleSheets: [
@@ -1375,6 +1572,55 @@ describe('live-browser source contracts', () => {
       'http://cdn/css/fonts/z.woff2', 'http://h/fonts/My%20Font.woff2', 'http://h/fonts/x.woff2', 'http://h/fonts/y.woff2',
     ]);
     assert.equal(css.split('data:font/woff2;base64,').length - 1, 4);
+  });
+
+  it('finds fonts behind extensionless URLs, nested rules and redirects (#1323)', async () => {
+    const start = SOURCE.indexOf('const FONT_EXT_RE');
+    const end = SOURCE.indexOf('// True if `s` is a computed color string', start);
+    const fonts = SOURCE.slice(start, end);
+    const fetched = [];
+    const face = (url) => ({ cssText: `@font-face { font-family: F; src: url(${url}); }` });
+    const group = (mediaText, ...cssRules) => ({ media: { mediaText }, cssRules });
+    const supports = (conditionText, ...cssRules) => ({ constructor: { name: 'CSSSupportsRule' }, conditionText, cssRules });
+    const imp = (mediaText, styleSheet) => ({ media: { mediaText }, styleSheet });
+    const parsedBodies = {
+      'x.css body': [face('f/x.woff2'), group('print', face('f/x-print.woff2')), supports('(display: nope)', face('f/x-nope.woff2'))],
+      'old.css body': [face('fonts/z.woff2')],
+    };
+    const context = {
+      URL, btoa,
+      CSSStyleSheet: class { replaceSync(text) { this.cssRules = parsedBodies[text]; } },
+      CSS: { supports: (c) => c !== '(display: nope)' },
+      window: { matchMedia: (q) => ({ matches: q !== 'print' }) },
+      document: {
+        baseURI: 'http://h/page',
+        styleSheets: [
+          { href: 'http://h/css/a.css', cssRules: [
+            face('http://h/api/font?id=brand'),
+            group('screen', face('../fonts/m.woff2')),
+            group('print', face('../fonts/print.woff2')),
+            supports('(display: grid)', face('../fonts/s.woff2')),
+            supports('(display: nope)', face('../fonts/nope.woff2')),
+            imp('', { href: 'http://h/imp/i.css', cssRules: [face('f/i.woff2')] }),
+            imp('print', { href: 'http://h/imp/p.css', cssRules: [face('f/p.woff2')] }),
+            imp('', { href: 'http://cdn/imp/x.css', get cssRules() { throw new Error('cross-origin'); } }),
+          ] },
+          { href: 'http://cdn/old.css', get cssRules() { throw new Error('cross-origin'); } },
+        ],
+      },
+      fetch: async (url) => {
+        fetched.push(url);
+        if (url.endsWith('x.css')) return { ok: true, text: async () => 'x.css body' };
+        if (url.endsWith('old.css')) return { ok: true, url: 'http://cdn/v2/b.css', text: async () => 'old.css body' };
+        return { ok: true, headers: { get: () => 'font/ttf; charset=binary' }, arrayBuffer: async () => new Uint8Array([1]).buffer };
+      },
+    };
+    const css = await runInNewContext(`${fonts}\ncollectFontCssText();`, context);
+    assert.deepEqual(fetched.filter((u) => !u.endsWith('.css')).sort(), [
+      'http://cdn/imp/f/x.woff2', 'http://cdn/v2/fonts/z.woff2', 'http://h/api/font?id=brand', 'http://h/fonts/m.woff2', 'http://h/fonts/s.woff2', 'http://h/imp/f/i.woff2',
+    ]);
+    assert.equal(css.split('data:').length - 1, 6);
+    assert.ok(css.includes('data:font/ttf;base64,'));
   });
 
   it('never submits on the Enter that commits an IME candidate (#856)', () => {
@@ -1892,5 +2138,15 @@ describe('Pending dock after Rollback', () => {
     const other = await run(500, {});
     assert.match(other.toast, /^Rollback failed/);
     assert.equal(other.closed, false);
+  });
+});
+
+describe('Global bar labels', () => {
+  // Catches hover widening the centred bar again (clicks meant for Pick landed on
+  // Insert), and active labels left collapsed after a Steer request finishes.
+  it('never widens on hover and restores active labels when Steer unlocks', () => {
+    assert.doesNotMatch(SOURCE, /globalBarEl\?*\.\??matches\(':hover'\)|syncGlobalBarExpandedLabels\(true|applyGlobalBarLabelState\(true/);
+    const unlock = SOURCE.match(/function unlockSteerChat\(opts\) \{[\s\S]*?\n  \}/)?.[0] || '';
+    assert.match(unlock, /syncGlobalBarExpandedLabels\(\)/);
   });
 });
