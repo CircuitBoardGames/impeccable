@@ -650,13 +650,12 @@ pub fn is_block_closer_token_type(ty: TokenType) -> bool {
     block_token(ty) == BLOCK_CLOSE_TOKEN
 }
 
-/// The parsers, the generator and the matching of selectors call themselves once for each bracket in a bracket, so CSS that is nested some
-/// thousand deep ended the process (impeccable#156). CSS that somebody wrote, or a tool, is far from this. `:is` needs the most stack: on
-/// 1 MiB, which is what the main thread has on Windows, a release build overflows between 256 and 512, a debug build at 128 or before.
-pub const MAX_NESTING: usize = 64;
+/// The parsers and the generator call themselves once for each bracket in a bracket, so CSS that is nested some thousand deep ended the
+/// process (impeccable#156). It has the limit that a selector has.
+pub use impeccable_core::css::selector_limits::MAX_NESTING;
 
 /// How many brackets are open at once, at most. One is closed only by its own kind, as in the balance table below, so css-tree's parser is
-/// never inside of more of them than this. Another parser can be: see `too_deep` in `select.rs`.
+/// never inside of more of them than this. Another parser can be: `selector_limits::too_deep` asks cssparser.
 pub fn nesting(source: &str) -> usize {
     let source: Vec<char> = source.chars().collect();
     let (mut open, mut most): (Vec<TokenType>, usize) = (Vec::new(), 0);

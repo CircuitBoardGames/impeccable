@@ -22,10 +22,10 @@
 //! Selector parse errors are recorded by the callers (see
 //! `StaticDocument::unsupported_selectors`) for the parity report.
 
-use crate::cascade::csstree::tokenizer::{nesting, MAX_NESTING};
 use cssparser::{match_ignore_ascii_case, CowRcStr, Parser as CssParser, SourceLocation, ToCss};
 use ego_tree::NodeRef;
 use html5ever::Namespace;
+use impeccable_core::css::selector_limits::{steps, too_deep, MAX_STEPS};
 use scraper::selector::{CssLocalName, CssString};
 use scraper::Node;
 use selectors::attr::{AttrSelectorOperation, AttrSelectorOperator, CaseSensitivity, NamespaceConstraint};
@@ -248,17 +248,6 @@ impl<'i> parser::Parser<'i> for SelParser {
     }
 }
 
-/// Whether `text` could have cssparser, which reads the selectors, inside of too many brackets. `nesting` reads it as css-tree does, and the
-/// two do not end each `url(` at the same place. They differ only where one of these is in the text: then each `(` counts, open or not.
-fn too_deep(text: &str) -> bool {
-    let read_alike = !text.contains(['\\', '\0', '"', '\'']) && !text.contains("/*") && !text.to_ascii_lowercase().contains("url(");
-    let depth = if read_alike { nesting(text) } else { text.matches('(').count() };
-    depth > MAX_NESTING
-}
-
-/// Matching calls itself once for each combinator, so a selector of some thousand of them ended the process (impeccable#156).
-const MAX_STEPS: usize = 128;
-
 /// How much there is to look at in a selector: at the element that it is asked for, and at each other that its walks come to. That is no
 /// more than one compound with the lists in it, so a long list of selectors with a combinator each is not paid for as a whole on each step.
 fn weight(selector: &parser::Selector<Impl>) -> (usize, usize) {
@@ -287,26 +276,6 @@ fn weight(selector: &parser::Selector<Impl>) -> (usize, usize) {
         }
     }
     if walked { (own, way.max(here)) } else { (here, way) }
-}
-
-/// The most combinators that a selector of the list has in a row, with those of a selector in it (`:is`, `:not`, `:has` and the like).
-fn steps(list: &[parser::Selector<Impl>]) -> usize {
-    let of = |selector: &parser::Selector<Impl>| {
-        let (mut own, mut inner) = (0, 0);
-        for component in selector.iter_raw_match_order() {
-            inner = inner.max(match component {
-                Component::Combinator(_) => {
-                    own += 1;
-                    0
-                }
-                Component::Is(list) | Component::Where(list) | Component::Negation(list) => steps(list.slice()),
-                Component::Has(list) => list.iter().map(|relative| steps(std::slice::from_ref(&relative.selector))).max().unwrap_or(0),
-                _ => 0,
-            });
-        }
-        own + inner
-    };
-    list.iter().map(of).max().unwrap_or(0)
 }
 
 /// The steps that the page's selectors may take together: some seconds. One may take half of what is left, so some bad ones do not leave
@@ -762,11 +731,9 @@ mod tests {
         }
         let deep = |n: usize| format!("{}i{}", ":is(".repeat(n), ")".repeat(n));
         assert!(Selector::parse(&deep(64)).is_ok() && Selector::parse(&deep(65)).is_err());
-        // Side by side they are not deep, but where the text can be read in two ways each counts.
-        let side_by_side = |more: &str| Selector::parse(&format!("i{more}{}", ":not(b)".repeat(65)));
-        assert!(side_by_side("").is_ok());
-        for more in ["\\69", "\0", "[a='b']", "[a=\"b\"]", "/**/", ":contains(URL(a))"] {
-            assert!(side_by_side(more).is_err(), "{more}");
+        // Side by side they are not deep, also where css-tree and cssparser read the text in two ways.
+        for more in ["", "\\69", "\0", "[a='b']", "[a=\"(((\"]", "/*(((*/", ":contains(URL(a))"] {
+            assert!(Selector::parse(&format!("i{more}{}", ":not(b)".repeat(65))).is_ok(), "{more}");
         }
         assert!(Selector::parse(".w-\\[calc\\(1px\\)\\]:not([a='b'])").is_ok());
         assert!(Selector::parse(":nth-child(2n of i)").is_err(), "else `steps` has to look into it");
