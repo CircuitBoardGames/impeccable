@@ -246,6 +246,7 @@ pub fn check_hook_installation(
     repo_root: Option<&str>,
     provider_id: &str,
     user_manifest: Option<&str>,
+    writes_no_claude_hook: bool,
     linked: Linked,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -333,7 +334,11 @@ pub fn check_hook_installation(
                 // `update --user` rewrites only Claude's user manifest; other
                 // providers get project hooks, and a launcher entry in their
                 // home file is never repointed.
-                if *is_user && provider_id == "claude-code" {
+                if writes_no_claude_hook && provider_id == "claude-code" && !*is_user && mp.ends_with("settings.json") {
+                    "This file is the project's, and a team can share it: ask before the Impeccable entry is removed, as others may have the skill that it names. Impeccable neither writes nor repairs a Claude hook on this machine."
+                } else if writes_no_claude_hook && provider_id == "claude-code" {
+                    "Remove the Impeccable entry from this manifest by hand. Impeccable neither writes nor repairs a Claude hook here: the user's settings run `impeccable-hook.sh`, or `~/.impeccable/hook-managed` says that the hook is wired elsewhere."
+                } else if *is_user && provider_id == "claude-code" {
                     "Reinstall with `impeccable update --user`, which rewrites this user-level manifest against the skill's current location."
                 } else if *is_user {
                     "Edit this user-level manifest by hand: point the command at the installed skill's launcher, or remove the Impeccable entry. `impeccable update --user` installs project hooks and does not repoint this file."
@@ -588,7 +593,7 @@ mod tests {
             ".claude/settings.local.json",
             r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"\"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/impeccable\" hook"}]}]}}"#,
         );
-        assert!(check_hook_installation(&root, None, "claude-code", None, &|_| None).is_empty());
+        assert!(check_hook_installation(&root, None, "claude-code", None, false, &|_| None).is_empty());
 
         // Launcher form pointing at a missing launcher: reported.
         write(
@@ -596,7 +601,7 @@ mod tests {
             ".claude/settings.local.json",
             r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"\"${CLAUDE_PROJECT_DIR}/.other/skills/impeccable/scripts/impeccable\" hook"}]}]}}"#,
         );
-        let f = check_hook_installation(&root, None, "claude-code", None, &|_| None);
+        let f = check_hook_installation(&root, None, "claude-code", None, false, &|_| None);
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].id, "hook-script-missing");
 
@@ -606,10 +611,10 @@ mod tests {
             ".claude/settings.local.json",
             r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"node \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/hook.mjs\""}]}]}}"#,
         );
-        let f = check_hook_installation(&root, None, "claude-code", None, &|_| None);
+        let f = check_hook_installation(&root, None, "claude-code", None, false, &|_| None);
         assert_eq!(f.len(), 1, "{f:?}");
         write(&root, ".claude/skills/impeccable/scripts/hook.mjs", "");
-        assert!(check_hook_installation(&root, None, "claude-code", None, &|_| None).is_empty());
+        assert!(check_hook_installation(&root, None, "claude-code", None, false, &|_| None).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -645,12 +650,12 @@ mod tests {
         let root = tmp();
         write(&root, ".cursor/skills/impeccable/scripts/impeccable", "#!/bin/sh\n");
         write(&root, ".cursor/hooks.json", r#"{"version":1,"hooks":{"preToolUse":[{"command":"\".cursor/skills/impeccable/scripts/impeccable\" hook-before-edit","timeout":5}]}}"#);
-        let f = check_hook_installation(&root, None, "cursor", None, &|_| None);
+        let f = check_hook_installation(&root, None, "cursor", None, false, &|_| None);
         assert_eq!(f.len(), 1, "{:?}", f.iter().map(|x| &x.id).collect::<Vec<_>>());
         assert_eq!(f[0].id, "cursor-hook-pre-edit-gate");
         assert_eq!(f[0].severity, "auto");
         write(&root, ".cursor/hooks.json", r#"{"version":1,"hooks":{"postToolUse":[{"command":"\".cursor/skills/impeccable/scripts/impeccable\" hook","matcher":"^Write$","timeout":5}]}}"#);
-        assert!(check_hook_installation(&root, None, "cursor", None, &|_| None).is_empty());
+        assert!(check_hook_installation(&root, None, "cursor", None, false, &|_| None).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -690,13 +695,23 @@ mod tests {
             ".claude/settings.local.json",
             r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"\"/missing/user-local/impeccable\" hook"}]}]}}"#,
         );
-        assert!(check_hook_installation(&project, None, "claude-code", Some(&manifest), &|_| None).is_empty());
+        assert!(check_hook_installation(&project, None, "claude-code", Some(&manifest), false, &|_| None).is_empty());
 
         std::fs::remove_file(&launcher).unwrap();
-        let findings = check_hook_installation(&project, None, "claude-code", Some(&manifest), &|_| None);
+        let findings = check_hook_installation(&project, None, "claude-code", Some(&manifest), false, &|_| None);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].id, "hook-script-missing");
         assert!(findings[0].fix.starts_with("Reinstall with `impeccable update --user`"), "{:?}", findings[0].fix);
+        // Where Impeccable writes no Claude hook, that update would leave the entry as it is.
+        let findings = check_hook_installation(&project, None, "claude-code", Some(&manifest), true, &|_| None);
+        assert!(findings.len() == 1 && findings[0].fix.starts_with("Remove the Impeccable entry"), "{findings:?}");
+        // The project's shared file is not this user's to clean.
+        for (rel, fix) in [(".claude/settings.json", "This file is the project's"), (".claude/settings.local.json", "Remove the Impeccable entry")] {
+            write(&project, rel, r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"\"/missing/skills/impeccable/scripts/impeccable\" hook"}]}]}}"#);
+            let findings = check_hook_installation(&project, None, "claude-code", None, true, &|_| None);
+            assert!(findings.len() == 1 && findings[0].fix.starts_with(fix), "{rel}: {findings:?}");
+            std::fs::remove_file(crate::jsp::join(&[&project, rel])).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -724,10 +739,10 @@ mod tests {
             })
             .to_string(),
         );
-        assert!(check_hook_installation(&project, None, "codex", Some(&manifest), &|_| None).is_empty());
+        assert!(check_hook_installation(&project, None, "codex", Some(&manifest), false, &|_| None).is_empty());
 
         std::fs::remove_file(&launcher).unwrap();
-        let findings = check_hook_installation(&project, None, "codex", Some(&manifest), &|_| None);
+        let findings = check_hook_installation(&project, None, "codex", Some(&manifest), false, &|_| None);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].id, "hook-script-missing");
         assert!(findings[0].fix.contains("by hand"), "{:?}", findings[0].fix);

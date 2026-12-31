@@ -18,7 +18,7 @@
 //! writers and the three readers can never disagree on what counts as ours.
 
 use impeccable_context::hermes;
-use impeccable_context::hook_wiring::user_wrapper_is_wired;
+use impeccable_context::hook_wiring::writes_no_claude_hook;
 use impeccable_context::links::{install_link, install_link_message};
 use impeccable_context::hook_markers::{cursor_hook_manifest, cursor_manifest_has_retired_gate, is_impeccable_hook_command, is_launcher_hook_command, parse_manifest_jsonc, windows_launcher_hook_command};
 use serde_json::{Map, Value};
@@ -433,7 +433,7 @@ pub fn hook_installed_for_provider(sys: &Sys, root: &str, provider: &str) -> boo
     if provider == ".hermes" {
         return hermes_plugin_installed(sys);
     }
-    if provider == ".claude" && user_wrapper_is_wired(&sys.cwd, &sys.env) {
+    if provider == ".claude" && writes_no_claude_hook(&sys.cwd, &sys.env) {
         return true;
     }
     let artifacts = provider_hook_artifacts(provider);
@@ -462,7 +462,7 @@ pub fn hook_installed_for_provider(sys: &Sys, root: &str, provider: &str) -> boo
 /// (#1098), so a repeat install must rewrite it rather than count it.
 pub fn hook_installed_for_provider_at_scope(sys: &Sys, root: &str, provider: &str, user_scope: bool) -> bool {
     if user_scope && provider == ".claude" {
-        return user_claude_hook_is_current(root) || user_wrapper_is_wired(&sys.cwd, &sys.env);
+        return user_claude_hook_is_current(root) || writes_no_claude_hook(&sys.cwd, &sys.env);
     }
     if user_scope && provider == ".github" && github_manifest_names_missing_project_skill(root) {
         return false;
@@ -686,7 +686,7 @@ pub fn copy_provider_hooks(sys: &crate::providers::Sys, bundle_dir: &str, root: 
             }
             continue;
         }
-        if *provider == ".claude" && user_wrapper_is_wired(&sys.cwd, &sys.env) {
+        if *provider == ".claude" && writes_no_claude_hook(&sys.cwd, &sys.env) {
             continue;
         }
         let manifest_root = if user_scope && *provider == ".claude" { skill_root } else { root };
@@ -831,7 +831,8 @@ pub fn repair_stale_hook_manifests(sys: &Sys, root: &str, providers: &[&'static 
     let absolute = skill_root != root || sys.is_home_dir(root);
     let mut done = HookWrites::default();
     for provider in providers {
-        if launcher_path(skill_root, provider).is_none() {
+        // A dead `.mjs` entry made to run again would be the second hook (Agent-Skills#154).
+        if launcher_path(skill_root, provider).is_none() || (*provider == ".claude" && writes_no_claude_hook(&sys.cwd, &sys.env)) {
             continue;
         }
         let mut changed = false;

@@ -280,8 +280,8 @@ fn append_detector_fallback(parts: &mut Parts, ctx: &Ctx, cwd: &str, env: &Env, 
         _ => &[],
     };
     // The hub's wrapper checks each edit and has no Stop pass, so the run below is still owed, and `hooks on` adds nothing.
-    let has_wrapper = provider.id == "claude-code" && crate::hook_wiring::user_wrapper_is_wired(cwd, env);
-    let wiring = if manifests.is_empty() || has_wrapper { String::new() } else {
+    let adds_nothing = provider.id == "claude-code" && crate::hook_wiring::writes_no_claude_hook(cwd, env);
+    let wiring = if manifests.is_empty() || adds_nothing { String::new() } else {
         format!(" Check missing or stale {} wiring with impeccable hooks status; repair with impeccable hooks on.", manifests.join(" or "))
     };
     parts.push([

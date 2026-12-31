@@ -3922,6 +3922,30 @@ fn enabled_config_reports_missing_wiring() {
     assert!(out.contains("impeccable hooks on"), "{out}");
 }
 
+/// Agent-Skills#154: the marker is about Claude's hook. It hides no other harness that `hooks on` can wire, and no missing skill.
+#[test]
+fn a_managed_claude_hook_hides_no_other_harness_and_no_missing_skill() {
+    let t = Tmp::new();
+    let cwd = t.path();
+    let home = t.0.join("home").to_string_lossy().into_owned();
+    t.write("home/.impeccable/hook-managed", "");
+    t.write(".impeccable/config.json", r#"{"hook":{"enabled":true}}"#);
+    let r = rt_with(&cwd, env(&[("HOME", &home), ("USERPROFILE", &home)]));
+    let (out, _, _) = admin_run(&r, &["on"]);
+    assert!(out.contains("No installed provider skill folders found") && out.contains("No design harness is wired") && !out.contains("hook-managed"), "{out}");
+    let advice = "no other harness is wired; repair with";
+    std::fs::create_dir_all(t.0.join(".claude/skills/impeccable")).unwrap();
+    let (status, _, _) = admin_run(&r, &["status"]);
+    assert!(status.contains("wiring .claude: managed (") && !status.contains(advice), "{status}");
+    std::fs::create_dir_all(t.0.join(".cursor/skills/impeccable")).unwrap();
+    let (status, _, _) = admin_run(&r, &["status"]);
+    assert!(status.contains(advice), "{status}");
+    let (out, _, _) = admin_run(&r, &["on"]);
+    assert!(out.contains("Installed or repaired hook manifests for: .cursor.") && out.contains("hook-managed exists"), "{out}");
+    let (status, _, _) = admin_run(&r, &["status"]);
+    assert!(status.contains("wiring .cursor: wired") && !status.contains(advice), "{status}");
+}
+
 #[test]
 fn context_repairs_only_with_local_consent() {
     let t = Tmp::new();
@@ -4040,10 +4064,13 @@ fn context_restores_a_missing_user_claude_manifest_with_local_consent() {
 /// own entry beside it was a second hook on each edit, and one that can fetch.
 #[test]
 fn settings_that_run_the_wrapper_get_no_second_hook() {
-    let run = |command: &str, project_skill: bool| {
+    let run_with = |command: &str, project_skill: bool, marker: Option<&str>| {
         let t = Tmp::new();
         let cwd = t.path();
         let home = t.0.join("home");
+        if let Some(marker) = marker {
+            t.write(marker, "");
+        }
         let skill = if project_skill { t.0.join(".claude/skills/impeccable") } else { home.join(".claude/skills/impeccable") };
         std::fs::create_dir_all(skill.join("scripts")).unwrap();
         std::fs::write(skill.join("scripts/impeccable"), "#!/bin/sh\n").unwrap();
@@ -4063,6 +4090,20 @@ fn settings_that_run_the_wrapper_get_no_second_hook() {
         let is_as_before = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap() == settings && !t.exists(".claude/settings.local.json");
         (repaired, is_as_before, out, status, context)
     };
+    let run = |command: &str, project_skill: bool| run_with(command, project_skill, None);
+    // The wrapper is in the settings of the project that the session was started in, which the engine does not read. Nothing is
+    // written, and nothing is called wired: this session may have no hook.
+    let marker = Some("home/.impeccable/hook-managed");
+    for project_skill in [false, true] {
+        let (repaired, is_as_before, out, status, context) = run_with("echo hello", project_skill, marker);
+        assert!(repaired.is_none() && is_as_before, "{repaired:?}");
+        assert!(out.contains("hook-managed exists") && !out.contains("already installed") && !out.contains("No installed provider") && !out.contains("No design harness"), "{out}");
+        assert!(status.contains("wiring .claude: managed (") && !status.contains("repair with"), "{status}");
+        assert!(context.contains("MANUAL_DETECTOR_REQUIRED") && !context.contains("repair with impeccable hooks on"), "{context}");
+        let (_, is_as_before, out, status, _) = run_with("sh /opt/hub/hooks/impeccable-hook.sh", project_skill, marker);
+        assert!(is_as_before && out.contains("already installed for: .claude") && status.contains("wiring .claude: wired"), "{out}{status}");
+        assert!(run_with("echo hello", project_skill, Some(".impeccable/hook-managed")).0.is_some(), "a checkout cannot say it");
+    }
     for project_skill in [false, true] {
         for command in ["sh \"${AGENT_SKILLS_DIR:-$HOME/Agent-Skills}/hooks/impeccable-hook.sh\"", "/opt/hub/hooks/impeccable-hook.sh", "sh '/a b/impeccable-hook.sh' || true"] {
             let (repaired, is_as_before, out, status, context) = run(command, project_skill);
