@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 use crate::hook_lib::*;
 use crate::util::{
     exists, iso_now, js_str_cmp, js_string, json_pretty, jsp, obj_field, project_file_ok, safe_read,
+    safe_read_json,
 };
 
 const ACTIONS: &[&str] = &[
@@ -414,6 +415,9 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
     let file_state = |info: &RawFile, path: &str, rel_path: &str, absent: &str| -> String {
         if info.exists && is_linked(path) {
             format!("{rel_path} (reached through a link that leads out of the project, to a file that is not JSON, or to nothing; settings that are there apply, and its ignores are not shown here)")
+        } else if info.malformed && safe_read_json(path).is_some_and(|raw| raw.is_object()) {
+            // Refused as a link, and only to be written: `read_config` follows it (impeccable#151).
+            format!("{rel_path} (reached through a link; its settings apply)")
         } else if info.malformed {
             format!("{rel_path} (malformed; ignored)")
         } else if info.exists {

@@ -848,7 +848,8 @@ fn the_ignores_of_a_linked_config_are_neither_shown_nor_written() {
     put(&repo.join("shared/config.json"), CONFIG);
     link(repo.join("shared/config.json"), &repo.join(".impeccable/config.json"));
     for args in [["ignores", "list"], ["hooks", "status"]] {
-        assert!(run(&home, &repo, &args).1.contains("s3cret-rule"), "{args:?}");
+        let (_, said) = run(&home, &repo, &args);
+        assert!(said.contains("s3cret-rule") && !said.contains("malformed"), "{args:?}: {said}");
     }
     assert_eq!(run(&home, &repo, &["ignores", "add-rule", "side-tab"]).0, 0);
     assert!(std::fs::read_to_string(repo.join("shared/config.json")).unwrap().contains("side-tab"));

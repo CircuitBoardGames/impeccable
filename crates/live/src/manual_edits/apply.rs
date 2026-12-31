@@ -1205,11 +1205,13 @@ fn set_transaction_aside(cwd: &str, env: &Env) -> Result<String, String> {
 }
 
 /// The transaction, out of the way if that can be, as it may be all that is left of what was not written back. Returns where it
-/// is, or None if there is no transaction with that id.
+/// is, or None if there is no transaction with that id. An apply of another page may have moved it before.
 pub fn keep_manual_apply_transaction(cwd: &str, env: &Env, transaction_id: Option<&str>) -> Option<String> {
-    let there = read_manual_apply_transaction(cwd, env)?;
-    if transaction_id.is_some_and(|id| there.get("id").and_then(Value::as_str) != Some(id)) {
-        return None;
+    let is_it = |there: &Value| transaction_id.is_none_or(|id| there.get("id").and_then(Value::as_str) == Some(id));
+    if !read_manual_apply_transaction(cwd, env).is_some_and(|there| is_it(&there)) {
+        let at = |name: &String| jsp::join(&[&live_dir(cwd, env), "cache", &jsp::basename(name)]);
+        let moved = kept_manual_apply_transactions(cwd, env).into_iter().filter(|name| name != TRANSACTION_FILE);
+        return transaction_id.and_then(|_| moved.into_iter().find(|name| read_json(&at(name)).is_some_and(|there| is_it(&there))));
     }
     Some(set_transaction_aside(cwd, env).unwrap_or_else(|_| TRANSACTION_FILE.to_string()))
 }
@@ -2662,6 +2664,11 @@ mod link_tests {
             assert_eq!(result["beforeRollbackIn"].is_string(), is_kept, "{result}");
             assert_eq!(kept_line(&result).is_some_and(|line| line.contains("index.html")), is_kept, "{result}");
         }
+        // The place of a transaction is known also after an apply of another page moved it.
+        let id = write_manual_apply_transaction(cwd, &env, &json!("/"), &json!({ "entries": entries })).unwrap()["id"].as_str().unwrap().to_string();
+        let moved = set_transaction_aside(cwd, &env).unwrap();
+        assert_eq!(keep_manual_apply_transaction(cwd, &env, Some(&id)), Some(moved));
+        assert_eq!(keep_manual_apply_transaction(cwd, &env, Some("another")), None);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
