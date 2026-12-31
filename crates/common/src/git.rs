@@ -62,25 +62,26 @@ pub const RUNTIME_IGNORE_HEADER: &str = "# Written by Impeccable: local runtime 
 ///
 /// Nothing is written through a link that a checkout can hold (impeccable#163): not where the file is one, and not below
 /// `.impeccable`, also where it stays in the project: with `.impeccable/mocks -> ..` the `*` would be for all of it. A directory
-/// outside of any `.impeccable` is the user's own setting.
-pub fn ensure_dir_ignored(dir: &str, patterns: &[&str]) {
+/// outside of any `.impeccable` is the user's own setting. False says that a link stood in the way, for a caller that writes there all
+/// the same: git then sees what it writes (impeccable#171, D10).
+pub fn ensure_dir_ignored(dir: &str, patterns: &[&str]) -> bool {
     let file = jsp::join(&[dir, ".gitignore"]);
     if through_a_link(Path::new(dir)) {
-        return;
+        return false;
     }
     let current = match std::fs::symlink_metadata(&file) {
-        Ok(meta) if !meta.is_file() => return,
+        Ok(meta) if !meta.is_file() => return !meta.is_symlink(),
         // What cannot be read is not written anew: it holds the user's lines.
         Ok(_) => match read_text(&file) {
             Some(text) => text,
-            None => return,
+            None => return true,
         },
         Err(_) => String::new(),
     };
     let have: Vec<&str> = current.lines().map(str::trim).collect();
     let missing: Vec<&str> = patterns.iter().copied().filter(|p| !have.contains(p)).collect();
     if missing.is_empty() {
-        return;
+        return true;
     }
     let mut next = current.clone();
     if next.is_empty() {
@@ -94,6 +95,7 @@ pub fn ensure_dir_ignored(dir: &str, patterns: &[&str]) {
         next.push('\n');
     }
     let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&file, next));
+    true
 }
 
 /// Whether `path` is or lies in a link below the folder of its `.impeccable`, or that folder is one that leads out of the project or

@@ -3,8 +3,10 @@
 
 use crate::jsp;
 use crate::util::{homedir, Env};
+use impeccable_common::{git::through_a_link, scan_path::{follow, Way}, Io};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 /// Whether a path component names `.git`, on a filesystem that ignores case or trailing dots and spaces too.
 pub fn is_git_name(n: &OsStr) -> bool {
@@ -133,6 +135,112 @@ pub fn state_link(path: &str, cwds: &[&str], env: &Env) -> Option<ContextLink> {
     let ours = cwds.iter().any(|c| file.starts_with(jsp::resolve(c, &[])));
     let unfit = ours && is_link(file) && std::fs::canonicalize(file).is_ok_and(|real| !is_json(&real));
     link_out(path, cwds, env).or_else(|| unfit.then(|| file.to_path_buf())).map(|link| ContextLink::at(&link))
+}
+
+/// `state_link` for a file that the installer writes below `root`, a project or the home (impeccable#148). In the home a link is
+/// the user's own, as that of `~/.claude/settings.json` into a dotfiles folder, and is written through.
+pub fn install_link(path: &str, root: &str, env: &Env) -> Option<ContextLink> {
+    if holds_home(Path::new(root), env) { None } else { state_link(path, &[root], env) }
+}
+
+/// What the user is told of a file that `install_link` holds back.
+pub fn install_link_message(link: &ContextLink) -> String {
+    format!(
+        "Not written: {}. That link leads out of the project, to a file that is not JSON, or to nothing. A checkout can hold such a link to any file of the user. If it is yours, put a real file in its place; if not, remove the link itself. Then run this again.",
+        leads(std::slice::from_ref(link))
+    )
+}
+
+/// Whether a link on the way to `file`, one that a command writes below `root` by a name of its own, leads out of the project.
+/// Not in the home, as for `install_link`.
+pub fn is_led_out(file: &str, root: &str, env: &Env) -> bool {
+    !holds_home(Path::new(root), env) && link_out(file, &[root], env).is_some()
+}
+
+/// The first link in the place of `root`, a folder below `.impeccable` that the engine writes to under names of its own, or anywhere
+/// in it. With `may_stay` a link that leads to something in the folder is fine: `latest.png -> hero.png` among pictures of the user.
+/// Without, no link is, as the engine makes none. A folder that cannot be listed counts as a link.
+pub fn linked_state(cwd: &Path, root: &str, may_stay: bool) -> Option<String> {
+    if through_a_link(&cwd.join(root)) {
+        return Some(root.to_string());
+    }
+    let real = std::fs::canonicalize(cwd.join(root)).ok();
+    let leaves = |link: &Path| !may_stay || !std::fs::canonicalize(link).is_ok_and(|to| real.as_ref().is_some_and(|real| to.starts_with(real)));
+    let mut open = vec![root.to_string()];
+    while let Some(rel) = open.pop() {
+        let entries = match std::fs::read_dir(cwd.join(&rel)) {
+            Ok(entries) => entries,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
+            Err(_) => return Some(rel),
+        };
+        for entry in entries.flatten() {
+            let child = format!("{rel}/{}", entry.file_name().to_string_lossy());
+            match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => {
+                    if leaves(&entry.path()) { return Some(child); }
+                }
+                Ok(kind) if kind.is_dir() => open.push(child),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// The folders below `root` that the skill text sends the agent itself to write to or open files in, where one is a link that the
+/// engine does not go through either (impeccable#149). A look at each path, no walk: `context` asks on every start.
+pub fn state_folder_links(root: &str) -> Vec<ContextLink> {
+    [".impeccable", ".impeccable/mocks", ".impeccable/mocks/decision", ".impeccable/review", ".impeccable/build", ".impeccable/questions"]
+        .iter()
+        .map(|folder| Path::new(root).join(folder))
+        .filter(|folder| is_link(folder) && through_a_link(folder))
+        .map(|folder| ContextLink::at(&folder))
+        .collect()
+}
+
+pub fn state_folder_links_message(links: &[ContextLink]) -> String {
+    format!(
+        "Impeccable keeps comps, captures and build state in folders of the project, and one of them is a link: {}. A checkout can hold such a link to any folder of the user. Do not open what is there, and write nothing at that path or below it, with any tool: it would go to where the link leads. Tell the user which link it is and where it leads, and ask what they want. If the link is not theirs, they can remove it: only the link itself, and nothing below it. Work that needs none of these folders can go on.",
+        leads(links)
+    )
+}
+
+/// What `verb` says of such a link, before it reads or writes there.
+pub fn linked_state_message(verb: &str, link: &str) -> String {
+    format!(
+        "{verb}: refused: {} is a link that the build state must not hold, lies behind one, or cannot be looked at. A checkout can hold such a link to any file of the user, and what is written there goes to where it leads. Nothing was read or written. Do not write at that path yourself. Tell the user which one it is. If it is not theirs, they can remove it: only the link itself, and nothing that it leads to. If it is theirs, a real folder or file in its place is what the build needs.\n",
+        quoted(link)
+    )
+}
+
+/// Why nothing is written to `out`, a file or folder that an argument or the name of another file gives: a link on the way to it
+/// that a checkout holds leads out of the project, or it is itself a link in the place of a file. A path outside of the project is the user's to name.
+pub fn steered(io: &Io, out: &str) -> Option<String> {
+    let named = io.cwd.join(out);
+    let there = named.ancestors().find(|d| std::fs::symlink_metadata(d).is_ok())?;
+    let is_link = there == named && is_link(&named) && !named.is_dir();
+    let home = io.home();
+    // `gone/../out/new`: once `gone` is made, `out` is on the way.
+    let climbs = named.strip_prefix(there).is_ok_and(|rest| rest.components().any(|c| c == Component::ParentDir));
+    if !is_link && !climbs && follow(there, &io.cwd, home.as_deref()) == Way::Inside {
+        return None;
+    }
+    Some(format!("refused, and nothing written there: {} is a link, lies behind one that leads out of the project, or climbs out of a folder that is not there. Do not write there yourself; name another output, or tell the user which link it is", quoted(out)))
+}
+
+/// Whether `file`, which an argument names to be sent or kept elsewhere, is a link of a project that leads out of it, or lies behind
+/// one. What it leads to is the user's, and nobody named it.
+pub fn leads_out(io: &Io, file: &str) -> bool {
+    matches!(follow(Path::new(file), &io.cwd, io.home().as_deref()), Way::LeadsOut { .. })
+}
+
+pub fn leads_out_message(argument: &str, file: &str) -> String {
+    format!("refused: {argument} {} is a link of the project that leads out of it, or lies behind one; it was not read. Tell the user which one it is; if they want that file, name it by its own path.\n", quoted(file))
+}
+
+/// `steered` for an image and the sidecar with its prompt.
+pub fn steered_image(io: &Io, image: &str) -> Option<String> {
+    steered(io, image).or_else(|| steered(io, &format!("{image}.json")))
 }
 
 /// Each link once, and where it leads.

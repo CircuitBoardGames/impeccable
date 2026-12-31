@@ -119,6 +119,8 @@ Preserve semantics, accessibility, performance, responsiveness, project conventi
 
 ### Capture and self-check
 
+Before the first capture, look whether `.impeccable/review/` or a file in it is a symbolic link (`ls -la`): a capture written to one overwrites what it leads to. Leave such a link alone, tell the user, and take another file name.
+
 Inspect target sizes in one capture pass per breakpoint into `.impeccable/review/`:
 
 - **Web:** Run `.cursor/skills/impeccable/scripts/impeccable first-viewport <page> --thesis <FIRST VIEWPORT selector> --action <primary action selector> --capture .impeccable/review` (writes `desktop.png` and `mobile.png`; checks fold, gaps, sample labels, dead actions; no custom harness). Pass `--figures-supplied` only if the user supplied them. Add `user-<width>.png` if the harness reports the user's width.

@@ -20,7 +20,7 @@
           "id": {
             "type": "string",
             "minLength": 1,
-            "description": "Stable unique identity retained through asset production and review."
+            "description": "Stable unique identity retained through asset production and review. It names files and stands in commands, so an id is not empty, `.` or `..`, has at most 200 bytes, and holds no control character and none of / \\ : ; | & $ ` < > \" ' ( ) * ?."
           },
           "kind": {
             "enum": [

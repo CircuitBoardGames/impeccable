@@ -235,18 +235,20 @@ fn a_page_does_not_read_a_stylesheet_above_the_scanned_directory() {
     std::fs::create_dir_all(repo.join("pages")).unwrap();
     std::fs::write(
         repo.join("pages/index.html"),
-        r#"<html><head><link rel="stylesheet" href="../lib/app.css"></head><body><p>x</p></body></html>"#,
+        r#"<html><head><link rel="stylesheet" href="../lib/app.css"></head><body><div class="s3cret">x</div></body></html>"#,
     )
     .unwrap();
     let said = "outside of the scanned directory";
     // In the project, a scan of its `pages` reads the project's stylesheets. For a file named from elsewhere too.
     let page = repo.join("pages/index.html");
     for (cwd, target) in [(&repo, repo.join("pages")), (&repo, page.clone()), (&home, page)] {
-        let (_, _, err) = run(&home, cwd, &["detect", "--json", target.to_str().unwrap()], None);
+        let (_, out, err) = run(&home, cwd, &["detect", "--json", target.to_str().unwrap()], None);
         assert!(!err.contains(said) && !err.contains("could not read"), "{cwd:?} {target:?}: {err}");
+        // Only the stylesheet gives this finding.
+        assert!(out.contains("\"side-tab\""), "{cwd:?} {target:?}: {out}");
     }
     for cwd in [repo.join("pages"), home.clone()] {
-        let (_, _, err) = run(&home, &cwd, &["detect", "--json", repo.join("pages").to_str().unwrap()], None);
-        assert!(err.contains(said), "{cwd:?}: {err}");
+        let (_, out, err) = run(&home, &cwd, &["detect", "--json", repo.join("pages").to_str().unwrap()], None);
+        assert!(err.contains(said) && !out.contains("side-tab"), "{cwd:?}: {out} {err}");
     }
 }

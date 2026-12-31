@@ -152,14 +152,28 @@ fn find_opencode_commands_dirs(project_root: &str, io: &Io, for_cleanup: bool) -
     dirs
 }
 
+/// Whether `file`, a pin below the project, is left alone because a link of the checkout leads from it to another place
+/// (impeccable#149): there, `pin` would make a file and `unpin` remove one.
+fn skips_link(file: &str, root: &str, io: &mut Io) -> bool {
+    let is_out = crate::links::is_led_out(file, root, &io.env);
+    if is_out {
+        io.out(&format!("  SKIP: {file} (a link on the way to it leads out of the project)\n"));
+    }
+    is_out
+}
+
 /// JS: pin.mjs#writePinnedOpencodeCommand
 fn write_pinned_opencode_command(
+    root: &str,
     commands_dir: &str,
     command: &str,
     metadata: &serde_json::Value,
     io: &mut Io,
 ) -> bool {
     let command_file = jsp::join(&[commands_dir, &format!("impeccable-{command}.md")]);
+    if skips_link(&command_file, root, io) {
+        return false;
+    }
     if exists(&command_file) {
         let existing = safe_read(&command_file).unwrap_or_default();
         if !existing.contains(OPENCODE_PIN_MARKER) {
@@ -178,9 +192,9 @@ fn write_pinned_opencode_command(
 }
 
 /// JS: pin.mjs#removePinnedOpencodeCommand
-fn remove_pinned_opencode_command(commands_dir: &str, command: &str, io: &mut Io) -> bool {
+fn remove_pinned_opencode_command(root: &str, commands_dir: &str, command: &str, io: &mut Io) -> bool {
     let command_file = jsp::join(&[commands_dir, &format!("impeccable-{command}.md")]);
-    if !exists(&command_file) {
+    if !exists(&command_file) || skips_link(&command_file, root, io) {
         return false;
     }
     let content = safe_read(&command_file).unwrap_or_default();
@@ -251,6 +265,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             let prefix = command_prefix_for(skills_dir);
             let content = generate_pinned_skill(&command, &metadata, prefix, prefix == "$");
             let skill_dir = jsp::join(&[skills_dir, &command]);
+            if skips_link(&jsp::join(&[&skill_dir, "SKILL.md"]), &root, io) {
+                continue;
+            }
             if exists(&skill_dir) {
                 let md = jsp::join(&[&skill_dir, "SKILL.md"]);
                 if exists(&md) {
@@ -269,7 +286,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         // OpenCode: a slash command bridge, not a skill shortcut. Covers both
         // project installs and user-scope (global config) installs.
         for commands_dir in &opencode_commands_dirs {
-            if write_pinned_opencode_command(commands_dir, &command, &metadata, io) {
+            if write_pinned_opencode_command(&root, commands_dir, &command, &metadata, io) {
                 created += 1;
             }
         }
@@ -292,7 +309,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 continue;
             }
             let md = jsp::join(&[&skill_dir, "SKILL.md"]);
-            if !exists(&md) {
+            if !exists(&md) || skips_link(&md, &root, io) {
                 continue;
             }
             let content = safe_read(&md).unwrap_or_default();
@@ -308,7 +325,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         // every scope it could have been written to, even when the skill
         // itself is gone, since removal is marker-guarded.
         for commands_dir in find_opencode_commands_dirs(&root, io, true) {
-            if remove_pinned_opencode_command(&commands_dir, &command, io) {
+            if remove_pinned_opencode_command(&root, &commands_dir, &command, io) {
                 removed += 1;
             }
         }

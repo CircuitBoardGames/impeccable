@@ -593,6 +593,16 @@ pub mod win32 {
         }
     }
 
+    /// `path` in lowercase, for a comparison whose offsets must also hold in `path` itself: a character whose lowercase has
+    /// another length stays as it is (`İ`, impeccable#49). Windows itself does not take such a pair for one name either.
+    fn fold_case(path: &str) -> String {
+        let fold = |c: char| {
+            let mut lower = c.to_lowercase();
+            lower.next().filter(|l| lower.next().is_none() && l.len_utf8() == c.len_utf8()).unwrap_or(c)
+        };
+        path.chars().map(fold).collect()
+    }
+
     /// JS: path.win32.relative(from, to)
     pub fn relative(cwd: &str, from: &str, to: &str) -> String {
         if from == to {
@@ -603,8 +613,8 @@ pub mod win32 {
         if from_orig == to_orig {
             return String::new();
         }
-        let from_l = from_orig.to_lowercase();
-        let to_l = to_orig.to_lowercase();
+        let from_l = fold_case(&from_orig);
+        let to_l = fold_case(&to_orig);
         if from_l == to_l {
             return String::new();
         }
@@ -1019,6 +1029,17 @@ mod tests {
             relative(cwd, "C:\\w\\src", "C:\\w\\src\\App.tsx"),
             "App.tsx"
         );
+    }
+
+    /// impeccable#49: the lowercase of `İ` is a byte longer, that of the Kelvin sign two bytes shorter.
+    #[test]
+    fn win32_relative_of_a_name_whose_lowercase_has_another_length() {
+        use super::win32::relative;
+        let cwd = "C:\\w";
+        assert_eq!(relative(cwd, "C:\\b", "C:\\aİ"), "..\\aİ");
+        assert_eq!(relative(cwd, "C:\\İ\\b", "C:\\İ\\C\\d"), "..\\C\\d");
+        assert_eq!(relative(cwd, "C:\\\u{212a}", "C:\\\u{212a}\\App.tsx"), "App.tsx");
+        assert_eq!(relative(cwd, "C:\\ÄÖ\\b", "c:\\äö\\c"), "..\\c");
     }
 
     #[test]

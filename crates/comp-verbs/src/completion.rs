@@ -150,6 +150,17 @@ pub fn changed_capture_inputs(root: &Path, state: &Value) -> Option<Vec<String>>
     Some(changed)
 }
 
+/// Whether the files that the recorded finish bound are more than is read. Then no Stop hook reminds of a later edit, so `finish` and
+/// `status` say it (impeccable#171, D9).
+pub fn is_too_much(root: &Path, state: &Value) -> bool {
+    let Some(files) = state.pointer("/finish/captureInputs").and_then(Value::as_array) else { return false };
+    let size = |file: &Value| {
+        let path = root.join(file["path"].as_str().unwrap_or_default());
+        std::fs::metadata(path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len())
+    };
+    files.len() > MAX_INPUTS || files.iter().map(size).fold(0, u64::saturating_add) > MAX_INPUT_BYTES
+}
+
 /// A fingerprint of everything the recorded finish is checked against now: the
 /// entry's bytes and each recorded capture input's current bytes. It moves when
 /// any bound file changes, not only the entry.

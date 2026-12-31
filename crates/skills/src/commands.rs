@@ -545,7 +545,10 @@ fn decide_hook_install(sys: &Sys, prompt: &mut Prompt, io: &mut Io, root: &str, 
     io.out(HOOK_EXPLAINER);
     let ans = prompt.ask(io, "Install the design hook? (Y/n) ")?;
     let accepted = !(ans == "n" || ans == "no");
-    hook_manifest::set_hook_consent(root, if accepted { "accepted" } else { "declined" }).map_err(Flow::Throw)?;
+    // The answer holds for this run also where it cannot be kept.
+    if let Err(e) = hook_manifest::set_hook_consent(sys, root, if accepted { "accepted" } else { "declined" }) {
+        err(io, &format!("The answer is not recorded: {e}"));
+    }
     Ok(accepted)
 }
 
@@ -558,10 +561,10 @@ fn decide_hook_install(sys: &Sys, prompt: &mut Prompt, io: &mut Io, root: &str, 
 /// every other project. A stale project copy is pruned only once the home
 /// hook is written (`prune_duplicate_home_hooks`); until then a home and a
 /// project hook firing for one edit is settled inside the hook (`hook_claim`).
-fn repair_update_hook_manifests(sys: &crate::providers::Sys, hook_root: &str, skill_root: &str, providers: &[&'static str]) -> Result<(), String> {
-    hook_manifest::repair_stale_hook_manifests(sys, hook_root, providers, Some(skill_root))?;
+fn repair_update_hook_manifests(sys: &crate::providers::Sys, io: &mut Io, hook_root: &str, skill_root: &str, providers: &[&'static str]) -> Result<(), String> {
+    report_refused_hooks(io, &hook_manifest::repair_stale_hook_manifests(sys, hook_root, providers, Some(skill_root))?.refused);
     if hook_root != skill_root {
-        hook_manifest::repair_stale_hook_manifests(sys, skill_root, providers, None)?;
+        report_refused_hooks(io, &hook_manifest::repair_stale_hook_manifests(sys, skill_root, providers, None)?.refused);
     }
     Ok(())
 }
@@ -630,6 +633,13 @@ fn report_doctor(sys: &Sys, io: &mut Io, root: &str, providers: &[&'static str],
         if updated {
             out(io, &format!("\nNext step: run {command} doctor in your coding agent. It checks this project's setup against the version you just installed and offers the fixes."));
         }
+    }
+}
+
+/// The other manifests are written all the same (impeccable#148).
+fn report_refused_hooks(io: &mut Io, refused: &[String]) {
+    for why in refused {
+        err(io, &format!("Design hook: {why}"));
     }
 }
 
@@ -855,11 +865,13 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
                 bundle::copy_provider_commands(&sys, &bdir, &install_root, &missing_selected_targets, scope_opt);
             }
 
-            let written_hook_targets = if !missing_hook_targets.is_empty() {
+            let hooks = if !missing_hook_targets.is_empty() {
                 copy_provider_hooks(&sys, &bdir, &hook_root, &missing_hook_targets, false, Some(&install_root), None)?
             } else {
-                Vec::new()
+                Default::default()
             };
+            report_refused_hooks(io, &hooks.refused);
+            let written_hook_targets = hooks.written;
             report_hook_targets(&sys, io, &written_hook_targets, if want_hooks { &hook_targets } else { &[] });
             // Self-heal any pre-launcher (`node .../hook.mjs`) manifest left by a
             // v3 install into a present provider dir (triage E8). Independent of
@@ -867,23 +879,23 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
             // It runs before the duplicate cleanup below, as `update` does, so a
             // stale project manifest it retargets at the home skill is then
             // pruned rather than left as a second home hook.
-            hook_manifest::repair_stale_hook_manifests(&sys, &hook_root, &hook_targets, Some(&install_root))?;
+            report_refused_hooks(io, &hook_manifest::repair_stale_hook_manifests(&sys, &hook_root, &hook_targets, Some(&install_root))?.refused);
             // A repeat user-scope install whose user hook is already current
             // never sends Claude through copy_provider_hooks, so the
             // duplicate-hook cleanup that function ends with runs here as well.
             // A legacy or dangling user hook is not current: it was rewritten
             // above, and the cleanup itself re-checks before pruning.
             if want_hooks && scope == Scope::User && hook_targets.contains(&".claude") {
-                hook_manifest::prune_duplicate_claude_hooks(&sys, &install_root, &hook_root)?;
+                report_refused_hooks(io, &hook_manifest::prune_duplicate_claude_hooks(&sys, &install_root, &hook_root)?);
             }
             if want_hooks && scope == Scope::User && hook_targets.contains(&".agent") {
-                hook_manifest::prune_dead_project_antigravity_hook(&sys, &install_root, &hook_root)?;
+                report_refused_hooks(io, &hook_manifest::prune_dead_project_antigravity_hook(&sys, &install_root, &hook_root)?);
             }
             // The same for Codex and Cursor, whose global hook is in
             // home (#1190): a project an older global install wrote a
             // manifest into loses only that stale copy.
             if want_hooks && scope == Scope::User {
-                hook_manifest::prune_duplicate_home_hooks(&sys, &install_root, &hook_root, &hook_targets)?;
+                report_refused_hooks(io, &hook_manifest::prune_duplicate_home_hooks(&sys, &install_root, &hook_root, &hook_targets)?.refused);
             }
 
             if update_check_skipped {
@@ -942,18 +954,18 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
 
     // (skills, agents, commands) for one local closure, not worth an alias.
     #[allow(clippy::type_complexity)]
-    let outcome: Result<(bundle::CopySkillsResult, Vec<bundle::AgentResult>, Vec<String>), String> = (|| {
+    let outcome: Result<(bundle::CopySkillsResult, Vec<bundle::AgentResult>, hook_manifest::HookWrites), String> = (|| {
         let copied = bundle::copy_provider_skills(&sys, &bundle_dir, &install_root, &targets, scope_opt)?;
         let agents = bundle::copy_provider_agents(&sys, &bundle_dir, &install_root, &targets, scope_opt)?;
         bundle::copy_provider_commands(&sys, &bundle_dir, &install_root, &targets, scope_opt);
         let hooks = if want_hooks {
             copy_provider_hooks(&sys, &bundle_dir, &hook_root, &targets, force, Some(&install_root), None)?
         } else {
-            Vec::new()
+            Default::default()
         };
         Ok((copied, agents, hooks))
     })();
-    let (copied, agent_results, hook_targets) = match outcome {
+    let (copied, agent_results, hooks) = match outcome {
         Ok(v) => v,
         Err(e) => {
             util::rm_rf(&bundle_dir);
@@ -983,7 +995,8 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
     }
     install_engine_binaries(&sys, io, &copied.written);
     bundle::report_provider_agents(&sys, io, &agent_results);
-    report_hook_targets(&sys, io, &hook_targets, if want_hooks { &targets } else { &[] });
+    report_refused_hooks(io, &hooks.refused);
+    report_hook_targets(&sys, io, &hooks.written, if want_hooks { &targets } else { &[] });
     name_global_copy(&sys, io, &install_root, scope, &targets);
     match &steps {
         Some(steps) => steps.done(io, "Done", &[NEXT]),
@@ -1176,12 +1189,12 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
         let outcome: R<(Vec<String>, bool, bool)> = (|| {
             // Repair any stale pre-launcher (`node .../hook.mjs`) manifest a v3
             // install left behind, regardless of hook consent (triage E8).
-            repair_update_hook_manifests(&sys, &hook_root, &root, &copy_providers).map_err(Flow::Throw)?;
+            repair_update_hook_manifests(&sys, io, &hook_root, &root, &copy_providers).map_err(Flow::Throw)?;
             let want_hooks = install_hooks && decide_hook_install(&sys, &mut prompt, io, &hook_root, &copy_providers, yes, scope == Some(Scope::User))?;
-            let hook_targets = if want_hooks {
+            let hooks = if want_hooks {
                 copy_provider_hooks(&sys, &tmp_dir, &hook_root, &copy_providers, force, Some(&root), Some(&project_root)).map_err(Flow::Throw)?
             } else {
-                Vec::new()
+                Default::default()
             };
             let mut removed_grok = false;
             if only.is_none() {
@@ -1190,7 +1203,8 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
                     removed_grok |= hook_manifest::prune_retired_grok_install(&hook_root).map_err(Flow::Throw)?;
                 }
             }
-            Ok((hook_targets, want_hooks, removed_grok))
+            report_refused_hooks(io, &hooks.refused);
+            Ok((hooks.written, want_hooks, removed_grok))
         })();
         util::rm_rf(&tmp_dir);
         return match outcome {
@@ -1273,12 +1287,12 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
         bundle::copy_provider_commands(&sys, &tmp_dir, &root, &copy_providers, scope);
         // Repair any stale pre-launcher (`node .../hook.mjs`) manifest a v3
         // install left behind, regardless of hook consent (triage E8).
-        repair_update_hook_manifests(&sys, &hook_root, &root, &copy_providers).map_err(Flow::Throw)?;
+        repair_update_hook_manifests(&sys, io, &hook_root, &root, &copy_providers).map_err(Flow::Throw)?;
         let want_hooks = install_hooks && decide_hook_install(&sys, &mut prompt, io, &hook_root, &providers, yes, scope == Some(Scope::User))?;
-        let hook_targets = if want_hooks {
+        let hooks = if want_hooks {
             copy_provider_hooks(&sys, &tmp_dir, &hook_root, &providers, force, Some(&root), Some(&project_root)).map_err(Flow::Throw)?
         } else {
-            Vec::new()
+            Default::default()
         };
         if only.is_none() {
             let mut removed_grok = hook_manifest::prune_retired_grok_install(&root).map_err(Flow::Throw)?;
@@ -1294,7 +1308,8 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
         let v = providers.iter().find_map(|p| sys.provider_skills_version(&root, p, scope));
         out(io, &format!("Updated {} skill(s){}.", refreshed.len(), to_version_suffix(&v)));
         install_engine_binaries(&sys, io, &refreshed);
-        report_hook_targets(&sys, io, &hook_targets, if want_hooks { &providers } else { &[] });
+        report_refused_hooks(io, &hooks.refused);
+        report_hook_targets(&sys, io, &hooks.written, if want_hooks { &providers } else { &[] });
         if codex_in_scope {
             note_unmanaged_codex_skill(&sys, io, &root, user_root, has_agents, &managed);
         }

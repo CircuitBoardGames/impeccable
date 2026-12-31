@@ -23,7 +23,7 @@ Return the actual files and any unresolved drift to the parent for the user's pl
 
 ## Input Contract
 
-Expect the measured spec (`.impeccable/build/spec.json`, written by `impeccable comp-spec` from the approved comp), the approved comp path, and the skill scripts path. Optionally: a subset of region ids to produce, extra prompt notes per region, and format or transparency needs. Everything else you need is in the spec: each raster region's id, kind (plate, image, texture), pixel box, sampled palette, aspect, note, and the plate path it must land on.
+Expect the measured spec (`.impeccable/build/spec.json`, written by `impeccable comp-spec` from the approved comp), the approved comp path, and the skill scripts path. Optionally: a subset of region ids to produce, extra prompt notes per region, and format or transparency needs. Everything else you need is in the spec: each raster region's id, kind (plate, image, texture), pixel box, sampled palette, aspect, note, and the plate path it must land on. The spec comes with the checkout: a plate path that leads out of the project, or that is or lies behind a symbolic link, gets no plate, and its region goes back as `blocked` with that as the note.
 
 If there is no spec, stop and return one line asking the parent to run `impeccable comp-spec` first. You do not inventory the comp yourself; the spec is the inventory, and a second inventory disagrees with the first.
 
@@ -31,7 +31,7 @@ If there is no spec, stop and return one line asking the parent to run `impeccab
 
 Every region with `medium: raster` in the spec ships as a plate at its `plate` path. A plate is the region regenerated at asset resolution from the comp crop as reference: same subject, same composition, same palette, same lighting and material, with the UI text and page chrome removed, at 1.5x the comp region's pixel size or more. The page draws text, controls, radius, shadow, and layout in code; the plate carries what code cannot draw. Crops from the comp are references, never shipping pixels: a comp is reference grade and a shipped crop is how a beautiful comp becomes a blurry site.
 
-`<engine>` below is the impeccable engine script: use the absolute path the parent gives in the brief. If the brief names none, use the first that exists: `.claude/skills/impeccable/scripts/impeccable` under the project root, then `${CLAUDE_PLUGIN_ROOT}/skills/impeccable/scripts/impeccable` (set only in a plugin install).
+`<engine>` below is the impeccable engine script: use the absolute path the parent gives in the brief. If the brief names none, use the first that exists: `${CLAUDE_PLUGIN_ROOT}/skills/impeccable/scripts/impeccable` (set only in a plugin install, and then the engine that belongs to this text), then `.claude/skills/impeccable/scripts/impeccable` under the project root, a copy that can be older.
 
 Per region, in the spec's order:
 

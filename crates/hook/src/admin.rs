@@ -11,7 +11,7 @@
 //! `on` repairs them to the new form and `off` prunes either.
 
 use impeccable_core::js;
-use impeccable_context::hook_wiring::{HOOK_MANIFEST_TARGETS, claude_manifest_for_command, manifest_is_wired};
+use impeccable_context::hook_wiring::{HOOK_MANIFEST_TARGETS, claude_manifest_for_command, manifest_is_wired, user_wrapper_is_wired};
 use serde_json::{Map, Value};
 
 use crate::hook_lib::*;
@@ -415,6 +415,7 @@ fn target_is_wired(rt: &Runtime, cwd: &str, target: &impeccable_context::hook_wi
         || target.shared_dest_rel.is_some_and(|rel| manifest_is_wired(&jsp::join(&[cwd, rel]), &fresh))
         || impeccable_context::context_cli::user_hook_manifest(provider_id, &rt.proc_cwd, &rt.env)
             .is_some_and(|path| manifest_is_wired(&path, &fresh))
+        || (target.provider == ".claude" && user_wrapper_is_wired(&rt.proc_cwd, &rt.env))
 }
 
 /// JS: statusReport(cwd)
@@ -666,6 +667,10 @@ fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Rep
             continue;
         }
         if safe_only && target_is_wired(rt, cwd, target) {
+            continue;
+        }
+        if target.provider == ".claude" && user_wrapper_is_wired(&rt.proc_cwd, &rt.env) {
+            result.already.push(target.provider.to_string());
             continue;
         }
         let mut dest = jsp::join(&[cwd, target.dest_rel]);

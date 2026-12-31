@@ -143,9 +143,9 @@ fn live_server_source_ignores_and_poller_fields() {
 
         // A Host that is not a loopback hostname is a DNS-rebinding page: 403 before any route,
         // preflights included (deepsec impeccable#43). A loopback Host on any port still answers.
-        for (method, target) in [("GET", "/health"), ("OPTIONS", "/poll")] {
+        for (method, target, answer) in [("GET", "/health", 200), ("OPTIONS", "/poll", 204)] {
             assert_eq!(status_with_host(port, &format!("evil.example:{port}"), method, target), 403, "{method} {target}");
-            assert_ne!(status_with_host(port, &format!("localhost:{port}"), method, target), 403, "{method} {target}");
+            assert_eq!(status_with_host(port, &format!("localhost:{port}"), method, target), answer, "{method} {target}");
         }
 
         // /live.js carries the project detector waivers and the resolver

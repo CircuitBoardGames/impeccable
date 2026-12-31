@@ -16,6 +16,7 @@ use impeccable_comp::font_fingerprint::{fingerprint, FpOpts};
 use impeccable_comp::png_io;
 use impeccable_comp::raster::Image;
 use impeccable_comp_verbs::font_match::{FontRenderer, RankCandidate, RenderedCandidate};
+use impeccable_comp_verbs::markup::{css_string, html_escape};
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -90,6 +91,31 @@ fn links_html(candidates: &[RankCandidate]) -> String {
         .collect()
 }
 
+/// The one element that a candidate's face is measured on.
+fn specimen_html(c: &RankCandidate, size: i64, text: &str, transform: &str) -> String {
+    format!(
+        "<div class=\"s\" style=\"font-family:'{}',sans-serif;font-weight:{};font-size:{size}px;text-transform:{}\">{}</div>",
+        html_escape(&css_string(&c.family)),
+        wfmt(c.weight),
+        html_escape(transform),
+        html_escape(text)
+    )
+}
+
+fn proof_row_html(c: &RenderedCandidate, text: &str, transform: &str) -> String {
+    format!(
+        "<div class=\"row\"><div class=\"lab\">{} {} · {}px</div><div class=\"s\" style=\"font-family:'{}';font-weight:{};font-size:{}px;text-transform:{}\">{}</div></div>",
+        html_escape(&c.family),
+        wfmt(c.weight),
+        c.font_size_px,
+        html_escape(&css_string(&c.family)),
+        wfmt(c.weight),
+        c.font_size_px,
+        html_escape(transform),
+        html_escape(text)
+    )
+}
+
 fn eval_bool(page: &mut Page<'_>, expr: &str) -> bool {
     match page.evaluate(expr) {
         Ok(EvalOutcome::Value(v)) => v.as_bool().unwrap_or(false),
@@ -115,7 +141,7 @@ impl FontRenderer for CdpFontRenderer {
         let mut browser = self.launch()?;
         let links = links_html(candidates);
         let html = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\">{links}<style>body{{margin:0;background:#fff}}div.s{{position:absolute;left:0;top:0;white-space:nowrap;color:#000;line-height:1;padding:8px;text-transform:{transform}}}</style></head><body></body></html>"
+            "<!doctype html><html><head><meta charset=\"utf-8\">{links}<style>body{{margin:0;background:#fff}}div.s{{position:absolute;left:0;top:0;white-space:nowrap;color:#000;line-height:1;padding:8px}}</style></head><body></body></html>"
         );
         let size0 = 12f64.max((target_cap_px * 1.4).round());
         let mut results: Vec<RenderedCandidate> = Vec::new();
@@ -129,13 +155,7 @@ impl FontRenderer for CdpFontRenderer {
                 let mut fp = None;
                 let mut ok = true;
                 for pass in 0..2 {
-                    let div = format!(
-                        "<div class=\"s\" style=\"font-family:'{}',sans-serif;font-weight:{};font-size:{}px\">{}</div>",
-                        c.family,
-                        wfmt(c.weight),
-                        size as i64,
-                        text
-                    );
+                    let div = specimen_html(c, size as i64, text, transform);
                     let set = format!("(() => {{ document.body.innerHTML = {}; }})()", js_string(&div));
                     let _ = page.evaluate(&set);
                     // Loaded means a real face of this family covers the weight.
@@ -200,22 +220,7 @@ impl FontRenderer for CdpFontRenderer {
                 )
             })
             .collect();
-        let rows: String = top
-            .iter()
-            .map(|c| {
-                format!(
-                    "<div class=\"row\"><div class=\"lab\">{} {} · {}px</div><div class=\"s\" style=\"font-family:'{}';font-weight:{};font-size:{}px;text-transform:{}\">{}</div></div>",
-                    c.family,
-                    wfmt(c.weight),
-                    c.font_size_px,
-                    c.family,
-                    wfmt(c.weight),
-                    c.font_size_px,
-                    transform,
-                    text
-                )
-            })
-            .collect();
+        let rows: String = top.iter().map(|c| proof_row_html(c, text, transform)).collect();
         let html = format!(
             "<!doctype html><html><head><meta charset=\"utf-8\">{links}<style>body{{margin:0;background:#fff;padding:12px;font-family:system-ui}}img{{display:block;max-width:100%}}.lab{{font:12px system-ui;color:#666;margin:10px 0 2px}}.s{{white-space:nowrap;line-height:1.05;color:#111}}</style></head><body><div class=\"lab\">COMP</div><img src=\"data:image/png;base64,{comp_b64}\">{rows}</body></html>"
         );
@@ -239,5 +244,30 @@ impl FontRenderer for CdpFontRenderer {
         })();
         browser.close();
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_family_and_transform_reach_the_page_as_text_only() {
+        let hostile = "x\"'><img src=x onerror=alert(1)><script>alert(1)</script>";
+        let pages = |family: &str, words: &str| {
+            let candidate = RankCandidate { family: family.into(), weight: 700.0 };
+            let rendered = RenderedCandidate { family: family.into(), weight: 700.0, loaded: true, font_size_px: 40, fp: None };
+            [specimen_html(&candidate, 40, words, words), proof_row_html(&rendered, words, words)]
+        };
+        let plain = pages("Work Sans", "none");
+        assert_eq!(plain[0], "<div class=\"s\" style=\"font-family:'Work Sans',sans-serif;font-weight:700;font-size:40px;text-transform:none\">none</div>");
+        for (html, plain) in pages(hostile, hostile).iter().zip(&plain) {
+            // The tags, the attributes and the one CSS string of the plain page, and no more of them.
+            for delimiter in ['<', '>', '"', '\''] {
+                assert_eq!(html.matches(delimiter).count(), plain.matches(delimiter).count(), "{delimiter} in {html}");
+            }
+            assert!(html.contains(r"font-family:'x&quot;\27 &gt;&lt;img"), "{html}");
+            assert!(html.contains(">x&quot;&#39;&gt;&lt;img src=x"), "{html}");
+        }
     }
 }

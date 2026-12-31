@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::comp_spec::{BUILD_DIR, SPEC_PATH};
+use crate::util::shell_arg;
 
 pub const RECORD_PATH: &str = ".impeccable/build/approved-comp.json";
 const COPY_STEM: &str = "approved-comp";
@@ -121,7 +122,7 @@ const FIXED: &str = "The approved comp is the fixed reference every gate measure
 
 fn remedy(io: &Io, record: Option<&Value>, s: &str) -> String {
     let outside = record.and_then(|r| r["comp"].as_str()).is_some_and(|comp| crate::state_links::unfit_comp(io, comp).is_some());
-    match record.and_then(|r| copy_intact(io, r)) {
+    match record.and_then(|r| copy_intact(io, r)).map(|copy| shell_arg(&copy)) {
         Some(copy) if outside => format!("restore-comp writes only to a picture inside of the project, so ask the user to put the approved comp back (the engine kept a copy at {copy}), then regenerate the plates or change the page code until they match the unchanged comp."),
         Some(copy) => format!("Restore it with {s} build-phase restore-comp (the engine kept the approved copy at {copy}), then regenerate the plates or change the page code until they match the unchanged comp."),
         None => "No intact engine copy exists for this build: restore the approved file from its original source, then regenerate the plates or change the page code until they match the unchanged comp.".to_string(),
@@ -133,6 +134,7 @@ fn changed_message(io: &Io, comp: &str, expected: &str, actual: Option<&str>, re
         Some(actual) => format!("has changed since approval: expected pixel sha256 {expected}, found {actual}"),
         None => format!("is missing or not a decodable image: expected pixel sha256 {expected}"),
     };
+    let comp = shell_arg(comp);
     format!("the approved comp {comp} {found}. {FIXED} Nothing was measured against the changed file. {}", remedy(io, record, s))
 }
 
@@ -153,10 +155,9 @@ pub fn build_issue(io: &Io, spec: &Value, s: &str) -> Option<String> {
     let comp = spec.get("comp").and_then(Value::as_str)?;
     if record_for(io, comp).is_none() {
         if let Some(other) = load_record(io) {
-            let approved = other["comp"].as_str().unwrap_or("");
-            let approved_arg = impeccable_common::launcher::path_arg(approved);
+            let (comp, approved) = (shell_arg(comp), shell_arg(other["comp"].as_str().unwrap_or("")));
             return Some(format!(
-                "{SPEC_PATH} measures {comp}, but the approved comp is {approved}. {FIXED} Re-run {s} comp-spec --comp {approved_arg} --regions <regions file> on the approved comp; a comp the user newly approves is saved under a new file name and started with {s} build-phase start --reset --comp <new file>."
+                "{SPEC_PATH} measures {comp}, but the approved comp is {approved}. {FIXED} Re-run {s} comp-spec --comp {approved} --regions <regions file> on the approved comp; a comp the user newly approves is saved under a new file name and started with {s} build-phase start --reset --comp <new file>."
             ));
         }
     }
@@ -184,7 +185,7 @@ pub fn issue(io: &Io, spec: &Value, s: &str) -> Option<String> {
             match spec_hash {
                 Some(hash) if hash != expected => Some(format!(
                     "{SPEC_PATH} was measured on an image that is not the approved comp (spec compSha256 {hash}, approved {expected}): re-measuring an edited comp does not move the reference. {FIXED} Re-run {s} comp-spec --comp {} --regions <regions file> on the approved comp, then regenerate the plates or change the page code until they match it.",
-                    impeccable_common::launcher::path_arg(comp)
+                    shell_arg(comp)
                 )),
                 _ => None,
             }

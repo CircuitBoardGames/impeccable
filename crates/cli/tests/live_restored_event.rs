@@ -34,6 +34,11 @@ fn put(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+/// The superuser writes a read-only file all the same, so the rest of such a test shows nothing (impeccable#171, T1).
+fn not_as_root(what: &str) {
+    impeccable_browser::discovery::note_skipped_test(&format!("{what}: run as root"));
+}
+
 fn text(v: &Value) -> &str {
     v["_instructions"].as_str().unwrap_or("")
 }
@@ -1127,7 +1132,7 @@ fn a_rollback_that_is_not_complete_is_an_error_and_keeps_the_text() {
     let read_only = std::fs::Permissions::from_mode(0o400);
     std::fs::set_permissions(p.app("index.html"), read_only).unwrap();
     if std::fs::OpenOptions::new().write(true).open(p.app("index.html")).is_ok() {
-        return; // The superuser writes it all the same.
+        return not_as_root("the rollback of a read-only file");
     }
     let answer = p.request("POST", "/manual-edit-commit", &json!({}));
     assert!(answer.contains("restore_failed") && answer.contains("\"keptIn\""), "{answer}");
@@ -1446,7 +1451,7 @@ fn late_answer(case: &str) {
                 permissions.set_readonly(true);
                 std::fs::set_permissions(p.app("index.html"), permissions).unwrap();
                 if std::fs::OpenOptions::new().write(true).open(p.app("index.html")).is_ok() {
-                    return; // The superuser can.
+                    return not_as_root(case);
                 }
             } else {
                 std::fs::write(p.app("about.html"), "<h1>About</h1>\n").unwrap();
@@ -1768,6 +1773,12 @@ fn a_committed_link_shows_no_file_of_the_users() {
     std::fs::remove_file(&design).unwrap();
     symlink(p.app(".git/config"), &design).unwrap();
     assert!(get("/design-system/raw").starts_with("HTTP/1.1 404"));
+    // The page got the start of what is no JSON (impeccable#149).
+    std::fs::remove_file(&sidecar).unwrap();
+    put(&p.app(".env"), "TOKEN=hidden");
+    symlink("../.env", &sidecar).unwrap();
+    let env = get("/design-system.json");
+    assert!(env.starts_with("HTTP/1.1 404") && !env.contains("TOKEN"), "{env}");
     let page = std::fs::read_to_string(p.app("index.html")).unwrap();
     let wrap = &["live-wrap", "--id", ID, "--element-id=hero", "--page-url=/"][..];
     // What the command says, and what it makes of the page.

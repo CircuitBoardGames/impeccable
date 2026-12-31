@@ -346,6 +346,10 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
     let env: Env = io.env.clone();
     let abs = |p: &str| jsp::resolve(&cwd, &[p]);
     let read_prompt_file = |io: &mut Io, pf: &str| -> Result<String, i32> {
+        if crate::links::leads_out(io, &abs(pf)) {
+            io.err(&format!("generate-image: {}", crate::links::leads_out_message("--prompt-file", pf)));
+            return Err(1);
+        }
         match std::fs::read(abs(pf)) {
             Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
             Err(e) => {
@@ -367,6 +371,10 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
             io.err("generate-image: --prompt (or --prompt-file) and --out are required.\n");
             return 1;
         };
+        if let Some(why) = crate::links::steered_image(io, &abs(&out)) {
+            io.err(&format!("generate-image: {why}\n"));
+            return 1;
+        }
         let (w, h) = parse_size(&arg(args, "size").unwrap_or_else(|| "1536x1024".into()));
         let bytes = if out.ends_with(".svg") {
             svg_fake(&prompt, w as f64, h as f64).into_bytes()
@@ -413,6 +421,15 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
             }
         }
     }
+    // Before anything is paid for.
+    if let Some(why) = crate::links::steered_image(io, &abs(&out)) {
+        io.err(&format!("generate-image: {why}\n"));
+        return 1;
+    }
+    if let Some(link) = refs.iter().find(|r| !is_url(r) && crate::links::leads_out(io, &abs(r))) {
+        io.err(&format!("generate-image: {}", crate::links::leads_out_message("--ref", link)));
+        return 1;
+    }
     let agent = crate::http::agent_builder(api_base).build();
     let response = if !refs.is_empty() {
         let boundary = format!("----impeccable{:x}", crate::util::now_ms() as u64);
@@ -448,12 +465,10 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
                         return 1;
                     }
                 };
-                let ty = if r.ends_with(".png") {
-                    "image/png"
-                } else if r.ends_with(".webp") {
-                    "image/webp"
-                } else {
-                    "image/jpeg"
+                // By its bytes, as for a URL: `look.png -> ../.env` stays in the project and is no picture.
+                let Some(ty) = sniffed_type(&bytes) else {
+                    io.err(&format!("generate-image: --ref {r} is not a png, webp, or jpeg image; nothing was generated.\n"));
+                    return 1;
                 };
                 (bytes, ty, r.rsplit('/').next().unwrap_or(r).to_string())
             };
@@ -509,13 +524,17 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
         return 1;
     };
     let bytes = base64_decode(b64);
-    let _ = std::fs::write(abs(&out), bytes);
+    if let Err(e) = std::fs::write(abs(&out), bytes) {
+        io.err(&format!("Error: {}\n", node_read_error(&out, &e)));
+        return 1;
+    }
     // best-effort embed + sidecar
     // JS-PARITY: generate-image.mjs#676 reports whether the embed actually
     // succeeded. The install-path-with-spaces half of #676 is a JS-only
     // subprocess concern (fileURLToPath vs URL.pathname); the engine embeds
     // in-process, so only the success tracking and message carry over here.
     let embedded;
+    let mut kept: String;
     {
         let mut sub_io = Io::captured("", io.cwd.clone(), io.env.clone()).0;
         let ret = crate::embed_prompt::run_without_image_tools(&[out.clone(), "--prompt".to_string(), prompt.clone()], &mut sub_io);
@@ -523,6 +542,7 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
         if !embedded {
             io.err("generate-image: failed to embed prompt in the image\n");
         }
+        kept = format!("{} at {out}.json", if embedded { "prompt embedded + sidecar" } else { "sidecar" });
         let mut m = Map::new();
         m.insert("prompt".into(), Value::String(prompt.clone()));
         m.insert("createdAt".into(), Value::String(iso_now()));
@@ -535,17 +555,16 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
         if !refs.is_empty() {
             m.insert("refs".into(), Value::Array(refs.iter().cloned().map(Value::String).collect()));
         }
-        let _ = std::fs::write(abs(&format!("{}.json", out)), json_pretty(&Value::Object(m)));
+        // The image is there and paid for, so this is no failure of it; but the comp round asks for the sidecar.
+        if let Err(e) = std::fs::write(abs(&format!("{out}.json")), json_pretty(&Value::Object(m))) {
+            io.err(&format!("generate-image: the image is written, but not its sidecar {out}.json ({e}). Do not generate the image again: clear that path and write the file with {{ \"prompt\": \"...\" }} yourself.\n"));
+            kept = if embedded { "prompt embedded, no sidecar".into() } else { "no prompt kept with it".into() };
+        }
     }
     note_generated_slot(io, &out);
     io.out(&format!(
-        "IMAGE: {} ({}, {}, {}, billed to your OpenAI key); {} at {}.json\n",
-        out,
-        size,
-        quality,
-        model,
-        if embedded { "prompt embedded + sidecar" } else { "sidecar" },
-        out
+        "IMAGE: {} ({}, {}, {}, billed to your OpenAI key); {}\n",
+        out, size, quality, model, kept
     ));
     io.out(&format!("{}\n", crate::context_cli::format_image_tools_directive(&io.env)));
     0
@@ -788,6 +807,73 @@ mod tests {
         assert_eq!(exit, 1);
         assert_eq!(err, "generate-image: could not download --ref http://127.0.0.1:9/ref.png: the request failed; nothing was generated.\n");
         assert!(!dir.join("comp.png").exists() && !dir.join("comp.png.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_written_is_no_success() {
+        let _proxy_lock = crate::http::PROXY_ENV_LOCK.lock().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let dir = temp("unwritable");
+        std::fs::create_dir(dir.join("comp.png")).unwrap(); // a folder in the place of the image; its sidecar could be written
+        let handle = serve(server, vec![], 1);
+        let (mut io, captured) = Io::captured("", dir.clone(), Env::from([("OPENAI_API_KEY".into(), "test-key".into())]));
+        let args = ["--prompt", "p", "--out", "comp.png"].map(String::from);
+        let exit = run_with_api_base(&args, &mut io, &base);
+        assert_eq!(handle.join().unwrap().len(), 1);
+        let text = |b: &std::cell::RefCell<Vec<u8>>| String::from_utf8(b.borrow().clone()).unwrap();
+        assert_eq!((exit, text(&captured.stdout).as_str()), (1, ""));
+        assert!(text(&captured.stderr).starts_with("Error: "), "{}", text(&captured.stderr));
+        assert!(!dir.join("comp.png.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The embed writes the image a second time. When that fails, the image of the first write is whole and the line says what is there.
+    #[test]
+    fn a_failed_embed_leaves_the_image_whole_and_is_said() {
+        let _proxy_lock = crate::http::PROXY_ENV_LOCK.lock().unwrap();
+        let dir = temp("no-embed");
+        // The name fits, and so does its sidecar's; the temporary file beside it has a longer one and cannot be made.
+        let out = format!("{}.png", "x".repeat(245));
+        let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAYAAAD5PA/NAAAAGklEQVR4nGP4////f7mAigYGBgaG/////wMAUdQJXhk2RAEAAAAASUVORK5CYII=";
+        let image = base64_decode(b64);
+        let answer = format!(r#"{{"data":[{{"b64_json":"{b64}"}}]}}"#);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let handle = std::thread::spawn(move || server.recv_timeout(Duration::from_secs(10)).unwrap().expect("a request").respond(tiny_http::Response::from_string(answer)).unwrap());
+        let (mut io, captured) = Io::captured("", dir.clone(), Env::from([("OPENAI_API_KEY".into(), "test-key".into())]));
+        let exit = run_with_api_base(&["--prompt", "p", "--out", &out].map(String::from), &mut io, &base);
+        handle.join().unwrap();
+        let text = |b: &std::cell::RefCell<Vec<u8>>| String::from_utf8(b.borrow().clone()).unwrap();
+        assert_eq!(exit, 0, "{}", text(&captured.stderr));
+        assert!(text(&captured.stderr).contains("failed to embed prompt"), "{}", text(&captured.stderr));
+        assert!(!text(&captured.stdout).contains("prompt embedded"), "{}", text(&captured.stdout));
+        assert_eq!(std::fs::read(dir.join(&out)).unwrap(), image);
+
+        let (mut io, captured) = Io::captured("", dir.clone(), Env::new());
+        assert_eq!(crate::embed_prompt::run(&[out.clone(), "--prompt".into(), "p".into()], &mut io), 1);
+        assert_eq!(text(&captured.stdout), "");
+        assert!(text(&captured.stderr).starts_with("Error: "), "{}", text(&captured.stderr));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// impeccable#171, S6: the message named a sidecar that is not there, and the comp round asks for it.
+    #[test]
+    fn a_sidecar_that_cannot_be_written_is_said() {
+        let _proxy_lock = crate::http::PROXY_ENV_LOCK.lock().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let dir = temp("no-sidecar");
+        std::fs::create_dir(dir.join("comp.png.json")).unwrap();
+        let handle = serve(server, vec![], 1);
+        let (mut io, captured) = Io::captured("", dir.clone(), Env::from([("OPENAI_API_KEY".into(), "test-key".into())]));
+        let args = ["--prompt", "p", "--out", "comp.png"].map(String::from);
+        assert_eq!(run_with_api_base(&args, &mut io, &base), 0, "the image is there");
+        assert_eq!(handle.join().unwrap().len(), 1);
+        let text = |b: &std::cell::RefCell<Vec<u8>>| String::from_utf8(b.borrow().clone()).unwrap();
+        let (out, err) = (text(&captured.stdout), text(&captured.stderr));
+        assert!(out.ends_with("; prompt embedded, no sidecar\n") && err.contains("not its sidecar comp.png.json"), "{out} {err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

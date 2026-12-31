@@ -23,7 +23,8 @@ use crate::comp_spec::{load_spec, prepare_plate_reference, PlateReference, BUILD
 use crate::displacement::{Displacement, Rect as DRect};
 use crate::font_match::choice_stamped;
 use crate::entry_capture::{CapturedEntry, EntryRenderer, EntryRequest, EntryStage};
-use crate::util::{self, arg, flag, round, to_fixed};
+use crate::markup::{css_name, css_string, html_escape, path_url};
+use crate::util::{self, arg, flag, round, shell_arg, to_fixed};
 
 pub const PHASES: [&str; 8] =
     ["comps", "spec", "plates", "hero", "sections", "motion", "responsive", "review"];
@@ -141,14 +142,17 @@ fn spent_runtime_output(io: &Io, state: &Value) -> Vec<String> {
 /// `.gitignore` naming `state.json` (and only that, the rest of
 /// `.impeccable/build/` being left to the project). The build's comps and
 /// captures are runtime output too: see `ignore_runtime_output`.
-fn save_state(io: &Io, state: &Value) {
+///
+/// Err is what to say when it could not be written: the next call would read the state of before, or none (impeccable#171, S6).
+fn save_state(io: &Io, state: &Value) -> Result<(), String> {
     let p = abs(io, &state_path());
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
         impeccable_common::git::ensure_dir_ignored(&parent.to_string_lossy(), &["state.json"]);
     }
     impeccable_common::git::ignore_runtime_output(&io.cwd.to_string_lossy());
-    let _ = util::write_file(&p, util::json_pretty(state));
+    util::write_file(&p, util::json_pretty(state))
+        .map_err(|e| format!("build-phase: cannot write {}: {e}. The new state is not recorded: make that file writable and run this again.\n", state_path()))
 }
 
 /// The seed reference the state records for `--direction`: a reference
@@ -413,12 +417,18 @@ fn spec_regions(spec: &Value) -> Vec<Value> {
     spec.get("regions").and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
+/// comp-spec refuses an id that is no plain name, and the spec of a checkout need not come from it: the gates print ids in commands.
+fn unnamed_regions(regions: &[Value]) -> Option<Gate> {
+    let why: Vec<String> = regions.iter().filter_map(|r| util::names_a_file(r["id"].as_str()?).err()).collect();
+    (!why.is_empty()).then(|| Gate::fail(why))
+}
+
 // The lead-face check guards on `chosen.is_some()` inside an else-if chain; kept as the JS reads.
 #[allow(clippy::unnecessary_unwrap)]
 fn gate_spec(io: &Io, state: &Value) -> Gate {
     let s = self_cmd(io);
     let Some(spec) = load_spec(&abs(io, SPEC_PATH)) else {
-        let comp = impeccable_common::launcher::path_arg(state.get("comp").and_then(Value::as_str).unwrap_or(""));
+        let comp = shell_arg(state.get("comp").and_then(Value::as_str).unwrap_or(""));
         return Gate::fail(vec![format!(
             "no spec at {SPEC_PATH}: run comp-spec.mjs --comp {comp} --grid, name the regions, then --regions regions.json"
         )]);
@@ -430,6 +440,7 @@ fn gate_spec(io: &Io, state: &Value) -> Gate {
     if regions.is_empty() {
         return Gate::fail(vec!["spec has no regions".into()]);
     }
+    if let Some(gate) = unnamed_regions(&regions) { return gate; }
     // Re-check what comp-spec now refuses, so an older or hand-edited spec cannot stand in for a measured element map.
     let malformed: Vec<String> = regions.iter().filter_map(|r| {
         let id = r["id"].as_str().unwrap_or("?");
@@ -450,7 +461,9 @@ fn gate_spec(io: &Io, state: &Value) -> Gate {
     if let (Some(sc), Some(stc)) = (spec_comp, state_comp) {
         if abs(io, sc) != abs(io, stc) {
             return Gate::fail(vec![format!(
-                "spec measures {sc}, but this build started on {stc}; re-run comp-spec on the approved comp"
+                "spec measures {}, but this build started on {}; re-run comp-spec on the approved comp",
+                shell_arg(sc),
+                shell_arg(stc)
             )]);
         }
     }
@@ -492,24 +505,25 @@ fn gate_spec(io: &Io, state: &Value) -> Gate {
         let measurable: Vec<&Value> = text_regions.iter().filter(|r| r.pointer("/type/comp").filter(|v| !v.is_null()).is_some()).collect();
         let lead = measurable.first().copied().unwrap_or(&text_regions[0]);
         let lead_id = lead.get("id").and_then(Value::as_str).unwrap_or("");
+        let lead_arg = shell_arg(lead_id);
         let has_type = lead.get("type").filter(|v| !v.is_null()).is_some();
         let type_comp = lead.pointer("/type/comp").filter(|v| !v.is_null());
         let chosen = lead.pointer("/type/chosen").filter(|v| !v.is_null());
         if !has_type {
             reasons.push(format!(
-                "the lead text region {lead_id} has no type measurement: run {s} font-match --measure {lead_id} (and --rank {lead_id} --text '<its first words>' to choose the face by metrics). Set font-size from the printed cap height; do not pick a face by name."
+                "the lead text region {lead_id} has no type measurement: run {s} font-match --measure {lead_arg} (and --rank {lead_arg} --text '<its first words>' to choose the face by metrics). Set font-size from the printed cap height; do not pick a face by name."
             ));
         } else if type_comp.is_some() && chosen.is_none() {
             let wc = lead.pointer("/type/widthClass").and_then(Value::as_str).unwrap_or("");
             let wt = lead.pointer("/type/weightClass").and_then(Value::as_str).unwrap_or("");
             let cap = lead.pointer("/type/comp/capHeightPx").map(util::fmt_value).unwrap_or_default();
             reasons.push(format!(
-                "the lead text region {lead_id} is measured ({wc} {wt}, cap {cap}px) but no face is ranked: run {s} font-match --rank {lead_id} --text '<its first words>' [--candidates \"Family:weight,...\"] and use the USE line."
+                "the lead text region {lead_id} is measured ({wc} {wt}, cap {cap}px) but no face is ranked: run {s} font-match --rank {lead_arg} --text '<its first words>' [--candidates \"Family:weight,...\"] and use the USE line."
             ));
         } else if type_comp.is_some() && chosen.is_some() && !choice_stamped(lead_id, chosen.unwrap()) {
             let fam = chosen.unwrap().get("family").and_then(Value::as_str).unwrap_or("?");
             reasons.push(format!(
-                "the lead text region {lead_id} carries a \"chosen\" face that font-match did not write ({fam}). A face typed into spec.json is the guess this gate exists to refuse; run {s} font-match --rank {lead_id} --text '<its first words>' and let it record the choice (with no browser it records the catalog's nearest face)."
+                "the lead text region {lead_id} carries a \"chosen\" face that font-match did not write ({fam}). A face typed into spec.json is the guess this gate exists to refuse; run {s} font-match --rank {lead_arg} --text '<its first words>' and let it record the choice (with no browser it records the catalog's nearest face)."
             ));
         }
         let unmeasured: Vec<String> = text_regions
@@ -535,13 +549,14 @@ fn gate_spec(io: &Io, state: &Value) -> Gate {
 /// JS: plateVerdict(region, score).
 fn plate_verdict(region: &Value, score: &Score) -> (bool, Vec<String>) {
     let id = region.get("id").and_then(Value::as_str).unwrap_or("");
+    let id_arg = shell_arg(id);
     let is_texture = region.get("kind").and_then(Value::as_str) == Some("texture");
     let mut reasons = Vec::new();
     if is_texture {
         let effective = 0.5 * score.color + 0.5 * 1f64.min(score.detail / 0.6);
         if effective < PLATE_MIN {
             reasons.push(format!(
-                "scores {}% as the material of region {id} (color {}%, detail {}%); crop a clean patch of the comp region (comp-spec.mjs --crop {id} --raw) and mirror-tile it, generate only when no clean patch exists",
+                "scores {}% as the material of region {id} (color {}%, detail {}%); crop a clean patch of the comp region (comp-spec.mjs --crop {id_arg} --raw) and mirror-tile it, generate only when no clean patch exists",
                 to_fixed(effective * 100.0, 0),
                 to_fixed(score.color * 100.0, 0),
                 to_fixed(score.detail * 100.0, 0)
@@ -558,7 +573,7 @@ fn plate_verdict(region: &Value, score: &Score) -> (bool, Vec<String>) {
     }
     if score.structure < PLATE_STRUCTURE_MIN {
         reasons.push(format!(
-            "structure {}% against the comp region {id}: the composition of the plate is not the region's (different subject, orientation, or crop); regenerate with comp-spec.mjs --crop {id} as the reference image",
+            "structure {}% against the comp region {id}: the composition of the plate is not the region's (different subject, orientation, or crop); regenerate with comp-spec.mjs --crop {id_arg} as the reference image",
             to_fixed(score.structure * 100.0, 0)
         ));
     }
@@ -608,6 +623,7 @@ fn gate_plates_for(io: &Io, spec: &Value, only_id: Option<&str>) -> Gate {
     }
     if let Some(issue) = crate::comp_spec::region_source_issue(io,spec) { return Gate::fail(vec![issue]); }
     let regions = spec_regions(spec);
+    if let Some(gate) = unnamed_regions(&regions) { return gate; }
     let raster_regions: Vec<Value> = regions.iter().filter(|r| r.get("medium").and_then(Value::as_str) == Some("raster")
         && only_id.is_none_or(|id| r["id"] == id)).cloned().collect();
     if raster_regions.is_empty() {
@@ -628,8 +644,9 @@ fn gate_plates_for(io: &Io, spec: &Value, only_id: Option<&str>) -> Gate {
         let file = rr.get("plate").and_then(Value::as_str).map(String::from);
         let Some(file) = file.clone().filter(|f| abs(io, f).exists()) else {
             reasons.push(format!(
-                "plate missing for {id}: expected {}; produce it from {s} comp-spec --crop {id} with {s} generate-image --ref <crop.png> --prompt-file <prompt.txt> --out <plate.png>",
-                file.clone().unwrap_or_else(|| "(no path)".into())
+                "plate missing for {id}: expected {}; produce it from {s} comp-spec --crop {} with {s} generate-image --ref <crop.png> --prompt-file <prompt.txt> --out <plate.png>",
+                file.as_deref().map(shell_arg).unwrap_or_else(|| "(no path)".into()),
+                shell_arg(&id)
             ));
             plates.push(json!({ "id": id, "file": file, "status": "missing" }));
             continue;
@@ -975,8 +992,12 @@ fn organic_clip_regions(io: &Io, artifact_file: &str, spec: &Value, scan: Organi
 
 // ---- scaffold --------------------------------------------------------------
 
-fn escape_lt(s: &str) -> String {
-    s.replace('<', "&lt;")
+/// A font weight that is a number, as CSS and the font link both take it: the link answers 400 for every face when one weight is
+/// another word. The spec can hold any text there, or none, and that counts as the regular weight.
+fn weight_token(chosen: &Value) -> String {
+    let weight = util::fmt_value(chosen.get("weight").unwrap_or(&Value::Null));
+    let number = weight.parse::<f64>().ok().filter(|_| weight.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    if number.is_some_and(|n| (1. ..=1000.).contains(&n)) { weight } else { "400".into() }
 }
 
 fn relpath(from_dir: &str, to: &str) -> String {
@@ -1013,9 +1034,9 @@ struct Scaffold {
     html: String,
 }
 
-fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
+fn write_scaffold(io: &Io, spec: &Value) -> Result<Scaffold, String> {
     let dir = format!("{BUILD_DIR}/scaffold");
-    let _ = std::fs::create_dir_all(abs(io, &dir));
+    let write = |file: &str, text: &str| util::write_out(&abs(io, file), text).map_err(|e| format!("cannot write {file}: {e}"));
     let w = spec.pointer("/compSize/width").and_then(Value::as_i64).unwrap_or(0);
     let h = spec.pointer("/compSize/height").and_then(Value::as_i64).unwrap_or(0);
     let pct = |v: f64| format!("{}%", to_fixed(v * 100.0, 3));
@@ -1028,7 +1049,10 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
         if rr.get("kind").and_then(Value::as_str) == Some("band") {
             continue;
         }
-        let id = rr.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let raw_id = rr.get("id").and_then(Value::as_str).unwrap_or("");
+        let (id, id_html) = (css_name(raw_id), html_escape(raw_id));
+        // An id that `names_a_file` takes holds nothing that ends a comment, and the quotes have to stay quotes.
+        let crop_id = if util::names_a_file(raw_id).is_ok() { shell_arg(raw_id) } else { id_html.clone() };
         let bx = rr.pointer("/box/x").and_then(Value::as_f64).unwrap_or(0.0);
         let by = rr.pointer("/box/y").and_then(Value::as_f64).unwrap_or(0.0);
         let bw = rr.pointer("/box/w").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1046,8 +1070,8 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
             let font_seg = font_px.map(|f| format!(" --r-{id}-font: {f}px;")).unwrap_or_default();
             let fam_seg = chosen
                 .map(|c| {
-                    let fam = c.get("family").and_then(Value::as_str).unwrap_or("");
-                    let wt = util::fmt_value(c.get("weight").unwrap_or(&Value::Null));
+                    let fam = css_string(c.get("family").and_then(Value::as_str).unwrap_or(""));
+                    let wt = weight_token(c);
                     format!(" --r-{id}-family: '{fam}'; --r-{id}-weight: {wt};")
                 })
                 .unwrap_or_default();
@@ -1055,25 +1079,25 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
         }
         if let Some(c) = chosen {
             if let Some(fam) = c.get("family").and_then(Value::as_str) {
-                let key = format!("{fam}:{}", util::fmt_value(c.get("weight").unwrap_or(&Value::Null)));
-                if seen_links.insert(key.clone()) {
-                    font_links.push(key);
+                let link = format!("family={}:wght@{}", encode_family(fam), weight_token(c));
+                if seen_links.insert(link.clone()) {
+                    font_links.push(link);
                 }
             }
         }
         rules.push(format!(".r-{id} {{ position: absolute; left: var(--r-{id}-x); top: var(--r-{id}-y); width: var(--r-{id}-w); height: var(--r-{id}-h); }}"));
-        let note = rr.get("note").and_then(Value::as_str).unwrap_or(&id);
-        let label = escape_lt(note);
+        let note = rr.get("note").and_then(Value::as_str).unwrap_or(raw_id);
+        let label = html_escape(note);
         let kind = rr.get("kind").and_then(Value::as_str).unwrap_or("");
         let medium = rr.get("medium").and_then(Value::as_str).unwrap_or("");
         let plate = rr.get("plate").and_then(Value::as_str).unwrap_or("");
         if medium == "raster" && kind != "texture" {
-            let src = if !plate.is_empty() { relpath(&dir, plate) } else { String::new() };
+            let src = if !plate.is_empty() { path_url(&relpath(&dir, plate)) } else { String::new() };
             let object_pos = if kind == "image" { "center" } else { "top left" };
-            body_parts.push(format!("  <figure class=\"r-{id} region plate\" data-region=\"{id}\"><img src=\"{src}\" alt=\"\" style=\"width:100%;height:100%;object-fit:contain;object-position:{object_pos}\"></figure>"));
+            body_parts.push(format!("  <figure class=\"r-{id} region plate\" data-region=\"{id_html}\"><img src=\"{}\" alt=\"\" style=\"width:100%;height:100%;object-fit:contain;object-position:{object_pos}\"></figure>", html_escape(&src)));
         } else if kind == "texture" {
-            let src = if !plate.is_empty() { relpath(&dir, plate) } else { String::new() };
-            body_parts.push(format!("  <div class=\"r-{id} region texture\" data-region=\"{id}\" style=\"background-image:url('{src}');background-repeat:repeat\"></div>"));
+            let src = if !plate.is_empty() { path_url(&relpath(&dir, plate)) } else { String::new() };
+            body_parts.push(format!("  <div class=\"r-{id} region texture\" data-region=\"{id_html}\" style=\"background-image:url('{}');background-repeat:repeat\"></div>", html_escape(&css_string(&src))));
         } else if kind == "text" {
             let style = [
                 if font_px.is_some() { format!("font-size:var(--r-{id}-font)") } else { String::new() },
@@ -1085,12 +1109,12 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(";");
-            let text = rr.get("text").and_then(Value::as_str).map(escape_lt).filter(|t| !t.is_empty()).unwrap_or_else(|| id.clone());
-            body_parts.push(format!("  <div class=\"r-{id} region text\" data-region=\"{id}\"><!-- {label} --><p style=\"{style}\">{text}</p></div>"));
+            let text = rr.get("text").and_then(Value::as_str).map(html_escape).filter(|t| !t.is_empty()).unwrap_or_else(|| id_html.clone());
+            body_parts.push(format!("  <div class=\"r-{id} region text\" data-region=\"{id_html}\"><!-- {label} --><p style=\"{style}\">{text}</p></div>"));
         } else if kind == "control" {
-            body_parts.push(format!("  <div class=\"r-{id} region control\" data-region=\"{id}\"><!-- {label}: match the control's lettering and visible shape to the crop (comp-spec.mjs --crop {id}); a control need not have button chrome --></div>"));
+            body_parts.push(format!("  <div class=\"r-{id} region control\" data-region=\"{id_html}\"><!-- {label}: match the control's lettering and visible shape to the crop (comp-spec.mjs --crop {crop_id}); a control need not have button chrome --></div>"));
         } else {
-            body_parts.push(format!("  <div class=\"r-{id} region chrome\" data-region=\"{id}\"><!-- {label} --></div>"));
+            body_parts.push(format!("  <div class=\"r-{id} region chrome\" data-region=\"{id_html}\"><!-- {label} --></div>"));
         }
     }
     vars.push("}".into());
@@ -1103,31 +1127,22 @@ fn write_scaffold(io: &Io, spec: &Value) -> Scaffold {
     css_lines.push(String::new());
     let css = css_lines.join("\n");
     let css_path = format!("{dir}/layout.css");
-    let _ = util::write_file(&abs(io, &css_path), &css);
+    write(&css_path, &css)?;
     let link = if !font_links.is_empty() {
-        let fams = font_links
-            .iter()
-            .map(|f| {
-                let parts: Vec<&str> = f.splitn(2, ':').collect();
-                let fam = parts[0];
-                let wt = parts.get(1).copied().unwrap_or("");
-                format!("family={}:wght@{wt}", encode_family(fam))
-            })
-            .collect::<Vec<_>>()
-            .join("&");
+        let fams = font_links.join("&");
         format!("  <link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css2?{fams}&display=swap\">\n")
     } else {
         String::new()
     };
-    let body_bg = spec.pointer("/palette/0/hex").and_then(Value::as_str).unwrap_or("#fff");
-    let comp_name = basename(spec.get("comp").and_then(Value::as_str).unwrap_or(""));
+    let body_bg = spec.pointer("/palette/0/hex").and_then(Value::as_str).filter(|hex| regex_hex().is_match(hex)).unwrap_or("#fff");
+    let comp_name = html_escape(&basename(spec.get("comp").and_then(Value::as_str).unwrap_or("")));
     let html = format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Scaffold reference: {comp_name}</title>\n{link}  <link rel=\"stylesheet\" href=\"layout.css\">\n  <style>html,body{{margin:0}}body{{background:{body_bg}}}.region{{box-sizing:border-box}}.region.text p{{white-space:pre-wrap}}</style>\n</head>\n<body>\n<!-- Reference only. Every region sits at its measured box inside a comp-aspect frame. Take the boxes (layout.css), keep your own semantic structure. -->\n<main class=\"comp-frame\" style=\"max-width:{w}px\">\n{}\n</main>\n</body>\n</html>\n",
         body_parts.join("\n")
     );
     let html_path = format!("{dir}/hero-reference.html");
-    let _ = util::write_file(&abs(io, &html_path), &html);
-    Scaffold { dir, css: css_path, html: html_path }
+    write(&html_path, &html)?;
+    Ok(Scaffold { dir, css: css_path, html: html_path })
 }
 
 fn encode_family(fam: &str) -> String {
@@ -3054,12 +3069,12 @@ fn next_instruction(io: &Io, state: &Value) -> String {
                 let changed = if changed.is_empty() { String::new() } else { format!(" ({changed})") };
                 return format!("A file the final check bound changed after finish{changed}, so the recorded ship no longer covers the build. Repeat final review if the change goes beyond a fix it asked for, then run {s} build-phase finish --disposition ship again; {}.", ship_recheck(io, state));
             }
+            Some("unverified") if crate::completion::is_too_much(&io.cwd, state) => return format!("Finish is recorded, but the files that the final check bound are more than 256 MiB, or more than 10,000: too much to read at each stop. So nothing notices a later edit, and no reminder will come. After any edit to one of them (the page, what it loads, the spec, the comp) run {s} build-phase finish --disposition ship again yourself before you stop; {}.", ship_recheck(io, state)),
             Some("unverified") => return format!("The recorded finish cannot be verified against the entry. Check the artifact path and repeat final review before {s} build-phase finish --disposition <word>."),
             _ => {}
         }
     }
-    let comp = state.get("comp").and_then(Value::as_str).unwrap_or("");
-    let comp_arg = impeccable_common::launcher::path_arg(comp);
+    let comp = shell_arg(state.get("comp").and_then(Value::as_str).unwrap_or(""));
     let direction = state.get("direction").and_then(Value::as_str);
     let bp = state.get("breakpoint").and_then(Value::as_str);
     match phase {
@@ -3071,7 +3086,7 @@ fn next_instruction(io: &Io, state: &Value) -> String {
             format!("Comp round for the chosen direction{dir}: read reference/visualize.md, generate three compositional comps of the requested surface at its own viewport into {MOCKS_DIR}/ (each with a prompt sidecar), put them in front of the user, and set \"approved\": true in the chosen comp's sidecar. Then {s} build-phase advance. No page code before this closes.")
         }
         "spec" => format!(
-            "Measure the comp: {s} comp-spec --comp {comp_arg} --grid, open {BUILD_DIR}/comp-grid.png, write regions.json (every illustration, photo, texture as its own plate region; every text block its own text region), run {s} comp-spec --comp {comp_arg} --regions regions.json. Then measure the type: {s} font-match --measure <id> for each text region (cap height, width class, weight class) and {s} font-match --rank <lead text region> --text '<its first words>' to choose the headline face by metrics (the USE line is the CSS; with no browser it records the catalog's nearest face, which is the choice; do not install one, and do not write a chosen face into the spec by hand). Then {s} build-phase advance."
+            "Measure the comp: {s} comp-spec --comp {comp} --grid, open {BUILD_DIR}/comp-grid.png, write regions.json (every illustration, photo, texture as its own plate region; every text block its own text region), run {s} comp-spec --comp {comp} --regions regions.json. Then measure the type: {s} font-match --measure <id> for each text region (cap height, width class, weight class) and {s} font-match --rank <lead text region> --text '<its first words>' to choose the headline face by metrics (the USE line is the CSS; with no browser it records the catalog's nearest face, which is the choice; do not install one, and do not write a chosen face into the spec by hand). Then {s} build-phase advance."
         ),
         "plates" => format!("Produce every plate in the spec ({s} comp-spec --print lists them). For each illustration, photo, or figure, run {s} comp-spec --crop <id> --out <crop.png> and save {s} comp-spec --plate-prompt <id> to a prompt file. For an isolated figure or object on the page ground, add --background transparent to that plate-prompt command. Prefer the harness image tool with the crop as reference and that prompt; request native transparent PNG for cutouts. With the API fallback, run {s} generate-image --ref <crop.png> --prompt-file <prompt.txt> --out <plate.png> --size <WxH> --quality high; add --background transparent for cutouts. Create the output directory first and choose a supported size matching the region's aspect at least 1.5x its pixel size. generate-image embeds the prompt; after a harness generation run {s} embed-prompt <plate.png> --prompt-file <prompt.txt>. Preserve white paint, fine edges, and interior holes; verify alpha and inspect the cutout on light and dark grounds. Do not chroma-key native transparent output. Keep photos and textures opaque. Place cutouts with a plain <img> over the page's own ground; inspect glass and other translucent material carefully. Textures (paper, cloth, grain): crop a clean patch from {s} comp-spec --crop <id> --raw and mirror-tile it to the plate size; generate only when no clean patch exists. The gate scores a texture against its whole region box, so draw its region around clean ground. Keep candidate crops in separate files. Test each with {s} build-phase check-plate <id> --candidate <png> --json; this does not replace the selected asset or advance state. Inspect the candidate before explicitly selecting it at the spec plate path. Then {s} build-phase advance scores all selected plates against their comp regions. A pass does not replace visual inspection of placement, scale, and alpha. Score the plates before the review opens: once advance reports nothing but the pending review, run {s} component-review plan, then {s} component-review capture --manifest .impeccable/review/components.json and {s} component-review serve --session <session>, and wait for the user: advance also waits until they accept this plan and asset review for the current spec. A plate replaced after they accept needs a new round. Write no page code before this passes."),
         "hero" => format!(
@@ -3139,11 +3154,11 @@ mod transparency_guidance_tests {
         let (nosalt, _) = Io::captured("", dir.clone(), [("HOME".to_string(), bad_home.to_string_lossy().into_owned()), ("USERPROFILE".to_string(), bad_home.to_string_lossy().into_owned())].into_iter().collect());
         assert_eq!(seed_reference(&nosalt, "3f9a1c2e"), "none");
         assert!(r.starts_with("seed:") && r.len() == 21 && !r.contains("3f9a1c2e"), "{r}");
-        save_state(&io, &new_state(None, None, None, Some("seed-1")));
+        save_state(&io, &new_state(None, None, None, Some("seed-1"))).unwrap();
         let ignore = dir.join(".impeccable/build/.gitignore");
         let expected = format!("{}\nstate.json\n", impeccable_common::git::RUNTIME_IGNORE_HEADER);
         assert_eq!(std::fs::read_to_string(&ignore).unwrap(), expected);
-        save_state(&io, &new_state(None, None, None, Some("seed-1")));
+        save_state(&io, &new_state(None, None, None, Some("seed-1"))).unwrap();
         assert_eq!(std::fs::read_to_string(&ignore).unwrap(), expected);
         assert!(dir.join(".impeccable/mocks/.gitignore").is_file() && dir.join(".impeccable/review/.gitignore").is_file());
         std::fs::remove_dir_all(dir).unwrap();
@@ -3676,7 +3691,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
         {
             state["sessionId"] = json!(session_id);
         }
-        save_state(io, &state);
+        if let Err(why) = save_state(io, &state) { io.err(&why); return 1; }
         io.out(&format!("{}\n", render_status(io, &state)));
         return 0;
     }
@@ -3701,14 +3716,21 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 io.err(&format!("build-phase: no spec at {SPEC_PATH}; run comp-spec.mjs first\n"));
                 return 1;
             };
-            let out = write_scaffold(io, &spec);
+            if let Some(gate) = unnamed_regions(&spec_regions(&spec)) {
+                io.err(&format!("build-phase: {}\n", gate.reasons.join("\n")));
+                return 1;
+            }
+            let out = match write_scaffold(io, &spec) {
+                Ok(out) => out,
+                Err(why) => { io.err(&format!("build-phase: {why}\n")); return 1; }
+            };
             let bp = state.get("breakpoint").and_then(Value::as_str).map(String::from).unwrap_or_else(|| {
                 let w = spec.pointer("/compSize/width").and_then(Value::as_i64).unwrap_or(0);
                 let h = spec.pointer("/compSize/height").and_then(Value::as_i64).unwrap_or(0);
                 format!("{w}x{h}")
             });
             io.out(&format!("SCAFFOLD {}\n", out.dir));
-            io.out(&format!("  {}   one custom property set per region (--r-<id>-x/y/w/h in % of the comp; --r-<id>-cap, --r-<id>-font, --r-<id>-weight where measured); bind these to your own markup\n", out.css));
+            io.out(&format!("  {}   one custom property set per region (--r-<id>-x/y/w/h in % of the comp; --r-<id>-cap, --r-<id>-font, --r-<id>-weight where measured; a character of the id other than a letter, digit, - or _ is written as _ and its hex code); bind these to your own markup\n", out.css));
             io.out(&format!("  {}  a reference page: every region positioned at its box inside a {bp} frame, plates placed with object-fit: contain, text slots at the measured cap height in the ranked face\n", out.html));
             io.out("  The reference is a check, not the page: keep your own semantic structure and bind the numbers to it (an element per region, its box from the properties). Overlapping boxes are overlapping boxes. What the gate reads is pixels; a page that lands each region at its box passes whatever markup it uses.\n");
             0
@@ -3719,7 +3741,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
             if let Some(notes) = state.pointer_mut(&format!("/phases/{phase}/notes")).and_then(|v| v.as_array_mut()) {
                 notes.push(json!({ "at": now(), "text": text }));
             }
-            save_state(io, &state);
+            if let Err(why) = save_state(io, &state) { io.err(&why); return 1; }
             io.out(&format!("noted on {phase}\n"));
             0
         }
@@ -3741,7 +3763,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 h.insert("records".into(), json!(records));
                 h.insert("gate".into(), gate.record_json(&now()));
             }
-            save_state(io, &state);
+            if let Err(why) = save_state(io, &state) { io.err(&why); return 1; }
             let spec = load_spec(&abs(io, SPEC_PATH));
             let plate_rows: Vec<String> = gate
                 .region_verdicts
@@ -3783,7 +3805,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 artifact: arg(argv, "artifact").map(String::from),
             };
             let res = advance(io, &mut state, flag(argv, "force"), arg(argv, "reason"), &opts, organic_scan, renderer);
-            save_state(io, &state);
+            if let Err(why) = save_state(io, &state) { io.err(&why); return 1; }
             if !res.ok {
                 io.out(&format!("GATE {} FAILED (state unchanged)\n", res.phase.to_uppercase()));
                 if !res.worst_crops.is_empty() {
@@ -3853,7 +3875,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                     state["phase"] = json!("responsive");
                     state["phases"]["responsive"]["status"] = json!("open");
                     state["phases"]["responsive"]["closedAt"] = Value::Null;
-                    save_state(io,&state);
+                    if let Err(why) = save_state(io, &state) { io.err(&why); return 2; }
                     match current {
                         Err(why) => io.err(&format!("build-phase: frontend inputs could not be fingerprinted: {why}. Responsive is open again: advance responsive again before finish; this does not reopen human review.\n")),
                         Ok(_) => io.err("build-phase: frontend inputs changed since the responsive screenshots were checked. Recapture desktop and mobile, then advance responsive before finish; this does not reopen human review.\n"),
@@ -3879,7 +3901,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                     state["phases"]["review"]["closedAt"] = Value::Null;
                     state["finish"] = json!({"disposition":"fix", "at":at,
                         "phaseAtFinish":"responsive", "reason":"final native comparison failed"});
-                    save_state(io, &state);
+                    if let Err(why) = save_state(io, &state) { io.err(&why); return 2; }
                     io.err("build-phase: finish --disposition ship refused: final native responsive comparison failed. Responsive reopened; repair the reported findings and advance it before finishing.\n");
                     for reason in &gate.reasons { io.err(&format!("  - {reason}\n")); }
                     return 2;
@@ -3910,7 +3932,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                         // unseen. Refuse rather than record a weaker finish.
                         state["finish"] = json!({"disposition":"fix", "at":now(), "phaseAtFinish":phase,
                             "reason":"final native capture manifest unavailable"});
-                        save_state(io, &state);
+                        if let Err(why) = save_state(io, &state) { io.err(&why); return 2; }
                         io.err("build-phase: finish --disposition ship refused: the final native capture's input manifest (.impeccable/review/native/responsive/inputs.json) is missing or unreadable, so the finish cannot bind the files it checked. Run finish --disposition ship again; if it is refused again, report that the native capture left no manifest.\n");
                         return 2;
                     }
@@ -3925,7 +3947,7 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                     rev.insert("closedAt".into(), json!(now()));
                 }
             }
-            save_state(io, &state);
+            if let Err(why) = save_state(io, &state) { io.err(&why); return 1; }
             io.out(&format!("{}\n", render_status(io, &state)));
             0
         }

@@ -614,7 +614,9 @@ fn append_detector_fallback(parts: &mut Parts, ctx: &Ctx, cwd: &str, env: &Env, 
         "claude-code" | "codex" | "agents" | "cursor" | "github" => hook_manifests_for(&provider.id),
         _ => &[],
     };
-    let wiring = if manifests.is_empty() {
+    // The hub's wrapper checks each edit and has no Stop pass, so the run below is still owed, and `hooks on` adds nothing.
+    let has_wrapper = provider.id == "claude-code" && crate::hook_wiring::user_wrapper_is_wired(cwd, env);
+    let wiring = if manifests.is_empty() || has_wrapper {
         String::new()
     } else {
         format!(" Check or repair {} wiring with `impeccable hooks status` or `impeccable hooks on`.", manifests.join(" or "))
@@ -1488,6 +1490,10 @@ pub fn run_with_hook_repair(
     if !ctx.links.is_empty() {
         io.out(&format!("CONTEXT_IS_A_LINK: {}\n", crate::links::links_message(&ctx.links)));
         return 0;
+    }
+    let state_links = crate::links::state_folder_links(if ctx.project_root.is_empty() { &cwd } else { &ctx.project_root });
+    if !state_links.is_empty() {
+        io.out(&format!("STATE_FOLDER_IS_A_LINK: {}\n", crate::links::state_folder_links_message(&state_links)));
     }
     if !is_native(ctx.declared_platform.as_deref()) && hook_enabled_at(&ctx.project_root, &env) {
         let mut notices = Vec::new();

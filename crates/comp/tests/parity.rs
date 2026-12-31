@@ -414,3 +414,33 @@ fn hero_checks_parity() {
         assert_eq!(s["label"], gsv["label"], "svg label");
     }
 }
+
+#[test]
+#[should_panic(expected = "image size is out of range")]
+fn an_image_size_that_wraps_is_not_allocated() {
+    // Four bytes for each pixel wrap to a length of 0.
+    Image::new(1 << (usize::BITS - 2), 1);
+}
+
+#[test]
+fn an_empty_image_is_scaled_without_a_panic() {
+    for (w, h) in [(0, 0), (0, 5), (5, 0)] {
+        let empty = r::create_image(w, h, [9, 9, 9, 255]);
+        let grown = r::resize(&empty, 6.0, 4.0);
+        assert_eq!((grown.width, grown.height, grown.data), (6, 4, vec![0; 6 * 4 * 4]));
+        for upscale in [false, true] {
+            let fitted = r::fit(&empty, 100.0, 100.0, upscale);
+            assert_eq!((fitted.width, fitted.height), (w, h));
+        }
+    }
+}
+
+#[test]
+fn a_gif_without_pixels_is_no_image() {
+    let gif = |w: u8, h: u8| [&b"GIF89a"[..], &[w, 0, h, 0, 0x80, 0, 0, 255, 255, 255, 0, 0, 0][..], &[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b]].concat();
+    assert_eq!(png_io::decode_source(&gif(1, 1)).unwrap().data, [255, 255, 255, 255]);
+    for (w, h) in [(0, 1), (1, 0), (0, 0)] {
+        let why = png_io::decode_source(&gif(w, h)).err();
+        assert_eq!(why, Some(format!("not a decodable image: it is {w}x{h} pixels")));
+    }
+}

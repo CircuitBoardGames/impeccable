@@ -7791,3 +7791,9 @@ impeccable#169. `run.mjs` reads this file no longer, so no entry lets a case dif
 impeccable#139.
 
 - `live-accept-scrubs-buffer-for-page`: `e4` is new and stays staged. The `h1` in the original that the wrapper holds does not have its new text, so it was staged after the wrap and is in no variant. That of `e1` is there, so it was staged before, and still goes. `e2` (not in the element) and `e3` (another page) stay as before.
+
+## Written by hand 2026-12-31: `comp-spec --help` names the rule for region ids
+
+impeccable#171.
+
+- `comp-spec-usage`: one line more, `REGION IDS: ...`, before `REGION COORDINATES`. It is the text of the refusal.

@@ -16,7 +16,7 @@ fn completion_is_scoped_and_detects_post_finish_edits() {
     for phase in PHASES { state["phases"][phase]["status"] = json!("closed"); }
     state["phase"] = json!("review");
     state["responsiveInputSha256"] = json!(crate::completion::input_hash(&ws.path, "").ok());
-    save_state(&io, &state);
+    save_state(&io, &state).unwrap();
     let finish = ["finish", "--disposition", "ship"].map(String::from);
     assert_eq!(run(&finish, &mut io, &no_organic_scan), 0);
     let state = load_state(&io).unwrap();
@@ -49,6 +49,13 @@ fn status_next_step_tracks_the_recorded_finish_and_later_entry_edits() {
     // Reporting status does not reopen phases or silently sign the new bytes.
     assert_eq!(state["phases"]["review"]["status"], "closed");
     assert_ne!(state["finish"]["artifactSha256"], json!(crate::completion::artifact_hash(&ws.path, &state)));
+    // impeccable#171, D9: too much to read, so no Stop hook will remind of an edit. Sparse, so it takes no room.
+    ws.write("index.html", b"<main>Finished</main>");
+    std::fs::File::create(ws.path.join("large.mp4")).unwrap().set_len(256 * 1024 * 1024 + 1).unwrap();
+    let mut large = state.clone();
+    large["finish"]["captureInputs"] = json!([{"path":"index.html", "sha256":"0"}, {"path":"large.mp4", "sha256":"0"}]);
+    let unread = next_instruction(&io, &large);
+    assert!(unread.contains("no reminder will come") && unread.contains("build-phase finish --disposition ship again"), "{unread}");
     std::fs::remove_file(ws.path.join("index.html")).unwrap();
     assert!(next_instruction(&io, &state).contains("cannot be verified"));
 }
@@ -64,7 +71,7 @@ fn native_ship_rechecks_final_page_instead_of_signing_stale_phase_passes() {
     for phase in PHASES {
         state["phases"][phase] = json!({"status":"closed", "attempts":1, "gate":{"ok":true}});
     }
-    save_state(&io, &state);
+    save_state(&io, &state).unwrap();
     // Even apparently successful saved gates cannot stand in for a native renderer.
     assert_eq!(run(&["finish", "--disposition", "ship"].map(String::from), &mut io, &no_organic_scan), 2);
     let state = load_state(&io).unwrap();
@@ -80,7 +87,7 @@ fn ship_refuses_a_missing_required_phase() {
     let ws = Workspace::new();
     let mut io = ws.io();
     let state = json!({"phase":"review","phases":{"review":{"status":"open"}},"finish":null});
-    save_state(&io, &state);
+    save_state(&io, &state).unwrap();
     assert_eq!(run(&["finish", "--disposition", "ship"].map(String::from), &mut io, &no_organic_scan), 2);
     assert!(load_state(&io).unwrap()["finish"].is_null());
 }
@@ -1582,7 +1589,7 @@ fn finished_native_workspace() -> (Workspace, Vec<u8>) {
         "comp":"comp.png", "sessionId":"owner", "startedAt":"build-one", "phases":{}});
     for phase in PHASES { state["phases"][phase] = json!({"status":"closed", "attempts":1, "gate":{"ok":true}}); }
     state["phases"]["review"]["status"] = json!("open");
-    save_state(&ws.io(), &state);
+    save_state(&ws.io(), &state).unwrap();
     let desktop = png_io::encode_png(&reviewed_hero(true, false), &[]).unwrap();
     (ws, desktop)
 }
@@ -1661,7 +1668,7 @@ fn responsive_and_ship_capture_the_entry_artifact_names() {
     ws.write("src/pages/index.astro", b"<h1>Headline</h1>");
     let mut state = load_state(&ws.io()).unwrap();
     state["artifact"] = json!("src/pages/index.astro");
-    save_state(&ws.io(), &state);
+    save_state(&ws.io(), &state).unwrap();
     let renderer = RecordingRenderer { inner: ManifestRenderer { desktop, changed_during: None }, asked: Default::default() };
     let mut io = ws.io();
     let ship = ["finish", "--disposition", "ship", "--artifact", "index.html"].map(String::from);
@@ -1675,7 +1682,7 @@ fn responsive_and_ship_capture_the_entry_artifact_names() {
     let mut state = load_state(&io).unwrap();
     state["phase"] = json!("responsive");
     state["phases"]["responsive"]["status"] = json!("open");
-    save_state(&io, &state);
+    save_state(&io, &state).unwrap();
     let advance = ["advance", "--artifact", "index.html"].map(String::from);
     assert_eq!(run_with_renderer(&advance, &mut io, &no_organic_scan, Some(&renderer)), 0);
     assert_eq!(*renderer.asked.borrow(), ["index.html"]);
@@ -1713,7 +1720,7 @@ fn screenshot_policy_finish_binds_no_capture_manifest() {
     let mut state = json!({"phase":"review", "artifact":"index.html", "phases":{}});
     for phase in PHASES { state["phases"][phase] = json!({"status":"closed"}); }
     state["responsiveInputSha256"] = json!(crate::completion::input_hash(&ws.path, "").ok());
-    save_state(&io, &state);
+    save_state(&io, &state).unwrap();
     assert_eq!(run(&["finish", "--disposition", "ship"].map(String::from), &mut io, &no_organic_scan), 0);
     let state = load_state(&io).unwrap();
     assert!(state["finish"]["captureInputs"].is_null());
@@ -2333,4 +2340,62 @@ fn portrait_native_responsive_enforces_mobile_raster_integrity_and_allows_deskto
     let bad_gate = gate_responsive(&ws.io(), &mut state, RESPONSIVE_MIN, "diff", Some("index.html"), Some(&bad_renderer));
     assert!(!bad_gate.ok, "portrait native responsive must enforce raster presence on mobile");
     assert!(bad_gate.reasons.iter().any(|r| r.contains("region art:") && r.contains("no rendered pixels")), "{:?}", bad_gate.reasons);
+}
+
+/// Both files of a scaffold over one region of each shape, all with this id, text, plate, font and colour.
+fn scaffold_of(id: &str, words: &str, plate: &str, family: &str, weight: Value, hex: &str) -> (String, String) {
+    let ws = Workspace::new();
+    let regions: Vec<Value> = [("image", "raster"), ("texture", "raster"), ("text", "semantic"), ("control", "semantic"), ("chrome", "semantic")].iter()
+        .map(|(kind, medium)| json!({"id": id, "kind": kind, "medium": medium, "note": words, "text": words, "plate": plate,
+            "box": {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4},
+            "type": {"comp": {"capHeightPx": 70}, "chosen": {"family": family, "weight": weight, "fontSizePx": 100}}})).collect();
+    let spec = json!({"comp": format!("mocks/{words}.png"), "compSize": {"width": 300, "height": 200}, "palette": [{"hex": hex}], "regions": regions});
+    let out = write_scaffold(&ws.io(), &spec).unwrap();
+    let read = |file: &str| std::fs::read_to_string(ws.path.join(file)).unwrap();
+    (read(&out.html), read(&out.css))
+}
+
+#[test]
+fn a_scaffold_holds_the_values_of_a_committed_spec_as_text_only() {
+    let (plain, plain_css) = scaffold_of("hero", "words", "assets/plates/hero.png", "Work Sans", json!(700), "#102030");
+    assert!(plain.contains(r#"<figure class="r-hero region plate" data-region="hero"><img src="../../../assets/plates/hero.png" alt="""#), "{plain}");
+    assert!(plain.contains("family=Work+Sans:wght@700&display=swap") && plain.contains("body{background:#102030}"), "{plain}");
+    assert!(plain_css.contains("--r-hero-family: 'Work Sans'; --r-hero-weight: 700;"), "{plain_css}");
+
+    let break_out = "x\"'--></title></style><script>alert(1)</script><b class=\"";
+    let (html, css) = scaffold_of(break_out, break_out, break_out, &format!("A:{break_out}"), json!(format!("1;}}{break_out}")), &format!("#fff}}{break_out}"));
+    // The same tags and the same attributes as in the plain page: every other delimiter is escaped.
+    for delimiter in ['<', '>', '"', '{', '}'] {
+        assert_eq!(html.matches(delimiter).count(), plain.matches(delimiter).count(), "{delimiter} in {html}");
+    }
+    assert!(html.contains("body{background:#fff}") && html.contains(":wght@400&display=swap"), "{html}");
+    assert!(html.contains(r"background-image:url('../../../x&quot;\27 --&gt;"), "{html}");
+    let family = css.lines().find_map(|l| l.split_once("-family: ")).unwrap().1;
+    assert!(family.starts_with(r#"'A:x"\27 --></title>"#) && family.ends_with("-weight: 400;") && family.matches('\'').count() == 2, "{family}");
+    for delimiter in ['{', '}'] {
+        assert_eq!(css.matches(delimiter).count(), plain_css.matches(delimiter).count(), "{delimiter} in {css}");
+    }
+}
+
+#[test]
+fn a_scaffold_positions_a_region_whose_id_is_no_slug() {
+    let (html, css) = scaffold_of("Hero title v1.2", "words", "a/50% #1.png", "Inter", Value::Null, "#fff000");
+    // Its plate's name is a path to the browser, and a face with no weight does not break the link the faces share.
+    assert_eq!(html.matches("a/50%25 %231.png").count(), 2, "{html}");
+    assert!(html.contains("family=Inter:wght@400&display=swap") && css.contains("-weight: 400;"), "{html}\n{css}");
+    let class = html.split("<div class=\"").nth(1).unwrap().split(' ').next().unwrap();
+    assert_eq!(class, "r-Hero_20title_20v1_2e2");
+    assert!(html.contains("--crop 'Hero title v1.2');"), "one argument of the command: {html}");
+    assert!(html.contains("data-region=\"Hero title v1.2\"") && css.contains(&format!(".{class} {{ position: absolute; left: var(--{class}-x);")) && css.contains(&format!("  --{class}-x: 10.000%;")), "{html}\n{css}");
+}
+
+#[test]
+fn font_match_takes_only_a_known_transform() {
+    let ws = Workspace::new();
+    for (transform, is_known) in [("uppercase", true), ("none}</style><script>alert(1)</script>", false), ("none;background:url(//x.test)", false)] {
+        let (mut io, c) = captured(&ws);
+        let args = ["--rank", "title", "--transform", transform].map(String::from);
+        assert_eq!(crate::font_match::run(&args, &mut io, &mut crate::font_match::NoRenderer), 1);
+        assert_eq!(out_err(&c).contains("--transform must be one of"), !is_known, "{transform}: {}", out_err(&c));
+    }
 }

@@ -347,6 +347,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// impeccable#48: the engine is code that runs, so like the bundle it comes over HTTPS only, also where its digest would match.
+    #[test]
+    fn install_downloads_nothing_over_plain_http() {
+        let Some((os, arch)) = platform_tag() else { return };
+        let dir = std::env::temp_dir().join(format!("impeccable-plain-http-{}", std::process::id()));
+        let skill_dir = dir.to_string_lossy().into_owned();
+        let engine = b"the engine".to_vec();
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("scripts/VERSION"), "9.9.9\n").unwrap();
+        std::fs::write(dir.join("scripts/engine-checksums.txt"), format!("9.9.9 {} {}\n", asset_name(os, arch), hex(&Sha256::digest(&engine)))).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = server.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", engine.len()).as_bytes());
+            let _ = stream.write_all(&engine);
+        });
+        let env: util::Env = [("IMPECCABLE_DOWNLOAD_BASE".to_string(), base)].into();
+        let (mut io, captured) = Io::captured("", dir.clone(), env.clone());
+        install_engine_binaries(&Sys::new(env, skill_dir.clone()), &mut io, std::slice::from_ref(&skill_dir));
+        let stderr = String::from_utf8_lossy(&captured.stderr.borrow()).into_owned();
+        assert!(!util::exists(&binary_path(&skill_dir, os, arch)), "{stderr}");
+        assert!(stderr.contains("Could not download the impeccable engine v9.9.9") && stderr.contains("https"), "{stderr}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn manifest_digest_matches_version_and_asset() {
         let manifest = "# header: 1.2.3 impeccable-linux-x64 ffff\n\n\

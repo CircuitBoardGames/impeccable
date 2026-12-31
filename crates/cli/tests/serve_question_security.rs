@@ -150,6 +150,68 @@ fn detached_posts_require_key_and_loopback_host_origin() {
     result.expect("serve-question security scenario");
 }
 
+/// impeccable#27: a site can have the browser send any GET, or show the page in a frame. The delivered round then never reached
+/// the page that waited for it.
+#[test]
+fn only_a_keyed_post_takes_the_delivered_round() {
+    let dir = std::env::temp_dir().join(format!("impeccable-sq-next-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let round = |title: &str| serde_json::json!({ "title": title, "options": [{ "id": "a", "label": "A" }], "reroll": true }).to_string();
+    std::fs::write(dir.join("q.json"), round("First hand")).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_impeccable"))
+        .args(["serve-question", "--detached-serve", "--key", "k", "--payload", "q.json", "--no-open", "--timeout", "60"])
+        .current_dir(&dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn serve-question");
+    let questions = dir.join(".impeccable/questions");
+    let (state, next) = (questions.join("k.state.json"), questions.join("k.next.json"));
+    let result = std::panic::catch_unwind(|| {
+        wait_for(&state);
+        let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        let port = state["port"].as_u64().unwrap() as u16;
+        let get = |target: &str| raw_request(port, "GET", target, &[], None).1;
+        let take = |target: &str, origin: &str| raw_request(port, "POST", target, &[("Origin", origin)], None).0;
+        let own = format!("http://127.0.0.1:{port}");
+        let first = get("/");
+        assert!(first.contains("First hand") && !first.contains("awaitNextRound(false, "), "a page with nothing to wait for");
+        assert!(get("/next-status?round=1").contains(r#"{"ready":false}"#));
+
+        std::fs::write(&next, round("Second hand")).unwrap();
+        for _ in 0..2 {
+            let page = get("/");
+            assert!(next.exists(), "a GET leaves the round");
+            // What came up in between waits for the round, and long enough.
+            assert!(page.contains("First hand") && page.contains("awaitNextRound(false, 600000)") && page.contains("/next-round' + keyQ"));
+        }
+        assert_eq!((take("/next-round", &own), take("/next-round?key=k", "https://evil.example")), (401, 403));
+        assert!(next.exists() && get("/next-status?round=1").contains(r#"{"ready":true}"#));
+
+        assert_eq!(take("/next-round?key=k", &own), 204);
+        assert!(!next.exists());
+        // Also a page that did not take it itself hears of it, until it shows it.
+        assert!(get("/next-status?round=1").contains(r#"{"ready":true}"#));
+        assert_eq!(take("/next-round?key=k", &own), 204);
+        let second = get("/");
+        assert!(second.contains("Second hand") && second.contains("/next-status?round=2") && !second.contains("awaitNextRound(false, "));
+        assert!(get("/next-status?round=2").contains(r#"{"ready":false}"#));
+
+        // A tab that still shows the first hand: `a` is a card of this hand too, and another one.
+        assert!(second.contains("'round=2'") && second.contains("res.status === 409"));
+        let pick = |round: u8| raw_request(port, "POST", &format!("/answer?key=k&round={round}"), &[("Content-Type", "application/json")], Some(r#"{"optionId":"a"}"#)).0;
+        assert_eq!(pick(1), 409);
+        assert!(!questions.join("k.answer.json").exists());
+        assert_eq!(pick(2), 200);
+        assert!(questions.join("k.answer.json").exists());
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    result.unwrap();
+}
+
 fn wait_for(p: &Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !p.exists() && std::time::Instant::now() < deadline {

@@ -210,6 +210,10 @@
   const beat = () => { try { navigator.sendBeacon('/heartbeat' + keyQ); } catch { fetch('/heartbeat' + keyQ, { method: 'POST' }); } };
   @@beat@@
   const beatTimer = setInterval(beat, 5000);
+  // Takes the delivered round, if there is one or another tab took it. No other
+  // site has the key, and the reload after it changes nothing on the server.
+  const takeNext = async () => (await (await fetch('/next-status?round=@@round@@')).json()).ready
+    && (await fetch('/next-round' + keyQ, { method: 'POST' })).ok;
 
   // The heading and the line under it carry every state the page reaches.
   // Focus follows them, so a screen reader hears what happened and the
@@ -224,13 +228,14 @@
   // overwrite the answer being collected, and a re-roll would renew the
   // deadline the wait enforces.
   const quiet = () => document.querySelectorAll('button, input, textarea').forEach((el) => { el.disabled = true; });
-  const post = (body) => fetch('/answer' + keyQ, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((res) => { if (!res.ok) throw res; });
+  const post = (body) => fetch('/answer' + keyQ + (KEY ? '&' : '?') + 'round=@@round@@', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((res) => { if (!res.ok) throw res; });
   // A dead server must fail loudly: awaiting a rejected fetch used to swallow
   // the click, so the person believed a choice had landed that no one would
   // ever collect.
   // So must a server that could not record the choice (impeccable#133). The heartbeat ends too: `--wait` then says that the page
   // is closed, and the agent does not wait for an answer that will not come.
   const lost = (why) => {
+    if (why instanceof Response && why.status === 409) { location.reload(); return; } // another tab has a newer round
     clearInterval(beatTimer);
     row.remove();
     $('ask')?.remove();
@@ -518,7 +523,7 @@
       // and reloads into it. /next-status never beats, so the daemon's idle
       // grace still reclaims a flow nobody resumes.
       const watch = setInterval(async () => {
-        try { if ((await (await fetch('/next-status')).json()).ready) { clearInterval(watch); location.reload(); } } catch { /* server gone; the screen already says so */ }
+        try { if (await takeNext()) { clearInterval(watch); location.reload(); } } catch { /* server gone; the screen already says so */ }
       }, 1500);
       row.style.minHeight = '';
       row.innerHTML = '<div class="stall"><p></p><button type="button" class="btn solid reload">Reload</button></div>';
@@ -526,7 +531,7 @@
       say(what, '');
       row.querySelector('.reload').addEventListener('click', async () => {
         try {
-          if ((await (await fetch('/next-status')).json()).ready) { location.reload(); return; }
+          if (await takeNext()) { location.reload(); return; }
           row.querySelector('.stall p').textContent = 'Still nothing new. Check on your agent, or tell it what you want in the chat.';
         } catch {
           say('This page lost its connection.', '');
@@ -556,9 +561,9 @@
     // gives up on a server that would still accept the round.
     poll = setInterval(async () => {
       try {
-        const status = await (await fetch('/next-status')).json();
+        const taken = await takeNext();
         misses = 0;
-        if (status.ready) { clearInterval(poll); location.reload(); }
+        if (taken) { clearInterval(poll); location.reload(); }
         else if (Date.now() - waitStart > budgetMs) late();
       } catch {
         misses += 1;

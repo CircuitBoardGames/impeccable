@@ -2,11 +2,16 @@
 
 use crate::jsp;
 use crate::util::{exists, iso_now, json_pretty, read_dir_names, utf16_len};
-use impeccable_common::Io;
+use impeccable_common::{fsx::write_atomic, Io};
 use serde_json::{Map, Value};
 use std::io::Read;
 
 const KEYWORD: &[u8] = b"impeccable:prompt";
+
+fn not_written(io: &mut Io, file: &str, e: &std::io::Error) -> i32 {
+    io.err(&format!("Error: {}\n", crate::util::node_read_error(file, e)));
+    1
+}
 
 fn crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
@@ -269,9 +274,18 @@ fn run_inner(args: &[String], io: &mut Io, emit_image_tools: bool) -> i32 {
             }
         }
     } else {
+        // A PNG and a JPEG are written anew, and what is neither gets a sidecar.
+        if let Some(why) = crate::links::steered(io, if png || jpeg { &file_abs } else { &sidecar_abs }) {
+            io.err(&format!("embed-prompt: {why}\n"));
+            return 1;
+        }
         let prompt = match arg_of("--prompt") {
             Some(p) => Some(p),
             None => match arg_of("--prompt-file") {
+                Some(pf) if !pf.is_empty() && crate::links::leads_out(io, &abs(&pf)) => {
+                    io.err(&format!("embed-prompt: {}", crate::links::leads_out_message("--prompt-file", &pf)));
+                    return 1;
+                }
                 Some(pf) if !pf.is_empty() => match std::fs::read(abs(&pf)) {
                     Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
                     Err(e) => {
@@ -320,7 +334,10 @@ fn run_inner(args: &[String], io: &mut Io, emit_image_tools: bool) -> i32 {
                 o.extend_from_slice(&buf[iend..]);
                 o
             };
-            let _ = std::fs::write(&file_abs, out);
+            // Beside the image and then in its place: a write that fails half way must not cut off an image that was paid for.
+            if let Err(e) = write_atomic(&file_abs, &out) {
+                return not_written(io, &file, &e);
+            }
             io.out(&format!("EMBEDDED: {} (png tEXt, {} chars)\n", file, plen));
             if emit_image_tools {
                 io.out(&format!("{}\n", crate::context_cli::format_image_tools_directive(&io.env)));
@@ -340,7 +357,9 @@ fn run_inner(args: &[String], io: &mut Io, emit_image_tools: bool) -> i32 {
             let mut out = buf[..2].to_vec();
             out.extend_from_slice(&com);
             out.extend_from_slice(&buf[2..]);
-            let _ = std::fs::write(&file_abs, out);
+            if let Err(e) = write_atomic(&file_abs, &out) {
+                return not_written(io, &file, &e);
+            }
             io.out(&format!("EMBEDDED: {} (jpeg COM, {} chars)\n", file, plen));
             if emit_image_tools {
                 io.out(&format!("{}\n", crate::context_cli::format_image_tools_directive(&io.env)));
@@ -350,7 +369,9 @@ fn run_inner(args: &[String], io: &mut Io, emit_image_tools: bool) -> i32 {
             let mut m = Map::new();
             m.insert("prompt".into(), Value::String(prompt));
             m.insert("createdAt".into(), Value::String(iso_now()));
-            let _ = std::fs::write(&sidecar_abs, json_pretty(&Value::Object(m)));
+            if let Err(e) = std::fs::write(&sidecar_abs, json_pretty(&Value::Object(m))) {
+                return not_written(io, &sidecar, &e);
+            }
             io.out(&format!("EMBEDDED: {} (sidecar fallback for this format)\n", sidecar));
             if emit_image_tools {
                 io.out(&format!("{}\n", crate::context_cli::format_image_tools_directive(&io.env)));

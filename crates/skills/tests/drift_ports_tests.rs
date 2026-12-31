@@ -1180,9 +1180,10 @@ fn user_scope_update_honors_the_projects_declined_hook_consent() {
         &format!("{home}/.cursor/skills/impeccable/SKILL.md"),
         "---\nname: impeccable\nversion: 1.0.0\n---\n",
     );
-    impeccable_skills::hook_manifest::set_hook_consent(&project, "declined").unwrap();
     let bundle = create_fake_universal_bundle(&project, &[".cursor"]);
     let env = base_env(&home, &tmpdir, &bundle);
+    let sys = impeccable_skills::providers::Sys::new(env.clone(), project.clone());
+    impeccable_skills::hook_manifest::set_hook_consent(&sys, &project, "declined").unwrap();
 
     let r = run_cli(&["update", "-y", "--user"], &project, &env);
     assert_eq!(r.code, 0, "{}\n{}", r.stdout, r.stderr);

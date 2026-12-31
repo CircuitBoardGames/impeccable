@@ -42,6 +42,6 @@ mod tests {
     #[test]
     fn every_slot_in_the_template_is_one_the_page_fills() {
         let names: Vec<&str> = TEMPLATE.split("@@").skip(1).step_by(2).collect();
-        assert_eq!(names, ["doc_title", "theme_css", "title", "question", "cards", "ask", "followup", "key", "beat", "idle_grace_ms", "await_next"]);
+        assert_eq!(names, ["doc_title", "theme_css", "title", "question", "cards", "ask", "followup", "key", "beat", "round", "round", "idle_grace_ms", "await_next"]);
     }
 }

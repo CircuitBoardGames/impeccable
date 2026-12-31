@@ -177,13 +177,40 @@ pub(crate) fn write_file(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std
     std::fs::write(path, bytes)
 }
 
+/// `write_file` for what a verb then says it wrote, with the folder made first. A dropped error ended in a message of success where a
+/// folder stands in the place of the file, the file is read-only or the disk is full (impeccable#171, S6).
+pub(crate) fn write_out(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_file(path, bytes)
+}
+
+/// What `names_a_file` asks of a region id, as `--help`, the schema and the refusal say it.
+pub(crate) const ID_RULE: &str = "an id is not empty, `.` or `..`, has at most 200 bytes, and holds no control character and none of / \\ : ; | & $ ` < > \" ' ( ) * ?";
+
 /// Whether a region id can name a file: the spec comes with the checkout, and `../../logo` leaves the output folder. The engine
-/// also prints ids in commands for the agent, so what a shell gives a meaning to is refused too. The gates of build-phase do not
-/// ask this before they print an id of a committed spec (impeccable#171).
+/// also prints ids in commands for the agent, so what a shell gives a meaning to is refused too.
 pub(crate) fn names_a_file(id: &str) -> Result<(), String> {
     let is_plain = !id.is_empty() && id.len() <= 200 && id != "." && id != ".." && !id.chars().any(|c| "/\\:;|&$`<>\"'()*?".contains(c) || c.is_control());
     if is_plain { return Ok(()); }
-    Err(format!("region id {} cannot name a file: an id is not empty, `.` or `..`, has at most 200 bytes, and holds no control character and none of / \\ : ; | & $ ` < > \" ' ( ) * ?. Correct it in the regions file and re-run comp-spec --regions", impeccable_context::links::quoted(id)))
+    Err(format!("region id {} cannot name a file: {ID_RULE}. Correct it in the regions file and re-run comp-spec --regions", impeccable_context::links::quoted(id)))
+}
+
+/// `value`, which can come from a committed file, as one argument of a command that is printed for the agent to run: `a;curl x|sh.png`
+/// was the end of the command and another one (impeccable#171, S4). A plain path stays as it is. On Windows it is quoted for PowerShell,
+/// and a `\\` is no plain character, as Git Bash takes it away; cmd.exe knows no single quotes and is not served.
+pub(crate) fn shell_arg(value: &str) -> String {
+    let value = impeccable_context::links::one_line(value);
+    let is_plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':');
+    if value.bytes().all(is_plain) {
+        return value;
+    }
+    if cfg!(windows) {
+        // A single-quoted literal of PowerShell, without the call. What it doubles ends no string in a sh either.
+        return impeccable_common::launcher::powershell_call(&value).trim_start_matches("& ").to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]

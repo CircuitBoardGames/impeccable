@@ -75,14 +75,15 @@ fn describe_io_error(e: &std::io::Error, url: &str, idle: std::time::Duration) -
     }
 }
 
-/// In-memory GET for the small payloads (`/api/commands`, the engine binary
-/// and its sidecars). Non-2xx → `HTTP <status>`. The bundle itself goes
+/// In-memory GET for the small payloads (`/api/commands`, the engine binary),
+/// over HTTPS only, as `download_file`: neither the URL nor a redirect may be
+/// plain HTTP (impeccable#48). Non-2xx → `HTTP <status>`. The bundle itself goes
 /// through `download_file`, which streams to disk. Reads are capped at
 /// [`MAX_DOWNLOAD_BYTES`]; a longer response is an error, not a truncation.
 pub fn download(url: &str) -> Result<Vec<u8>, String> {
     // Redirects are followed hop by hop so each host gets its own proxy choice.
     match impeccable_context::http::get_following(url, 5, |b| {
-        b.timeout_connect(CONNECT_TIMEOUT).timeout_read(IDLE_TIMEOUT).timeout_write(IDLE_TIMEOUT)
+        b.https_only(true).timeout_connect(CONNECT_TIMEOUT).timeout_read(IDLE_TIMEOUT).timeout_write(IDLE_TIMEOUT)
     }) {
         // A 3xx left over (hops ran out, no usable Location, an https to http
         // downgrade) is a failed download, not bytes to verify.

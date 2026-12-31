@@ -21,6 +21,7 @@ pub mod comp_diff;
 pub mod comp_spec;
 pub mod displacement;
 mod map_inspection;
+pub mod markup;
 pub mod font_match;
 mod state_links;
 mod util;

@@ -898,7 +898,7 @@ fn handle_connection(shared: Shared, mut stream: TcpStream, mut ticket: Ticket) 
             );
             let json_path = candidates
                 .iter()
-                .find(|c| exists(c) && impeccable_context::links::link_out(c, &folders, &env).is_none())
+                .find(|c| exists(c) && impeccable_context::links::state_link(c, &folders, &env).is_none())
                 .cloned();
             let md_stat = md_path
                 .as_deref()

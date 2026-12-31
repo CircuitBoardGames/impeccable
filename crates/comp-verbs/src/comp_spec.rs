@@ -1138,7 +1138,8 @@ pub fn region_source_issue(io: &Io, spec: &Value) -> Option<String> {
     let current = std::fs::read(resolve(io,path)).ok()
         .map(|bytes| format!("{:x}",Sha256::digest(&bytes)));
     if current.as_deref().is_some_and(|hash| Some(hash) == source["sha256"].as_str()) { return None; }
-    Some(format!("region source {path} changed or is missing since measurement; fix it and re-run comp-spec --regions {} before continuing",impeccable_common::launcher::path_arg(path)))
+    let path = util::shell_arg(path);
+    Some(format!("region source {path} changed or is missing since measurement; fix it and re-run comp-spec --regions {path} before continuing"))
 }
 
 /// The comp's pixels, decoded from its own bytes first: `load_raster` may read
@@ -1158,6 +1159,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
     }
     if flag(argv, "help") || argv.is_empty() {
         io.out("MAP WORKFLOW: open --grid, author regions.json, run --regions regions.json --inspect-map, inspect its crops, then correct the map. Stop here for a mapping-only task.\nSCHEMA: comp-spec --schema lists required fields, coordinates, parentId and reviewGroup. Default inspection output is concise; --json prints the full report.\n");
+        io.out(&format!("REGION IDS: an id names files and stands in commands, so {}. comp-spec refuses any other.\n", util::ID_RULE));
         io.out("REGION COORDINATES: use one of grid (coarse inclusive cells), box {x,y,w,h} (fractions of the comp, 0..1), or pixelBox {x,y,w,h} (whole pixels in the original comp). Use exact bounds when an element ends inside a grid cell; do not include neighbouring content.\n");
         io.out("usage: comp-spec.mjs --comp <png> --grid            write .impeccable/build/comp-grid.png (10x10 labeled grid) + palette + bands\n       comp-spec.mjs --comp <png> --regions <json>  measure regions -> .impeccable/build/spec.json\n         regions json: { \"regions\": [ { \"id\": \"art\", \"kind\": \"plate|image|texture|text|control|chrome\", \"grid\": \"E0:J4\", \"note\": \"...\" } ] }\n       comp-spec.mjs --comp <png> --auto [--out f]  write a band draft; refine into elements before --regions\n       comp-spec.mjs --comp <png> --regions <json> --inspect-map [--out-dir dir] [--json]  inspect all crops and masks without writing a spec\n       comp-spec.mjs --print                        the compact spec\n       comp-spec.mjs --crop <id> [--out f] [--scale n]   reference crop of a region (never a shipping asset)\n       comp-spec.mjs --plate-prompt <id> [--background transparent|opaque|auto]  the regeneration prompt for a raster region\n");
         return 0;
@@ -1237,21 +1239,14 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             return 2;
         }
         let out_path = resolve(io, &out);
-        if let Some(parent) = out_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let mut text = vec![("impeccable:crop-of".to_string(), format!("{comp_file}#{id}"))];
         if let Some(audit) = reference_audit {
             text.push(("impeccable:reference-audit".into(), audit.to_string()));
         }
-        match png_io::encode_png(&c, &text) {
-            Ok(bytes) => {
-                let _ = util::write_file(&out_path, bytes);
-            }
-            Err(e) => {
-                io.err(&format!("comp-spec: {e}\n"));
-                return 1;
-            }
+        let written = png_io::encode_png(&c, &text).and_then(|bytes| util::write_out(&out_path, bytes).map_err(|e| format!("cannot write {out}: {e}")));
+        if let Err(e) = written {
+            io.err(&format!("comp-spec: {e}\n"));
+            return 1;
         }
         io.out(&format!("CROP {out} ({}x{}) region {id} of {comp_file}. Reference only: regenerate the plate from it, never ship it.\n", c.width, c.height));
         return 0;
@@ -1276,17 +1271,10 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
 
     if flag(argv, "grid") {
         let grid_out = resolve(io, GRID_PATH);
-        if let Some(parent) = grid_out.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match png_io::encode_png(&render_grid(&comp), &[]) {
-            Ok(bytes) => {
-                let _ = util::write_file(&grid_out, bytes);
-            }
-            Err(e) => {
-                io.err(&format!("comp-spec: {e}\n"));
-                return 1;
-            }
+        let written = png_io::encode_png(&render_grid(&comp), &[]).and_then(|bytes| util::write_out(&grid_out, bytes).map_err(|e| format!("cannot write {GRID_PATH}: {e}")));
+        if let Err(e) = written {
+            io.err(&format!("comp-spec: {e}\n"));
+            return 1;
         }
         io.out(&format!("GRID {GRID_PATH} ({}x{} comp; cells A0 top-left to J9 bottom-right)\n", comp.width, comp.height));
         io.out(&format!(
@@ -1338,7 +1326,8 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             io.err(&format!("comp-spec: cannot write draft {draft_path}: {error}; use a new --out path to preserve existing work\n"));
             return 1;
         }
-        io.out(&format!("DRAFT {draft_path}: {} approximate horizontal bands, not an element map.\nRefine the bands into the visible elements, remove the draft flag, then run comp-spec --comp {} --regions {}. The measured spec and build state are unchanged.\n",draft["regions"].as_array().map_or(0,Vec::len),impeccable_common::launcher::path_arg(comp_path),impeccable_common::launcher::path_arg(draft_path)));
+        let (comp_path, draft_path) = (util::shell_arg(comp_path), util::shell_arg(draft_path));
+        io.out(&format!("DRAFT {draft_path}: {} approximate horizontal bands, not an element map.\nRefine the bands into the visible elements, remove the draft flag, then run comp-spec --comp {comp_path} --regions {draft_path}. The measured spec and build state are unchanged.\n",draft["regions"].as_array().map_or(0,Vec::len)));
         return 0;
     }
     let regions_source;
@@ -1399,10 +1388,10 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
     if let Some(previous) = &previous {
         preserve_typography(&mut spec, previous);
     }
-    if let Some(parent) = spec_out.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Err(e) = util::write_out(&spec_out, util::json_pretty(&spec)) {
+        io.err(&format!("comp-spec: cannot write {spec_path}: {e}\n"));
+        return 1;
     }
-    let _ = util::write_file(&spec_out, util::json_pretty(&spec));
     io.out(&format!("WROTE {spec_path}\n"));
     io.out(&format!("{}\n", print_spec(&spec)));
     let _ = r4f(0.0); // silence unused if optimized away
@@ -1440,6 +1429,11 @@ mod reference_tests {
         io.cwd = std::path::PathBuf::from("/nonexistent/map-schema-test");
         io.stdout = Box::new(Vec::<u8>::new());
         assert_eq!(run(&["--schema".into()], &mut io),0);
+        // impeccable#171, S7: the rule for ids stands where an author of a map looks.
+        assert!(schema["properties"]["regions"]["items"]["properties"]["id"]["description"].as_str().unwrap().contains(util::ID_RULE));
+        let (mut help, said) = Io::captured("", io.cwd.clone(), Default::default());
+        assert_eq!(run(&["--help".into()], &mut help), 0);
+        assert!(String::from_utf8(said.stdout.borrow().clone()).unwrap().contains(util::ID_RULE));
     }
 
 

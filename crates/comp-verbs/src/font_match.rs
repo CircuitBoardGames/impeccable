@@ -76,6 +76,9 @@ impl FontRenderer for NoRenderer {
     }
 }
 
+/// What `--transform` may name: the value is written into the page that renders the candidates.
+const TRANSFORMS: [&str; 4] = ["none", "uppercase", "lowercase", "capitalize"];
+
 // ---- width / weight classes ------------------------------------------------
 
 fn fp_field(fp: &Fingerprint, key: &str) -> Option<f64> {
@@ -409,12 +412,12 @@ fn region_mut<'a>(spec: &'a mut Value, id: &str) -> Option<&'a mut Value> {
         .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
 }
 
-fn write_spec(io: &Io, spec_path: &str, spec: &Value) {
-    let out = resolve(io, spec_path);
-    if let Some(parent) = out.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn write_spec(io: &mut Io, spec_path: &str, spec: &Value) -> bool {
+    let written = util::write_out(&resolve(io, spec_path), util::json_pretty(spec));
+    if let Err(e) = &written {
+        io.err(&format!("font-match: cannot write {spec_path}: {e}. Nothing is recorded; make it writable and run this again.\n"));
     }
-    let _ = util::write_file(&out, util::json_pretty(spec));
+    written.is_ok()
 }
 
 // ---- CLI -------------------------------------------------------------------
@@ -430,6 +433,10 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
         io.err("usage: font-match.mjs --measure <text-region-id> | --rank <text-region-id> [--candidates \"Family:700,Family2:400,...\"] [--text \"...\"] [--transform uppercase] [--category sans,serif,display,handwriting,mono]\n");
         return 1;
     };
+    if let Some(other) = arg(argv, "transform").filter(|t| !TRANSFORMS.contains(t)) {
+        io.err(&format!("font-match: --transform must be one of {}, not {}\n", TRANSFORMS.join(", "), impeccable_context::links::quoted(other)));
+        return 1;
+    }
     let proof = Path::new(&spec_path).parent().map(Path::to_path_buf).unwrap_or_default().join("font-match").join(format!("{id}.png"));
     let steered = |out: &str| crate::state_links::steered(io, out);
     if let Some(why) = util::names_a_file(id).err().or_else(|| steered(&spec_path)).or_else(|| steered(&proof.to_string_lossy())) {
@@ -484,7 +491,7 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
             tmap.insert("note".into(), json!("no separable lettering in the crop; size by the region box"));
             reg.as_object_mut().unwrap().insert("type".into(), Value::Object(tmap));
         }
-        write_spec(io, &spec_path, spec_val);
+        if !write_spec(io, &spec_path, spec_val) { return 1; }
         io.out(&format!("MEASURE {id}: no separable lettering in the region crop at comp resolution; size this text by its box ({px_w}x{px_h}px) and inherit face and weight from the nearest measured region.\n"));
         return 0;
     };
@@ -496,7 +503,7 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
         tmap.insert("weightClass".into(), json!(weight_class(&fp)));
         reg.as_object_mut().unwrap().insert("type".into(), Value::Object(tmap));
     }
-    write_spec(io, &spec_path, spec_val);
+    if !write_spec(io, &spec_path, spec_val) { return 1; }
     io.out(&format!(
         "MEASURE {id}: {} over {} line{}, {} glyphs. Set this region's font-size so its cap height renders at {}px; choose a {} {} face.\n",
         describe(&fp),
@@ -583,8 +590,7 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
                     ty.insert("chosen".into(), Value::Object(chosen));
                 }
             }
-            write_spec(io, &spec_path, spec_val);
-            return 0;
+            return if write_spec(io, &spec_path, spec_val) { 0 } else { 1 };
         }
         io.out("RANK unavailable: no browser (playwright or puppeteer) resolvable from this project or the impeccable CLI, and no catalog index. Choose by the MEASURE line: match the width class first, then the weight class; render one headline word against the comp before building on it.\n");
         return 0;
@@ -717,7 +723,7 @@ pub fn run(argv: &[String], io: &mut Io, renderer: &mut dyn FontRenderer) -> i32
                 ty.insert("chosen".into(), Value::Object(chosen));
             }
         }
-        write_spec(io, &spec_path, spec_val);
+        if !write_spec(io, &spec_path, spec_val) { return 1; }
     }
     0
 }

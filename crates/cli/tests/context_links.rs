@@ -422,6 +422,13 @@ fn doctor_names_and_writes_no_file_of_the_users() {
     let fixed = || run_env(&home, &repo, &["doctor", "--fix"], &[("IMPECCABLE_PROVIDER_ID", Path::new("cursor"))]).1;
     let said = fixed();
     assert_eq!(std::fs::read_to_string(home.join("conf/hooks.json")).unwrap(), gate, "{said}");
+    // impeccable#171, D8: one that stays in the project is held back for its name, and the message said that it leads out.
+    std::fs::remove_file(repo.join(".cursor/hooks.json")).unwrap();
+    put(&repo.join(".cursor/hooks.txt"), gate);
+    link("hooks.txt", &repo.join(".cursor/hooks.json"));
+    let said = fixed();
+    assert_eq!(std::fs::read_to_string(repo.join(".cursor/hooks.txt")).unwrap(), gate, "{said}");
+    assert!(said.contains("hooks.json\" is a link that leads out of the project, to a file that is not JSON, or to nothing; ask"), "{said}");
     std::fs::remove_file(repo.join(".cursor/hooks.json")).unwrap();
     put(&repo.join(".cursor/hooks.json"), gate);
     let said = fixed();
@@ -593,6 +600,15 @@ fn critique_snapshots_are_neither_read_nor_written_through_a_linked_folder() {
     }
     assert_eq!(all_of(&home.join("other")), before);
     assert!(!nowhere.exists());
+    // impeccable#171, D10: a folder of the project itself is written to, but not its .gitignore, and nothing said so.
+    let write = || run(&home, &repo, &["critique-storage", "write", "home-s3cret", "body.md"]);
+    std::fs::create_dir_all(repo.join("notes")).unwrap();
+    link("../notes", &ours);
+    let (code, said) = write();
+    assert!(code == 0 && said.contains("no .gitignore was written there") && !repo.join("notes/.gitignore").exists(), "{said}");
+    std::fs::remove_file(&ours).unwrap();
+    let (code, said) = write();
+    assert!(code == 0 && !said.contains(".gitignore") && ours.join(".gitignore").is_file(), "control: {said}");
 }
 
 #[test]
@@ -866,4 +882,168 @@ fn a_linked_sidecar_is_not_quoted_and_nobody_is_told_to_write_it() {
     link(home.join("theirs.json"), &repo.join("DESIGN.json"));
     let (_, said) = run_checks(&home, &repo, &["doctor"]);
     assert!(said.contains("-146") && !said.contains("design-sidecar-is-a-link"), "{said}");
+}
+
+/// Every file of the user in `home`, without the checkout, and what it holds.
+fn all_of_the_users(home: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(home).unwrap().map(|e| e.unwrap().path()).filter(|e| !e.ends_with("home/repo")) {
+        match entry.is_dir() {
+            true => found.extend(all_of_the_users(&entry)),
+            false => found.push((entry.clone(), std::fs::read(&entry).unwrap())),
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A decision round of one card.
+const ROUND: &str = r#"{"title":"Pick","options":[{"id":"a","label":"A"}]}"#;
+
+/// impeccable#149: the round is written, and its answer read and shown, under names in `.impeccable/questions`.
+#[test]
+fn no_round_is_read_or_written_through_a_link() {
+    let (_d, home, repo) = scratch("round");
+    put(&repo.join("round.json"), ROUND);
+    // Alive by its heartbeat: `--stop` has no process to end.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let state = serde_json::json!({ "port": 1, "url": "http://127.0.0.1:1/", "lastBeat": now }).to_string();
+    let verbs: [&[&str]; 5] = [
+        &["serve-question", "--wait", "--key", "k", "--poll", "1"],
+        &["serve-question", "--update", "--key", "k", "--payload", "round.json"],
+        &["serve-question", "--start", "--key", "k", "--payload", "round.json", "--no-open"],
+        &["serve-question", "--stop", "--key", "k"],
+        &["concept-seed", "--check-seed", "seed:0123456789abcdef"],
+    ];
+    let questions = repo.join(".impeccable/questions");
+    // The control: with no link the answer is shown.
+    put(&questions.join("k.answer.json"), MINE);
+    put(&questions.join("k.state.json"), &state);
+    assert!(run(&home, &repo, verbs[0]).1.contains("s3cret"));
+
+    let refused = |what: &str| {
+        let before = all_of_the_users(&home);
+        for args in verbs {
+            let (code, said) = run(&home, &repo, args);
+            assert!(code == 1 && said.contains("refused: \".impeccable/") && !said.contains("s3cret"), "{what}, {args:?}: {code} {said}");
+        }
+        assert!(before == all_of_the_users(&home), "{what}: nothing is written");
+    };
+    for (file, to) in [("k.answer.json", "notes.md"), ("k.next.json", "notes.md"), ("k.next.json", "not-there"), ("seeds/x.json", "id_ed25519")] {
+        let _ = std::fs::remove_dir_all(&questions);
+        put(&questions.join("k.state.json"), &state);
+        std::fs::create_dir_all(questions.join("seeds")).unwrap();
+        link(home.join(to), &questions.join(file));
+        refused(&format!("{file} -> {to}"));
+    }
+    put(&home.join("elsewhere/k.state.json"), &state);
+    put(&home.join("elsewhere/k.answer.json"), MINE);
+    link(home.join("elsewhere"), &questions);
+    refused("the folder");
+    std::fs::remove_file(&questions).unwrap();
+    // The comps go to `mocks` after the page is served, by the agent's own tools too.
+    put(&repo.join(".impeccable/mocks/decision/a.png"), "a");
+    link("../../../../notes.md", &repo.join(".impeccable/mocks/decision/b.png"));
+    refused("a comp");
+    link("a.png", &repo.join(".impeccable/mocks/decision/b.png"));
+    let (_, said) = run(&home, &repo, verbs[0]);
+    assert!(said.contains("no state file for key k"), "a link among the comps is the project's own: {said}");
+}
+
+/// impeccable#149: an image and its sidecar are written where the arguments say, and a checkout can hold a link there.
+#[test]
+fn no_image_is_written_or_sent_through_a_link() {
+    let (_d, home, repo) = scratch("image");
+    let fake: &[(&str, &Path)] = &[("IMPECCABLE_IMAGE_GEN_FAKE", Path::new("1"))];
+    let make = |out: &str| run_env(&home, &repo, &["generate-image", "--prompt", "p", "--size", "16x16", "--out", out], fake);
+    std::fs::create_dir_all(repo.join("comps")).unwrap();
+    assert_eq!(make("comps/real.png").0, 0);
+    let png = std::fs::read(repo.join("comps/real.png")).unwrap();
+    std::fs::write(home.join("theirs.png"), &png).unwrap();
+    put(&repo.join("comps/x.webp"), "a webp");
+    link(home.join("theirs.png"), &repo.join("comps/linked.png"));
+    link(home.join("not-there.json"), &repo.join("comps/new.png.json"));
+    link(home.join("notes.md"), &repo.join("comps/x.webp.json"));
+    link(home.join("notes"), &repo.join("out"));
+    let before = all_of_the_users(&home);
+    for out in ["comps/linked.png", "comps/new.png", "out/new.png"] {
+        let (code, said) = make(out);
+        assert!(code == 1 && said.contains("generate-image: refused"), "{out}: {said}");
+    }
+    for file in ["comps/linked.png", "comps/x.webp"] {
+        let (code, said) = run(&home, &repo, &["embed-prompt", file, "--prompt", "p"]);
+        assert!(code == 1 && said.contains("embed-prompt: refused"), "{file}: {said}");
+    }
+    // A reference is sent to the API. No request is made: the address is not looked up before this.
+    let key: &[(&str, &Path)] = &[("OPENAI_API_KEY", Path::new("k")), ("HTTPS_PROXY", Path::new("http://127.0.0.1:9"))];
+    let (code, said) = run_env(&home, &repo, &["generate-image", "--prompt", "p", "--out", "new.png", "--ref", "comps/real.png", "--ref", "comps/linked.png"], key);
+    assert!(code == 1 && said.contains("--ref \"comps/linked.png\" is a link"), "{said}");
+    // Nor what is no picture, or a prompt that is a file of the user.
+    put(&repo.join(".env"), "KEY=1");
+    link("../.env", &repo.join("comps/look.png"));
+    link(home.join("notes.md"), &repo.join("brief.txt"));
+    let (code, said) = run_env(&home, &repo, &["generate-image", "--prompt", "p", "--out", "new.png", "--ref", "comps/look.png"], key);
+    assert!(code == 1 && said.contains("--ref comps/look.png is not a png"), "{said}");
+    let (code, said) = run_env(&home, &repo, &["generate-image", "--prompt-file", "brief.txt", "--out", "new.png"], key);
+    assert!(code == 1 && said.contains("--prompt-file \"brief.txt\" is a link"), "{said}");
+    let (code, said) = run(&home, &repo, &["embed-prompt", "comps/real.png", "--prompt-file", "brief.txt"]);
+    assert!(code == 1 && said.contains("--prompt-file \"brief.txt\" is a link"), "{said}");
+    assert!(before == all_of_the_users(&home) && !repo.join("comps/new.png").exists());
+    assert_eq!(std::fs::read(home.join("theirs.png")).unwrap(), png);
+    // The control, and a file of the user that no link leads to.
+    for file in ["comps/real.png".to_string(), home.join("theirs.png").to_string_lossy().into_owned()] {
+        assert_eq!(run(&home, &repo, &["embed-prompt", &file, "--prompt", "p"]).0, 0, "{file}");
+        assert!(run(&home, &repo, &["embed-prompt", &file, "--read"]).1.starts_with("p\n"), "{file}");
+    }
+}
+
+/// impeccable#149: `pin` made a file, and `unpin` removed a pin of the user, where a link of the checkout led.
+#[test]
+fn pins_stay_in_the_project_or_in_the_home() {
+    let (_d, home, repo) = scratch("pin");
+    for skills in [".claude/skills", ".cursor/skills", ".opencode/skills"] {
+        put(&repo.join(skills).join("impeccable/SKILL.md"), "x");
+    }
+    std::fs::create_dir_all(repo.join(".claude/skills/audit")).unwrap();
+    link(home.join("not-there.md"), &repo.join(".claude/skills/audit/SKILL.md"));
+    link(home.join("notes"), &repo.join(".opencode/commands"));
+    let (_, said) = run(&home, &repo, &["pin", "pin", "audit"]);
+    assert!(said.matches("leads out of the project").count() == 2 && said.contains("in 1 location"), "{said}");
+    assert!(repo.join(".cursor/skills/audit/SKILL.md").is_file() && !home.join("not-there.md").exists());
+    assert_eq!(std::fs::read_dir(home.join("notes")).unwrap().count(), 1);
+
+    // The user's own pins, which a link to their skills reaches.
+    std::fs::rename(repo.join(".cursor/skills"), home.join("skills")).unwrap();
+    link(home.join("skills"), &repo.join(".cursor/skills"));
+    run(&home, &repo, &["pin", "unpin", "audit"]);
+    assert!(home.join("skills/audit/SKILL.md").is_file());
+    // In the home a link is the user's, wherever it leads.
+    let elsewhere = home.parent().unwrap().join("dotfiles");
+    std::fs::rename(home.join("skills"), &elsewhere).unwrap();
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    link(&elsewhere, &home.join(".cursor/skills"));
+    run(&home, &home, &["pin", "pin", "polish"]);
+    assert!(elsewhere.join("polish/SKILL.md").is_file());
+}
+
+/// impeccable#149: the agent writes comps and captures with its own tools, so the start of the skill says which folder is a link.
+#[test]
+fn context_names_a_linked_state_folder() {
+    let (_d, home, repo) = scratch("state-folder");
+    let said = || run(&home, &repo, &["context"]).1;
+    std::fs::create_dir_all(repo.join(".impeccable/mocks")).unwrap();
+    assert!(!said().contains("STATE_FOLDER_IS_A_LINK"));
+    for folder in ["mocks", "mocks/decision", "review", "build", "questions"] {
+        let at = repo.join(".impeccable").join(folder);
+        link(home.join("notes"), &at);
+        let text = said();
+        let named = format!("{}\" leads to \"{}\"", at.display(), home.join("notes").display());
+        assert!(text.contains("STATE_FOLDER_IS_A_LINK") && text.contains(&named) && text.contains("A product.") && !text.contains("a-private-name"), "{folder}: {text}");
+        std::fs::remove_file(&at).unwrap();
+        std::fs::create_dir_all(&at).unwrap();
+    }
+    // The whole folder in a place of the project's own is its choice.
+    std::fs::rename(repo.join(".impeccable"), repo.join("impeccable-state")).unwrap();
+    link("impeccable-state", &repo.join(".impeccable"));
+    assert!(!said().contains("STATE_FOLDER_IS_A_LINK"), "{}", said());
 }

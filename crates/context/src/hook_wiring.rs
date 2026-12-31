@@ -344,6 +344,27 @@ pub fn manifest_is_wired(path: &str, expected: &Value) -> bool {
         .is_some_and(|(actual, _)| contains_entries(&actual, expected))
 }
 
+/// The script that a hub wires in the place of the launcher, so that a hook never downloads an engine. It runs the launcher
+/// itself, so the launcher's own entry beside it would be a second hook on each edit (Agent-Skills#154).
+const HOOK_WRAPPER: &str = "impeccable-hook.sh";
+
+/// Whether a hook of the user's own Claude settings runs the wrapper. Then the engine adds no Claude hook anywhere: these
+/// settings apply to every project.
+pub fn user_wrapper_is_wired(cwd: &str, env: &crate::util::Env) -> bool {
+    let runs_it = |command: &str| {
+        command.match_indices(HOOK_WRAPPER).any(|(at, name)| {
+            let ends = |c: Option<char>, more: &str| c.is_none_or(|c| c.is_whitespace() || "\"'".contains(c) || more.contains(c));
+            ends(command[..at].chars().next_back(), "/\\") && ends(command[at + name.len()..].chars().next(), ";&|)")
+        })
+    };
+    let Some(path) = crate::context_cli::user_hook_manifest("claude-code", cwd, env) else { return false };
+    let manifest = std::fs::metadata(&path).is_ok_and(|m| m.is_file()).then(|| std::fs::read_to_string(&path).ok()).flatten();
+    let Some((manifest, _)) = manifest.and_then(|s| crate::hook_markers::parse_manifest_jsonc(&s)) else { return false };
+    let events = manifest["hooks"].as_object().into_iter().flat_map(|events| events.values());
+    let entries = events.filter_map(Value::as_array).flatten().filter_map(|entry| entry["hooks"].as_array()).flatten();
+    entries.filter_map(|hook| hook["command"].as_str()).any(runs_it)
+}
+
 fn contains_entries(actual: &Value, expected: &Value) -> bool {
     match expected {
         // An Antigravity named hook switched off with `enabled: false` is
