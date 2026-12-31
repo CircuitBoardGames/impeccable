@@ -1144,6 +1144,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
     }
     if flag(argv, "help") || argv.is_empty() {
         io.out("MAP WORKFLOW: open --grid, author regions.json, run --regions regions.json --inspect-map, inspect its crops, then correct the map. Stop here for a mapping-only task.\nSCHEMA: comp-spec --schema lists required fields, coordinates, parentId and reviewGroup. Default inspection output is concise; --json prints the full report.\n");
+        io.out(&format!("REGION IDS: an id names files and stands in commands, so {}. comp-spec refuses any other.\n", util::ID_RULE));
         io.out("REGION COORDINATES: use one of grid (coarse inclusive cells), box {x,y,w,h} (fractions of the comp, 0..1), or pixelBox {x,y,w,h} (whole pixels in the original comp). Use exact bounds when an element ends inside a grid cell; do not include neighbouring content.\n");
         io.out("usage: comp-spec.mjs --comp <png> --grid            write .impeccable/build/comp-grid.png (10x10 labeled grid) + palette + bands\n       comp-spec.mjs --comp <png> --regions <json>  measure regions -> .impeccable/build/spec.json\n         regions json: { \"regions\": [ { \"id\": \"art\", \"kind\": \"plate|image|texture|text|control|chrome\", \"grid\": \"E0:J4\", \"note\": \"...\" } ] }\n       comp-spec.mjs --comp <png> --auto [--out f]  write a band draft; refine into elements before --regions\n       comp-spec.mjs --comp <png> --regions <json> --inspect-map [--out-dir dir] [--json]  inspect all crops and masks without writing a spec\n       comp-spec.mjs --print                        the compact spec\n       comp-spec.mjs --crop <id> [--out f] [--scale n]   reference crop of a region (never a shipping asset)\n       comp-spec.mjs --plate-prompt <id> [--background transparent|opaque|auto]  the regeneration prompt for a raster region\n");
         return 0;
@@ -1413,6 +1414,11 @@ mod reference_tests {
         io.cwd = std::path::PathBuf::from("/nonexistent/map-schema-test");
         io.stdout = Box::new(Vec::<u8>::new());
         assert_eq!(run(&["--schema".into()], &mut io),0);
+        // impeccable#171, S7: the rule for ids stands where an author of a map looks.
+        assert!(schema["properties"]["regions"]["items"]["properties"]["id"]["description"].as_str().unwrap().contains(util::ID_RULE));
+        let (mut help, said) = Io::captured("", io.cwd.clone(), Default::default());
+        assert_eq!(run(&["--help".into()], &mut help), 0);
+        assert!(String::from_utf8(said.stdout.borrow().clone()).unwrap().contains(util::ID_RULE));
     }
 
 
