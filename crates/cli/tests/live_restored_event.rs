@@ -1819,6 +1819,12 @@ fn a_committed_link_shows_no_file_of_the_users() {
     std::fs::remove_file(&design).unwrap();
     symlink(p.app(".git/config"), &design).unwrap();
     assert!(get("/design-system/raw").starts_with("HTTP/1.1 404"));
+    // The page got the start of what is no JSON (impeccable#149).
+    std::fs::remove_file(&sidecar).unwrap();
+    put(&p.app(".env"), "TOKEN=hidden");
+    symlink("../.env", &sidecar).unwrap();
+    let env = get("/design-system.json");
+    assert!(env.starts_with("HTTP/1.1 404") && !env.contains("TOKEN"), "{env}");
     let page = std::fs::read_to_string(p.app("index.html")).unwrap();
     let wrap = &["live-wrap", "--id", ID, "--element-id=hero", "--page-url=/"][..];
     // What the command says, and what it makes of the page.

@@ -747,6 +747,10 @@ pub fn run_with_hook_repair(
         io.out(&format!("CONTEXT_IS_A_LINK: {}\n", crate::links::links_message(&ctx.links)));
         return 0;
     }
+    let state_links = crate::links::state_folder_links(if ctx.project_root.is_empty() { &cwd } else { &ctx.project_root });
+    if !state_links.is_empty() {
+        io.out(&format!("STATE_FOLDER_IS_A_LINK: {}\n", crate::links::state_folder_links_message(&state_links)));
+    }
     if !is_native(ctx.platform.as_deref()) && hook_enabled_at(&ctx.project_root, &env) {
         let mut notices = Vec::new();
         for root in hook_manifest_search_roots(&ctx, &cwd, &env) {

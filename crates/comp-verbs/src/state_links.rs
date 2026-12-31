@@ -2,68 +2,24 @@
 //! file of the user, or a record that names one. The engine itself makes no link in its folders.
 
 use crate::approved_comp::resolve;
-use impeccable_common::{git::through_a_link, scan_path::{follow, project_of, Way}, Io};
-use impeccable_context::links::{is_git_name, quoted};
-use std::io::ErrorKind;
+use impeccable_common::{scan_path::project_of, Io};
+use impeccable_context::links::{is_git_name, linked_state, linked_state_message};
+pub(crate) use impeccable_context::links::steered;
 use std::path::{Component, Path};
 
 /// The folders that the comp verbs write to under names of their own.
 const OURS: [&str; 2] = [".impeccable/build", ".impeccable/review"];
 
-/// The first link in the place of one of these folders, or anywhere in it. In the review folder, which holds pictures of the
-/// user too, `latest.png -> hero.png` is fine: a link that stays there. In the build folder it is not, as the engine writes no
-/// file through a link and `state.json -> old.json` would hold the build at the old state. A folder that cannot be listed
-/// counts as a link.
+/// The first link in the place of one of these folders, or anywhere in it. The review folder holds pictures of the user too, which
+/// may be links that stay there. The build folder holds none, as the engine writes no file through a link and `state.json -> old.json`
+/// would hold the build at the old state.
 pub(crate) fn linked(io: &Io) -> Option<String> {
-    OURS.iter().find_map(|root| {
-        if through_a_link(&io.cwd.join(root)) {
-            return Some(root.to_string());
-        }
-        let real = std::fs::canonicalize(io.cwd.join(root)).ok();
-        let leaves = |link: &Path| *root == OURS[0] || !std::fs::canonicalize(link).is_ok_and(|to| real.as_ref().is_some_and(|real| to.starts_with(real)));
-        let mut open = vec![root.to_string()];
-        while let Some(rel) = open.pop() {
-            let entries = match std::fs::read_dir(io.cwd.join(&rel)) {
-                Ok(entries) => entries,
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
-                Err(_) => return Some(rel),
-            };
-            for entry in entries.flatten() {
-                let child = format!("{rel}/{}", entry.file_name().to_string_lossy());
-                match entry.file_type() {
-                    Ok(kind) if kind.is_symlink() => {
-                        if leaves(&entry.path()) { return Some(child); }
-                    }
-                    Ok(kind) if kind.is_dir() => open.push(child),
-                    _ => {}
-                }
-            }
-        }
-        None
-    })
+    OURS.iter().find_map(|root| linked_state(&io.cwd, root, *root != OURS[0]))
 }
 
 /// The refusal owed before `verb` reads or writes any build state.
 pub(crate) fn refusal(io: &Io, verb: &str) -> Option<String> {
-    linked(io).map(|link| format!(
-        "{verb}: refused: {} is a link that the build state must not hold, lies behind one, or cannot be looked at. A checkout can hold such a link to any file of the user, and what is written there goes to where it leads. Nothing was read or written. Do not write at that path yourself. Tell the user which one it is. If it is not theirs, they can remove it: only the link itself, and nothing that it leads to. If it is theirs, a real folder or file in its place is what the build needs.\n",
-        quoted(&link)
-    ))
-}
-
-/// Why nothing is written to `out`, a file or folder that an argument or the name of another file gives: a link on the way to it
-/// that a checkout holds leads out of the project, or it is itself a link in the place of a file. A path outside of the project is the user's to name.
-pub(crate) fn steered(io: &Io, out: &str) -> Option<String> {
-    let named = resolve(io, out);
-    let there = named.ancestors().find(|d| std::fs::symlink_metadata(d).is_ok())?;
-    let is_link = there == named && std::fs::symlink_metadata(&named).is_ok_and(|m| m.is_symlink()) && !named.is_dir();
-    let home = io.home();
-    // `gone/../out/new`: once `gone` is made, `out` is on the way.
-    let climbs = named.strip_prefix(there).is_ok_and(|rest| rest.components().any(|c| c == Component::ParentDir));
-    if !is_link && !climbs && follow(there, &io.cwd, home.as_deref()) == Way::Inside {
-        return None;
-    }
-    Some(format!("refused, and nothing written there: {} is a link, lies behind one that leads out of the project, or climbs out of a folder that is not there. Do not write there yourself; name another output, or tell the user which link it is", quoted(out)))
+    linked(io).map(|link| linked_state_message(verb, &link))
 }
 
 /// Why the kept comp must not be written to `comp`, a path that the record in the checkout names.

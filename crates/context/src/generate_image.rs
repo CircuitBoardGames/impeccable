@@ -2,7 +2,7 @@
 
 use crate::jsp;
 use crate::util::{iso_now, json_pretty, node_read_error, utf16_len, Env};
-use impeccable_common::Io;
+use impeccable_common::{scan_path::{follow, Way}, Io};
 use serde_json::{Map, Value};
 use std::io::Write;
 
@@ -362,6 +362,10 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
             io.err("generate-image: --prompt (or --prompt-file) and --out are required.\n");
             return 1;
         };
+        if let Some(why) = crate::links::steered_image(io, &abs(&out)) {
+            io.err(&format!("generate-image: {why}\n"));
+            return 1;
+        }
         let (w, h) = parse_size(&arg(args, "size").unwrap_or_else(|| "1536x1024".into()));
         let bytes = if out.ends_with(".svg") {
             svg_fake(&prompt, w as f64, h as f64).into_bytes()
@@ -406,6 +410,16 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
                 }
             }
         }
+    }
+    // Before anything is paid for.
+    if let Some(why) = crate::links::steered_image(io, &abs(&out)) {
+        io.err(&format!("generate-image: {why}\n"));
+        return 1;
+    }
+    let home = io.home();
+    if let Some(link) = refs.iter().find(|r| !is_url(r) && matches!(follow(std::path::Path::new(&abs(r)), &io.cwd, home.as_deref()), Way::LeadsOut { .. })) {
+        io.err(&format!("generate-image: refused: --ref {} is a link of the project that leads out of it, or lies behind one, and would send that file to the image API; nothing was generated. Tell the user which one it is; if they want that file, name it by its own path.\n", crate::links::quoted(link)));
+        return 1;
     }
     let agent = crate::http::agent_builder().build();
     let response = if !refs.is_empty() {

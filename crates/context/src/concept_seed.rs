@@ -690,6 +690,11 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     let idx = |name: &str| args.iter().position(|a| a == name);
     // args[idx+1] may be undefined -> None
     let val = |name: &str| -> Option<Option<String>> { idx(name).map(|i| args.get(i + 1).cloned()) };
+    // The seed ledger and the roll record lie there.
+    if let Some(why) = crate::serve_question::linked_round(&cwd, "concept-seed") {
+        io.err(&why);
+        return 1;
+    }
     let mut budget = ApiBudget::new(&env);
     // `--check-seed <reference>`: whether this machine rolled that seed, so a
     // reviewer can corroborate a brief's FORM line against the local ledger.

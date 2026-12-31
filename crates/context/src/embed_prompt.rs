@@ -264,6 +264,11 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             }
         }
     } else {
+        // A PNG and a JPEG are written anew, and what is neither gets a sidecar.
+        if let Some(why) = crate::links::steered(io, if png || jpeg { &file_abs } else { &sidecar_abs }) {
+            io.err(&format!("embed-prompt: {why}\n"));
+            return 1;
+        }
         let prompt = match arg_of("--prompt") {
             Some(p) => Some(p),
             None => match arg_of("--prompt-file") {

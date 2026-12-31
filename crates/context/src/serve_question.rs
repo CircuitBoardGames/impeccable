@@ -455,6 +455,14 @@ pub fn ignore_questions_dir(qdir: &str) {
 }
 
 
+/// What `verb` says, before it reads or writes a round, of a link that a checkout holds in the place of the questions or the comps,
+/// or in them (impeccable#149). The engine makes none in the questions; among the comps one that stays there is the user's own.
+pub fn linked_round(cwd: &str, verb: &str) -> Option<String> {
+    let linked = |root: &str, may_stay: bool| crate::links::linked_state(std::path::Path::new(cwd), root, may_stay);
+    let link = linked(".impeccable/questions", false).or_else(|| linked(".impeccable/mocks", true))?;
+    Some(crate::links::linked_state_message(verb, &link))
+}
+
 /// How long a roll stays bound to the next decision page. A roll is
 /// presented within minutes; an older record belongs to work long gone.
 const ROLL_WINDOW_MS: f64 = 60.0 * 60.0 * 1000.0;
@@ -924,6 +932,9 @@ fn same_path(a: &str, b: &str) -> bool {
 pub fn record_generated(cwd: &str, out: &str) -> Result<Vec<String>, String> {
     let qdir = jsp::join(&[cwd, ".impeccable", "questions"]);
     let out_abs = jsp::resolve(cwd, &[out]);
+    if let Some(link) = crate::links::linked_state(std::path::Path::new(cwd), ".impeccable/questions", false) {
+        return Err(format!("{} is a link or lies behind one", crate::links::quoted(&link)));
+    }
     let Ok(entries) = std::fs::read_dir(&qdir) else { return Ok(vec![]) };
     let mut keys: Vec<String> = entries
         .flatten()
@@ -1305,6 +1316,10 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
         io.out(&format!("{}\n", json_pretty(&schema_json())));
         io.out(&format!("{}\n", SCHEMA_NOTE));
         return 0;
+    }
+    if let Some(why) = linked_round(&cwd, "serve-question") {
+        io.err(&why);
+        return 1;
     }
 
     if a.has("wait") {
