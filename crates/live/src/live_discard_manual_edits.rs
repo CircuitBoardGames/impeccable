@@ -10,6 +10,14 @@ use crate::util::{eprintln, json_compact, println};
 use impeccable_common::Io;
 use serde_json::{json, Map, Value};
 
+/// The copies of the applies that ended, but for the one that the answer names itself: with the edits of all pages gone, there can be
+/// one for each page (impeccable#151).
+fn other_copies(answer: &Value) -> Vec<Value> {
+    let events = answer["canceledApplyEvents"].as_array().into_iter().flatten();
+    let others = events.filter(|event| event["beforeRollbackIn"].is_string() && event["beforeRollbackIn"] != answer["beforeRollbackIn"]);
+    others.map(|event| json!({ "beforeRollbackIn": event["beforeRollbackIn"], "changedFiles": event["changedFiles"] })).collect()
+}
+
 pub fn run(args: &[String], io: &mut Io) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println(
@@ -34,10 +42,14 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         }
         if let Some(answer) = asked.flatten() {
             let mut m = Map::new();
-            for key in ["discarded", "entries", "totalCount", "rollbackFailures", "keptIn", "unreadApply"] {
+            for key in ["discarded", "entries", "totalCount", "rollbackFailures", "keptIn", "beforeRollbackIn", "changedFiles", "unreadApply"] {
                 if let Some(value) = answer.get(key) {
                     m.insert(key.into(), value.clone());
                 }
+            }
+            let others = other_copies(&answer);
+            if !others.is_empty() {
+                m.insert("alsoKept".into(), json!(others));
             }
             println(io, &json_compact(&Value::Object(m)));
             return 0;
@@ -88,4 +100,17 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     m.insert("totalCount".into(), json!(remaining));
     println(io, &json_compact(&Value::Object(m)));
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_copies_of_the_other_pages_are_named() {
+        let of = |place: &str, file: &str| json!({ "id": "a", "beforeRollbackIn": place, "changedFiles": [file] });
+        let answer = json!({ "beforeRollbackIn": "one", "changedFiles": ["a.html"], "canceledApplyEvents": [of("one", "a.html"), of("two", "b.html"), { "id": "c" }] });
+        assert_eq!(json!(other_copies(&answer)), json!([{ "beforeRollbackIn": "two", "changedFiles": ["b.html"] }]));
+        assert!(other_copies(&json!({ "discarded": 1 })).is_empty());
+    }
 }
