@@ -3586,7 +3586,12 @@ pub fn run_with_renderer(argv: &[String],io: &mut Io,organic_scan: OrganicScan,r
                 }
             }
             // A new comp round: the comp it approves is kept when the comps gate closes.
-            None => crate::approved_comp::forget(io),
+            None => {
+                if let Err(e) = crate::approved_comp::forget(io) {
+                    io.err(&format!("build-phase: start refused: {e}; it holds the comp of the build before, so remove it and start again\n"));
+                    return 1;
+                }
+            }
         }
         let direction_ref = direction.map(|d| seed_reference(io, d));
         let mut state = new_state(comp, breakpoint.as_deref(), arg(argv, "artifact"), direction_ref.as_deref());

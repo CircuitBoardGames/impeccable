@@ -107,9 +107,13 @@ pub fn keep(io: &Io, comp: &str) -> Result<Option<Value>, String> {
     Ok(Some(record))
 }
 
-/// Forget the kept reference (a build restarted on a new comp round).
-pub fn forget(io: &Io) {
-    let _ = std::fs::remove_file(resolve(io, RECORD_PATH));
+/// Forget the kept reference (a build restarted on a new comp round). `Err` when it is still there: the new round would be measured
+/// against the comp of the old one.
+pub fn forget(io: &Io) -> Result<(), String> {
+    match std::fs::remove_file(resolve(io, RECORD_PATH)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("cannot remove {RECORD_PATH}: {e}")),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the kept copy still decodes to the recorded hash.

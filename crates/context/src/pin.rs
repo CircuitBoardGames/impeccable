@@ -161,6 +161,18 @@ fn skips_link(file: &str, root: &str, io: &mut Io) -> bool {
     is_out
 }
 
+/// Says what was done to `place`, `sign` in front, or that it was not. `None` stands for a failure, which `run` ends with.
+fn told(done: std::io::Result<()>, sign: char, place: &str, io: &mut Io) -> Option<bool> {
+    match done {
+        Ok(()) => io.out(&format!("  {sign} {place}\n")),
+        Err(e) => {
+            io.err(&format!("  FAILED: {place} could not be {}: {e}\n", if sign == '+' { "written" } else { "removed" }));
+            return None;
+        }
+    }
+    Some(true)
+}
+
 /// JS: pin.mjs#writePinnedOpencodeCommand
 fn write_pinned_opencode_command(
     root: &str,
@@ -168,10 +180,10 @@ fn write_pinned_opencode_command(
     command: &str,
     metadata: &serde_json::Value,
     io: &mut Io,
-) -> bool {
+) -> Option<bool> {
     let command_file = jsp::join(&[commands_dir, &format!("impeccable-{command}.md")]);
     if skips_link(&command_file, root, io) {
-        return false;
+        return Some(false);
     }
     if exists(&command_file) {
         let existing = safe_read(&command_file).unwrap_or_default();
@@ -180,30 +192,26 @@ fn write_pinned_opencode_command(
                 "  SKIP: {} (non-pinned command already exists)\n",
                 command_file
             ));
-            return false;
+            return Some(false);
         }
-    } else {
-        let _ = std::fs::create_dir_all(commands_dir);
     }
-    let _ = std::fs::write(&command_file, generate_pinned_opencode_command(command, metadata));
-    io.out(&format!("  + {}\n", command_file));
-    true
+    let written = std::fs::create_dir_all(commands_dir)
+        .and_then(|()| std::fs::write(&command_file, generate_pinned_opencode_command(command, metadata)));
+    told(written, '+', &command_file, io)
 }
 
 /// JS: pin.mjs#removePinnedOpencodeCommand
-fn remove_pinned_opencode_command(root: &str, commands_dir: &str, command: &str, io: &mut Io) -> bool {
+fn remove_pinned_opencode_command(root: &str, commands_dir: &str, command: &str, io: &mut Io) -> Option<bool> {
     let command_file = jsp::join(&[commands_dir, &format!("impeccable-{command}.md")]);
     if !exists(&command_file) || skips_link(&command_file, root, io) {
-        return false;
+        return Some(false);
     }
     let content = safe_read(&command_file).unwrap_or_default();
     if !content.contains(OPENCODE_PIN_MARKER) {
         io.out(&format!("  SKIP: {} (not a pinned command)\n", command_file));
-        return false;
+        return Some(false);
     }
-    let _ = std::fs::remove_file(&command_file);
-    io.out(&format!("  - {}\n", command_file));
-    true
+    told(std::fs::remove_file(&command_file), '-', &command_file, io)
 }
 
 /// JS `skillsDir.includes(`${sep}.opencode${sep}`)`.
@@ -244,6 +252,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     }
     let cwd = io.cwd.to_string_lossy().into_owned();
     let root = find_project_root(&cwd);
+    let mut failed = false;
     if action == "pin" {
         let metadata = load_metadata(io);
         let harness_dirs = find_harness_dirs(&root);
@@ -252,7 +261,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             io.out("No harness directories with impeccable installed found.\n");
             return 0;
         }
-        let mut created = 0;
+        let mut created = 0usize;
         // OpenCode is handled separately below because its shortcut format is
         // a slash command, not a SKILL.md. Excluding it from the skill loop
         // prevents a duplicate `.opencode/skills/<cmd>/SKILL.md` that OpenCode
@@ -277,16 +286,18 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                     }
                 }
             }
-            let _ = std::fs::create_dir_all(&skill_dir);
-            let _ = std::fs::write(jsp::join(&[&skill_dir, "SKILL.md"]), content);
-            io.out(&format!("  + {}\n", skill_dir));
-            created += 1;
+            let written = std::fs::create_dir_all(&skill_dir).and_then(|()| std::fs::write(jsp::join(&[&skill_dir, "SKILL.md"]), content));
+            match told(written, '+', &skill_dir, io) {
+                Some(_) => created += 1,
+                None => failed = true,
+            }
         }
         // OpenCode: a slash command bridge, not a skill shortcut. Covers both
         // project installs and user-scope (global config) installs.
         for commands_dir in &opencode_commands_dirs {
-            if write_pinned_opencode_command(&root, commands_dir, &command, &metadata, io) {
-                created += 1;
+            match write_pinned_opencode_command(&root, commands_dir, &command, &metadata, io) {
+                Some(is_new) => created += usize::from(is_new),
+                None => failed = true,
             }
         }
         if created > 0 {
@@ -295,7 +306,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         }
     } else {
         let harness_dirs = find_harness_dirs(&root);
-        let mut removed = 0;
+        let mut removed = 0usize;
         // OpenCode has its own cleanup path below; skip the skill loop here so
         // a stray `.opencode/skills/<cmd>/SKILL.md` written by an older
         // Impeccable version is never silently dropped.
@@ -316,24 +327,26 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 io.out(&format!("  SKIP: {} (not a pinned skill)\n", skill_dir));
                 continue;
             }
-            let _ = std::fs::remove_dir_all(&skill_dir);
-            io.out(&format!("  - {}\n", skill_dir));
-            removed += 1;
+            match told(std::fs::remove_dir_all(&skill_dir), '-', &skill_dir, io) {
+                Some(_) => removed += 1,
+                None => failed = true,
+            }
         }
         // OpenCode: remove the pinned command file if it is one of ours, in
         // every scope it could have been written to, even when the skill
         // itself is gone, since removal is marker-guarded.
         for commands_dir in find_opencode_commands_dirs(&root, io, true) {
-            if remove_pinned_opencode_command(&root, &commands_dir, &command, io) {
-                removed += 1;
+            match remove_pinned_opencode_command(&root, &commands_dir, &command, io) {
+                Some(is_gone) => removed += usize::from(is_gone),
+                None => failed = true,
             }
         }
         if removed > 0 {
             io.out(&format!("\nUnpinned '{}' from {} location(s).\n", command, removed));
             io.out(&format!("Use Impeccable's '{}' workflow directly to access it.\n", command));
-        } else {
+        } else if !failed {
             io.out(&format!("No pinned '{}' shortcut found.\n", command));
         }
     }
-    0
+    i32::from(failed)
 }

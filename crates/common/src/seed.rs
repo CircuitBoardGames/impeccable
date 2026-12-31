@@ -334,27 +334,19 @@ mod tests {
         assert!(!project.join(".impeccable/questions/seed-salt").exists(), "no silent switch to another salt");
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_unwritable_home_falls_back_to_the_project_and_then_to_nothing() {
-        use std::os::unix::fs::PermissionsExt;
-        let home = temp("readonly");
-        let project = temp("readonly-project");
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
-        if std::fs::write(home.join("probe"), "").is_ok() {
-            return; // running as root: permissions are not enforced
+        let project = temp("unwritable");
+        // A file in the place of a folder: root cannot write there either.
+        let (home, other) = (project.join("home"), project.join("other"));
+        for file in [&home, &other] {
+            std::fs::write(file, "").unwrap();
         }
         let p = salt(&home.to_string_lossy(), Some(&project.to_string_lossy()), None).unwrap();
         assert_eq!(std::fs::read_to_string(project.join(".impeccable/questions/seed-salt")).unwrap().trim(), p);
         assert!(std::fs::read_to_string(project.join(".impeccable/questions/.gitignore")).unwrap().ends_with("*\n"));
-        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let other = temp("readonly-project-2");
-        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o555)).unwrap();
         assert_eq!(salt(&home.to_string_lossy(), Some(&other.to_string_lossy()), None), None, "nowhere to keep one");
-        for d in [&home, &project, &other] {
-            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755));
-            let _ = std::fs::remove_dir_all(d);
-        }
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]

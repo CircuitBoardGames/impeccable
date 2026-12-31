@@ -174,9 +174,11 @@ fn apply_fixes(report: &Report, env: &Env) -> Fixes {
                 skipped.push((entry.id.clone(), format!("{link} is a link that leads out of the project; ask the user")));
                 continue;
             }
-            let _ = std::fs::create_dir_all(jsp::dirname(canonical));
-            let _ = std::fs::rename(present, canonical);
-            applied.push(format!("Moved {} to {}.", rel(present, &report.project_root), rel(canonical, &report.project_root)));
+            let (from, to) = (rel(present, &report.project_root), rel(canonical, &report.project_root));
+            match std::fs::create_dir_all(jsp::dirname(canonical)).and_then(|()| std::fs::rename(present, canonical)) {
+                Ok(()) => applied.push(format!("Moved {from} to {to}.")),
+                Err(e) => skipped.push((entry.id.clone(), format!("could not move {from} to {to}: {e}"))),
+            }
             continue;
         }
         if entry.id == "cursor-hook-pre-edit-gate" {
@@ -215,8 +217,11 @@ fn apply_fixes(report: &Report, env: &Env) -> Fixes {
             && read_product_schema_version(product).is_none()
             && !report.findings.iter().any(|f| f.id == "product-schema-legacy")
         {
-            let _ = std::fs::write(pp, stamp_product_schema(product, PRODUCT_SCHEMA_VERSION));
-            applied.push(format!("Stamped {} as product-schema {}.", rel(pp, &report.project_root), PRODUCT_SCHEMA_VERSION));
+            let file = rel(pp, &report.project_root);
+            match std::fs::write(pp, stamp_product_schema(product, PRODUCT_SCHEMA_VERSION)) {
+                Ok(()) => applied.push(format!("Stamped {file} as product-schema {PRODUCT_SCHEMA_VERSION}.")),
+                Err(e) => skipped.push(("product-schema-stamp".to_string(), format!("could not write {file}: {e}"))),
+            }
         }
     }
     Fixes { applied, skipped }

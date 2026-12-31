@@ -313,6 +313,53 @@ mod tests {
         assert!(code == i32::from(!can_write) && err.contains("cannot write good.json") != can_write, "{code} {err}");
     }
 
+    /// impeccable#190: a new round without its comp kept the record of the old one, and was measured against that.
+    #[test]
+    fn a_record_that_cannot_be_forgotten_stops_the_start() {
+        let p = place("unforgotten");
+        let record = p.project.join(crate::approved_comp::RECORD_PATH);
+        std::fs::create_dir_all(&record).unwrap();
+        let (code, out, err) = p.run("build-phase start --direction none");
+        assert!(code == 1 && out.is_empty() && err.contains("cannot remove .impeccable/build/approved-comp.json"), "{code} {out} {err}");
+        std::fs::remove_dir(&record).unwrap();
+        assert_eq!(p.run("build-phase start --direction none").0, 0);
+    }
+
+    /// impeccable#190: the face to use was printed, and then the spec could not be written. The file goes between the two writes.
+    #[test]
+    fn a_ranking_that_is_not_recorded_names_no_face() {
+        use crate::font_match::{FontRenderer, RankCandidate, RenderedCandidate};
+        use impeccable_comp::{font_fingerprint, raster::Image};
+        struct Renderer { spec: PathBuf, image: Image, is_kept: bool }
+        impl FontRenderer for Renderer {
+            fn render_candidates(&mut self, _: &[RankCandidate], _: &str, _: f64, _: &str) -> Option<Vec<RenderedCandidate>> {
+                if !self.is_kept {
+                    std::fs::remove_file(&self.spec).unwrap();
+                    std::fs::create_dir(&self.spec).unwrap();
+                }
+                let fp = font_fingerprint::fingerprint(&self.image, &Default::default());
+                Some(vec![RenderedCandidate { family: "Some Face".into(), weight: 700.0, loaded: true, font_size_px: 40, fp }])
+            }
+            fn render_proof_sheet(&mut self, _: &Image, _: &[RenderedCandidate], _: &str, _: f64, _: &str) -> Option<Vec<u8>> { None }
+        }
+        let lettering = include_bytes!("../../comp/tests/fixtures/text_s6.png");
+        let image = impeccable_comp::png_io::decode_source(lettering).unwrap();
+        for is_kept in [false, true] {
+            let p = place("unranked");
+            std::fs::write(p.project.join("comp.png"), lettering).unwrap();
+            let mut spec: serde_json::Value = serde_json::from_str(&regions("title")).unwrap();
+            spec["regions"][0]["px"] = serde_json::json!({"x": 0, "y": 0, "w": image.width, "h": image.height});
+            std::fs::write(p.project.join("good.json"), spec.to_string()).unwrap();
+            let mut renderer = Renderer { spec: p.project.join("good.json"), image: image.clone(), is_kept };
+            let (mut io, seen) = Io::captured("", p.project.clone(), Default::default());
+            let code = run_font_match(&["--spec", "good.json", "--rank", "title"].map(String::from), &mut io, &mut renderer);
+            let text = |b: &std::cell::RefCell<Vec<u8>>| String::from_utf8_lossy(&b.borrow()).into_owned();
+            let (out, err) = (text(&seen.stdout), text(&seen.stderr));
+            assert!(out.contains("RANK Some Face:700"), "{out} {err}");
+            assert_eq!((code, out.contains("USE "), err.contains("cannot write good.json")), (i32::from(!is_kept), is_kept, !is_kept), "{out} {err}");
+        }
+    }
+
     #[test]
     fn a_folder_that_cannot_be_listed_is_refused() {
         use std::os::unix::fs::PermissionsExt;

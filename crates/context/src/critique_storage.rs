@@ -348,7 +348,7 @@ fn close_snapshot(snapshot_file: &str, cwd: &str, env: &Env) -> Result<Option<St
     if closed_body == snapshot.body {
         return Err(format!("Cannot close snapshot without frontmatter: {}", snapshot.path));
     }
-    let _ = std::fs::write(&snapshot.path, closed_body);
+    std::fs::write(&snapshot.path, closed_body).map_err(|e| format!("Cannot close {}, it is still open: {e}", snapshot.path))?;
     Ok(Some(snapshot.path))
 }
 
@@ -900,6 +900,20 @@ mod tests_660 {
         let (code, _, _) = run_capture(&cwd, &["close", "Other.tsx", name]);
         assert_eq!(code, 2);
         assert!(!std::fs::read_to_string(jsp::join(&[&dir, name])).unwrap().contains("closed: true"));
+
+        // One that cannot be written is still open, and that is said (impeccable#190). Root writes a read-only file all the same.
+        let file = jsp::join(&[&dir, name]);
+        let read_only = |is: bool| {
+            let mut mode = std::fs::metadata(&file).unwrap().permissions();
+            mode.set_readonly(is);
+            std::fs::set_permissions(&file, mode).unwrap();
+        };
+        read_only(true);
+        if std::fs::OpenOptions::new().write(true).open(&file).is_err() {
+            let (code, out, err) = run_capture(&cwd, &["close", "App.tsx", name]);
+            assert!(code == 1 && out.is_empty() && err.contains("it is still open"), "{code} {out} {err}");
+        }
+        read_only(false);
 
         // Correct target: closes, prints the path, marks the file.
         let (code, out, _) = run_capture(&cwd, &["close", "App.tsx", name]);
