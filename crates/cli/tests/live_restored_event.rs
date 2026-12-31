@@ -1377,6 +1377,8 @@ fn late_answer(case: &str) {
         }
         panic!("{case}: no {activity}: {}", p.request("GET", "/status", &json!({})));
     };
+    // An apply is refused where no chat agent polled within a minute.
+    p.run(&["live-poll", "--timeout=200"]);
     let pages = if case == "discard of all pages" { "" } else { "pageUrl=/&" };
     let answer = p.request("POST", &format!("/manual-edit-commit?{pages}async=1"), &json!({}));
     assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");

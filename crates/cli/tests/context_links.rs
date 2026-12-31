@@ -679,7 +679,7 @@ fn a_linked_config_applies_and_is_not_quoted() {
         assert!(!said.contains("s3cret"), "{what}: {said}");
         match said.contains("CONTEXT_IS_A_LINK") {
             true => assert!(what.contains("the folder: true"), "{what}: {said}"),
-            false => assert!(said.contains("config-is-a-link") && said.contains("BUILD_PATH_DEFAULT: code"), "{what}: {said}"),
+            false => assert!(said.contains("config-is-a-link") && said.contains(r#""buildPath":"code"#), "{what}: {said}"),
         }
         for args in [&["doctor"][..], &["doctor", "--json"]] {
             let (_, said) = run_checks(home, repo, args);
@@ -696,14 +696,16 @@ fn a_linked_config_applies_and_is_not_quoted() {
         assert!(said.contains(quoted), "{quoted}: {said}");
     }
     assert!(!said.contains("config-is-a-link"), "{said}");
+    // `context` names what it found, and quotes nothing.
     let (_, said) = run_checks(&home, &repo, &["context"]);
-    assert!(said.contains("s3cret-key"), "{said}");
+    assert!(said.contains("CONTEXT_STALE") && !said.contains("config-is-a-link") && !said.contains("s3cret"), "{said}");
 }
 
 #[test]
 fn nobody_is_told_to_write_a_config_through_a_link() {
     let (_d, home, repo) = scratch("config-unset");
-    let offered = |said: &str| said.contains("records no `buildPath`");
+    // `doctor` says it, `context` names the finding.
+    let offered = |said: &str| said.contains("records no `buildPath`") || said.contains("config-build-path-unset");
     assert!(offered(&run_checks(&home, &repo, &["context"]).1));
     assert!(offered(&run_checks(&home, &repo, &["doctor"]).1));
     put(&home.join("theirs.json"), "{}");
@@ -713,7 +715,7 @@ fn nobody_is_told_to_write_a_config_through_a_link() {
             // `context` says a thing once a week.
             let _ = std::fs::remove_dir_all(home.join(".impeccable"));
             let (_, said) = run_checks(&home, &repo, args);
-            assert!(!offered(&said) && said.contains("reached through a link"), "{to:?} {args:?}: {said}");
+            assert!(!offered(&said) && (said.contains("reached through a link") || said.contains("config-is-a-link")), "{to:?} {args:?}: {said}");
         }
     }
     // The folder is a link, and the config is not there yet.

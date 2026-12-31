@@ -940,8 +940,9 @@ fn an_accepted_variant_records_the_prototype_once_and_never_when_opted_out() {
     std::fs::create_dir_all(&sessions).unwrap();
     std::fs::write(
         sessions.join(format!("{id}.jsonl")),
-        format!("{}\n", serde_json::json!({"seq": 1, "id": id, "type": "generate", "ts": "2026-11-16T10:00:00.000Z",
-            "event": {"id": id, "type": "generate", "pageUrl": "http://localhost:5173/pricing?plan=pro#top", "count": 3}})),
+        // Only what this machine signed is read (impeccable#95).
+        impeccable_live::journal_key::Signer::new(root.to_str().unwrap(), &env, true).sign_line(id, &serde_json::json!({"seq": 1, "id": id, "type": "generate", "ts": "2026-11-16T10:00:00.000Z",
+            "event": {"id": id, "type": "generate", "pageUrl": "http://localhost:5173/pricing?plan=pro#top", "count": 3}}).to_string()) + "\n",
     )
     .unwrap();
     let accept = || impeccable(&env, root, &["live-accept", "--id", id, "--variant", "1"]).output().unwrap();

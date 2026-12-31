@@ -116,11 +116,9 @@ fn accept_variant(env: &HashMap<String, String>, root: &Path, id: &str) {
     std::fs::create_dir_all(&sessions).unwrap();
     std::fs::write(
         sessions.join(format!("{id}.jsonl")),
-        format!(
-            "{}\n",
-            serde_json::json!({"seq": 1, "id": id, "type": "generate", "ts": chrono_now(),
-                "event": {"id": id, "type": "generate", "pageUrl": "http://localhost:5173/pricing", "count": 3}})
-        ),
+        // Only what this machine signed is read (impeccable#95).
+        impeccable_live::journal_key::Signer::new(root.to_str().unwrap(), env, true).sign_line(id, &serde_json::json!({"seq": 1, "id": id, "type": "generate", "ts": chrono_now(),
+            "event": {"id": id, "type": "generate", "pageUrl": "http://localhost:5173/pricing", "count": 3}}).to_string()) + "\n",
     )
     .unwrap();
     assert!(run(env, root, &["live-accept", "--id", id, "--variant", "1"])
