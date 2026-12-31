@@ -503,7 +503,10 @@ fn run_with_api_base(args: &[String], io: &mut Io, api_base: &str) -> i32 {
         return 1;
     };
     let bytes = base64_decode(b64);
-    let _ = std::fs::write(abs(&out), bytes);
+    if let Err(e) = std::fs::write(abs(&out), bytes) {
+        io.err(&format!("Error: {}\n", node_read_error(&out, &e)));
+        return 1;
+    }
     // best-effort embed + sidecar
     // JS-PARITY: generate-image.mjs#676 reports whether the embed actually
     // succeeded. The install-path-with-spaces half of #676 is a JS-only
@@ -781,6 +784,25 @@ mod tests {
         assert_eq!(exit, 1);
         assert_eq!(err, "generate-image: could not download --ref http://127.0.0.1:9/ref.png: the request failed; nothing was generated.\n");
         assert!(!dir.join("comp.png").exists() && !dir.join("comp.png.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_written_is_no_success() {
+        let _proxy_lock = crate::http::PROXY_ENV_LOCK.lock().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let dir = temp("unwritable");
+        std::fs::create_dir(dir.join("comp.png")).unwrap(); // a folder in the place of the image; its sidecar could be written
+        let handle = serve(server, vec![], 1);
+        let (mut io, captured) = Io::captured("", dir.clone(), Env::from([("OPENAI_API_KEY".into(), "test-key".into())]));
+        let args = ["--prompt", "p", "--out", "comp.png"].map(String::from);
+        let exit = run_with_api_base(&args, &mut io, &base);
+        assert_eq!(handle.join().unwrap().len(), 1);
+        let text = |b: &std::cell::RefCell<Vec<u8>>| String::from_utf8(b.borrow().clone()).unwrap();
+        assert_eq!((exit, text(&captured.stdout).as_str()), (1, ""));
+        assert!(text(&captured.stderr).starts_with("Error: "), "{}", text(&captured.stderr));
+        assert!(!dir.join("comp.png.json").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
