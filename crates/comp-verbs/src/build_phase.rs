@@ -24,7 +24,7 @@ use crate::displacement::{Displacement, Rect as DRect};
 use crate::font_match::choice_stamped;
 use crate::entry_capture::{CapturedEntry, EntryRenderer, EntryRequest, EntryStage};
 use crate::markup::{css_name, css_string, html_escape, path_url};
-use crate::util::{self, arg, flag, round, to_fixed};
+use crate::util::{self, arg, flag, round, shell_arg, to_fixed};
 
 pub const PHASES: [&str; 8] =
     ["comps", "spec", "plates", "hero", "sections", "motion", "responsive", "review"];
@@ -426,12 +426,18 @@ fn spec_regions(spec: &Value) -> Vec<Value> {
     spec.get("regions").and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
+/// comp-spec refuses an id that is no plain name, and the spec of a checkout need not come from it: the gates print ids in commands.
+fn unnamed_regions(regions: &[Value]) -> Option<Gate> {
+    let why: Vec<String> = regions.iter().filter_map(|r| util::names_a_file(r["id"].as_str()?).err()).collect();
+    (!why.is_empty()).then(|| Gate::fail(why))
+}
+
 // The lead-face check guards on `chosen.is_some()` inside an else-if chain; kept as the JS reads.
 #[allow(clippy::unnecessary_unwrap)]
 fn gate_spec(io: &Io, state: &Value) -> Gate {
     let s = self_cmd(io);
     let Some(spec) = load_spec(&abs(io, SPEC_PATH)) else {
-        let comp = state.get("comp").and_then(Value::as_str).unwrap_or("");
+        let comp = shell_arg(state.get("comp").and_then(Value::as_str).unwrap_or(""));
         return Gate::fail(vec![format!(
             "no spec at {SPEC_PATH}: run comp-spec.mjs --comp {comp} --grid, name the regions, then --regions regions.json"
         )]);
@@ -443,6 +449,7 @@ fn gate_spec(io: &Io, state: &Value) -> Gate {
     if regions.is_empty() {
         return Gate::fail(vec!["spec has no regions".into()]);
     }
+    if let Some(gate) = unnamed_regions(&regions) { return gate; }
     // Re-check what comp-spec now refuses, so an older or hand-edited spec cannot stand in for a measured element map.
     let malformed: Vec<String> = regions.iter().filter_map(|r| {
         let id = r["id"].as_str().unwrap_or("?");
@@ -463,7 +470,9 @@ fn gate_spec(io: &Io, state: &Value) -> Gate {
     if let (Some(sc), Some(stc)) = (spec_comp, state_comp) {
         if abs(io, sc) != abs(io, stc) {
             return Gate::fail(vec![format!(
-                "spec measures {sc}, but this build started on {stc}; re-run comp-spec on the approved comp"
+                "spec measures {}, but this build started on {}; re-run comp-spec on the approved comp",
+                shell_arg(sc),
+                shell_arg(stc)
             )]);
         }
     }
@@ -505,24 +514,25 @@ fn gate_spec(io: &Io, state: &Value) -> Gate {
         let measurable: Vec<&Value> = text_regions.iter().filter(|r| r.pointer("/type/comp").filter(|v| !v.is_null()).is_some()).collect();
         let lead = measurable.first().copied().unwrap_or(&text_regions[0]);
         let lead_id = lead.get("id").and_then(Value::as_str).unwrap_or("");
+        let lead_arg = shell_arg(lead_id);
         let has_type = lead.get("type").filter(|v| !v.is_null()).is_some();
         let type_comp = lead.pointer("/type/comp").filter(|v| !v.is_null());
         let chosen = lead.pointer("/type/chosen").filter(|v| !v.is_null());
         if !has_type {
             reasons.push(format!(
-                "the lead text region {lead_id} has no type measurement: run {s} font-match --measure {lead_id} (and --rank {lead_id} --text \"<its first words>\" to choose the face by metrics). Set font-size from the printed cap height; do not pick a face by name."
+                "the lead text region {lead_id} has no type measurement: run {s} font-match --measure {lead_arg} (and --rank {lead_arg} --text \"<its first words>\" to choose the face by metrics). Set font-size from the printed cap height; do not pick a face by name."
             ));
         } else if type_comp.is_some() && chosen.is_none() {
             let wc = lead.pointer("/type/widthClass").and_then(Value::as_str).unwrap_or("");
             let wt = lead.pointer("/type/weightClass").and_then(Value::as_str).unwrap_or("");
             let cap = lead.pointer("/type/comp/capHeightPx").map(util::fmt_value).unwrap_or_default();
             reasons.push(format!(
-                "the lead text region {lead_id} is measured ({wc} {wt}, cap {cap}px) but no face is ranked: run {s} font-match --rank {lead_id} --text \"<its first words>\" [--candidates \"Family:weight,...\"] and use the USE line."
+                "the lead text region {lead_id} is measured ({wc} {wt}, cap {cap}px) but no face is ranked: run {s} font-match --rank {lead_arg} --text \"<its first words>\" [--candidates \"Family:weight,...\"] and use the USE line."
             ));
         } else if type_comp.is_some() && chosen.is_some() && !choice_stamped(lead_id, chosen.unwrap()) {
             let fam = chosen.unwrap().get("family").and_then(Value::as_str).unwrap_or("?");
             reasons.push(format!(
-                "the lead text region {lead_id} carries a \"chosen\" face that font-match did not write ({fam}). A face typed into spec.json is the guess this gate exists to refuse; run {s} font-match --rank {lead_id} --text \"<its first words>\" and let it record the choice (with no browser it records the catalog's nearest face)."
+                "the lead text region {lead_id} carries a \"chosen\" face that font-match did not write ({fam}). A face typed into spec.json is the guess this gate exists to refuse; run {s} font-match --rank {lead_arg} --text \"<its first words>\" and let it record the choice (with no browser it records the catalog's nearest face)."
             ));
         }
         let unmeasured: Vec<String> = text_regions
@@ -548,13 +558,14 @@ fn gate_spec(io: &Io, state: &Value) -> Gate {
 /// JS: plateVerdict(region, score).
 fn plate_verdict(region: &Value, score: &Score) -> (bool, Vec<String>) {
     let id = region.get("id").and_then(Value::as_str).unwrap_or("");
+    let id_arg = shell_arg(id);
     let is_texture = region.get("kind").and_then(Value::as_str) == Some("texture");
     let mut reasons = Vec::new();
     if is_texture {
         let effective = 0.5 * score.color + 0.5 * 1f64.min(score.detail / 0.6);
         if effective < PLATE_MIN {
             reasons.push(format!(
-                "scores {}% as the material of region {id} (color {}%, detail {}%); crop a clean patch of the comp region (comp-spec.mjs --crop {id} --raw) and mirror-tile it, generate only when no clean patch exists",
+                "scores {}% as the material of region {id} (color {}%, detail {}%); crop a clean patch of the comp region (comp-spec.mjs --crop {id_arg} --raw) and mirror-tile it, generate only when no clean patch exists",
                 to_fixed(effective * 100.0, 0),
                 to_fixed(score.color * 100.0, 0),
                 to_fixed(score.detail * 100.0, 0)
@@ -571,7 +582,7 @@ fn plate_verdict(region: &Value, score: &Score) -> (bool, Vec<String>) {
     }
     if score.structure < PLATE_STRUCTURE_MIN {
         reasons.push(format!(
-            "structure {}% against the comp region {id}: the composition of the plate is not the region's (different subject, orientation, or crop); regenerate with comp-spec.mjs --crop {id} as the reference image",
+            "structure {}% against the comp region {id}: the composition of the plate is not the region's (different subject, orientation, or crop); regenerate with comp-spec.mjs --crop {id_arg} as the reference image",
             to_fixed(score.structure * 100.0, 0)
         ));
     }
@@ -621,6 +632,7 @@ fn gate_plates_for(io: &Io, spec: &Value, only_id: Option<&str>) -> Gate {
     }
     if let Some(issue) = crate::comp_spec::region_source_issue(io,spec) { return Gate::fail(vec![issue]); }
     let regions = spec_regions(spec);
+    if let Some(gate) = unnamed_regions(&regions) { return gate; }
     let raster_regions: Vec<Value> = regions.iter().filter(|r| r.get("medium").and_then(Value::as_str) == Some("raster")
         && only_id.is_none_or(|id| r["id"] == id)).cloned().collect();
     if raster_regions.is_empty() {
@@ -641,8 +653,9 @@ fn gate_plates_for(io: &Io, spec: &Value, only_id: Option<&str>) -> Gate {
         let file = rr.get("plate").and_then(Value::as_str).map(String::from);
         let Some(file) = file.clone().filter(|f| abs(io, f).exists()) else {
             reasons.push(format!(
-                "plate missing for {id}: expected {}; produce it from {s} comp-spec --crop {id} with {s} generate-image --ref <crop.png> --prompt-file <prompt.txt> --out <plate.png>",
-                file.clone().unwrap_or_else(|| "(no path)".into())
+                "plate missing for {id}: expected {}; produce it from {s} comp-spec --crop {} with {s} generate-image --ref <crop.png> --prompt-file <prompt.txt> --out <plate.png>",
+                file.as_deref().map(shell_arg).unwrap_or_else(|| "(no path)".into()),
+                shell_arg(&id)
             ));
             plates.push(json!({ "id": id, "file": file, "status": "missing" }));
             continue;
@@ -2986,7 +2999,7 @@ fn next_instruction(io: &Io, state: &Value) -> String {
             _ => {}
         }
     }
-    let comp = state.get("comp").and_then(Value::as_str).unwrap_or("");
+    let comp = shell_arg(state.get("comp").and_then(Value::as_str).unwrap_or(""));
     let direction = state.get("direction").and_then(Value::as_str);
     let bp = state.get("breakpoint").and_then(Value::as_str);
     match phase {

@@ -1123,6 +1123,7 @@ pub fn region_source_issue(io: &Io, spec: &Value) -> Option<String> {
     let current = std::fs::read(resolve(io,path)).ok()
         .map(|bytes| format!("{:x}",Sha256::digest(&bytes)));
     if current.as_deref().is_some_and(|hash| Some(hash) == source["sha256"].as_str()) { return None; }
+    let path = util::shell_arg(path);
     Some(format!("region source {path} changed or is missing since measurement; fix it and re-run comp-spec --regions {path} before continuing"))
 }
 
@@ -1323,6 +1324,7 @@ pub fn run(argv: &[String], io: &mut Io) -> i32 {
             io.err(&format!("comp-spec: cannot write draft {draft_path}: {error}; use a new --out path to preserve existing work\n"));
             return 1;
         }
+        let (comp_path, draft_path) = (util::shell_arg(comp_path), util::shell_arg(draft_path));
         io.out(&format!("DRAFT {draft_path}: {} approximate horizontal bands, not an element map.\nRefine the bands into the visible elements, remove the draft flag, then run comp-spec --comp {comp_path} --regions {draft_path}. The measured spec and build state are unchanged.\n",draft["regions"].as_array().map_or(0,Vec::len)));
         return 0;
     }
