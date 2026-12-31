@@ -39,6 +39,8 @@ use selectors::{Element, OpaqueElement};
 use std::fmt;
 
 use super::snapshot::{Snapshot, NS_XHTML};
+use crate::css::measures::refuse;
+use crate::css::selector_limits::{steps, too_deep, MAX_STEPS};
 
 /// A string atom for the selector types (attribute values, identifiers,
 /// local names, namespaces).
@@ -419,15 +421,22 @@ pub struct Selector {
 }
 
 impl Selector {
-    /// Parse a selector list; `Err(())` where Chrome would throw `SyntaxError`.
+    /// Parse a selector list; `Err(())` where Chrome would throw `SyntaxError`, and where a selector is nested too deep or has too many
+    /// steps for a scan (impeccable#158): that is told to the user, so it is counted.
     // Public API: `Err(())` is JS `SyntaxError`, which carries no detail the callers use.
     #[allow(clippy::result_unit_err)]
     pub fn parse(text: &str) -> Result<Selector, ()> {
+        if too_deep(text) {
+            refuse();
+            return Err(());
+        }
         let mut input = cssparser::ParserInput::new(text);
         let mut p = CssParser::new(&mut input);
         SelectorList::parse(&SelParser, &mut p, ParseRelative::No)
+            .ok()
+            .filter(|list| steps(list.slice()) <= MAX_STEPS || refuse())
             .map(|list| Selector { list })
-            .map_err(|_| ())
+            .ok_or(())
     }
 
     /// Whether `el` matches any selector in the list. `scope` is the
@@ -789,5 +798,26 @@ mod tests {
         assert!(Selector::parse("a:visited").is_ok());
         assert!(Selector::parse(":is(a, :nope)").is_ok(), "forgiving :is");
         assert!(Selector::parse(":not(:nope)").is_err());
+    }
+
+    /// impeccable#158: no deeper and no longer than the `selectors` library can take, whichever selector holds the steps.
+    #[test]
+    fn a_selector_has_limits() {
+        let row = |n: usize| format!("i{}", "+i".repeat(n));
+        assert!(Selector::parse(&row(128)).is_ok() && Selector::parse(&row(129)).is_err());
+        assert!(Selector::parse(&vec![row(100); 9].join(",")).is_ok());
+        for (open, more) in [(":is(", 0), (":where(", 0), (":not(", 0), (":has(", 1), (":nth-child(2n of ", 0)] {
+            let nested = |n: usize| format!("{} b{open}{})", row(27), row(n));
+            assert!(Selector::parse(&nested(100 - more)).is_ok(), "{open}");
+            assert!(Selector::parse(&nested(101 - more)).is_err(), "{open}");
+        }
+        for is in [":is(", ":\\69s("] {
+            let deep = |n: usize| format!("{}i{}", is.repeat(n), ")".repeat(n));
+            assert!(Selector::parse(&deep(64)).is_ok() && Selector::parse(&deep(65)).is_err(), "{is}");
+        }
+        // Side by side they are not deep, and a bracket in a string or behind a backslash is none.
+        for more in [":not(b)", ":not([a='b'])", "[a='(((']", ".w-\\[calc\\(1px\\)\\]"] {
+            assert!(Selector::parse(&format!("i{}", more.repeat(65))).is_ok(), "{more}");
+        }
     }
 }

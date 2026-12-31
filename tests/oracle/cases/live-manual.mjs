@@ -63,6 +63,8 @@ export default [
     env: { ...MOCK, IMPECCABLE_LIVE_COPY_AGENT_MOCK_RESULT: JSON.stringify({ status: 'error', message: 'agent gave up', appliedEntryIds: [], failed: [], files: [] }) },
   }),
   C('live-commit-mock-unreported-file-change', ['--page-url=/', '--provider=mock'], twoPages, {
+    // What the rollback writes over is kept in a file with a random name.
+    normalize: [['before-rollback\\.[0-9a-f]{8}\\.json', 'g', 'before-rollback.<ID>.json']],
     env: {
       ...MOCK,
       IMPECCABLE_LIVE_COPY_AGENT_MOCK_WRITES: JSON.stringify({ 'index.html': '<html><body><h1 id="hero" class="hero-title">Oracle Fixture, renamed</h1><p class="hero-hook">A tighter hook.</p><aside><p>Nested copy.</p></aside></body></html>\n' }),

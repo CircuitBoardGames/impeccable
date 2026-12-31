@@ -6,6 +6,7 @@ use crate::util::{base64_decode, base64_encode, encode_uri_component};
 use markup5ever::data::NAMED_ENTITIES;
 use once_cell::sync::Lazy;
 use regex::{Regex, RegexBuilder};
+use std::collections::HashMap;
 
 pub const MARKER_OPEN_TEXT: &str = "impeccable-live-start";
 pub const MARKER_CLOSE_TEXT: &str = "impeccable-live-end";
@@ -500,8 +501,13 @@ fn append_origin_to_directive(raw: &str, directive: &str, source: &str, quote: &
 }
 
 /// The policy as `patch_csp_meta` writes it.
-fn patched_policy(original: &str, origin: &str, q: &str, wasm: bool) -> String {
-    let mut patched = append_origin_to_directive(original, "script-src", origin, q);
+/// `origin` is `None` where both directives have it already.
+fn patched_policy(original: &str, origin: Option<&str>, q: &str, wasm: bool) -> String {
+    let with_origin = |policy: &str, directive: &str| match origin {
+        Some(origin) => append_origin_to_directive(policy, directive, origin, q),
+        None => policy.to_string(),
+    };
+    let mut patched = with_origin(original, "script-src");
     // The detector the overlay loads from that origin is a WebAssembly
     // module (WASM-BUNDLE.md in the detector repo); a script-src that names the origin
     // but not 'wasm-unsafe-eval' still refuses to compile it. Not in the
@@ -511,7 +517,7 @@ fn patched_policy(original: &str, origin: &str, q: &str, wasm: bool) -> String {
     if wasm {
         patched = append_origin_to_directive(&patched, "script-src", "'wasm-unsafe-eval'", q);
     }
-    patched = append_origin_to_directive(&patched, "connect-src", origin, q);
+    patched = with_origin(&patched, "connect-src");
     append_origin_to_directive(&patched, "img-src", "blob:", q)
 }
 
@@ -524,9 +530,24 @@ fn is_patched_policy(now: &Attr, original: &str) -> bool {
         csp.split(';').map(|part| part.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|part| !part.is_empty()).collect()
     };
     let is = parts(&now.value);
-    is == parts(original) || LIVE_ORIGIN_RE.find_iter(&now.value).any(|origin| {
-        [true, false].into_iter().any(|wasm| parts(&patched_policy(original, origin.as_str(), &now.quote, wasm)) == is)
-    })
+    if is == parts(original) {
+        return true;
+    }
+    // Each port is a policy to write and to read, and a page can name thousands (impeccable#171, L5). The patch adds one port at most:
+    // only the one that is there more often now is asked, and with two of them the policy is another.
+    let (before, after) = (live_origins(original), live_origins(&now.value));
+    let mut added = after.iter().filter(|(origin, times)| before.get(*origin).is_none_or(|had| had < *times)).map(|(origin, _)| *origin);
+    let origin = added.next();
+    added.next().is_none() && [true, false].into_iter().any(|wasm| parts(&patched_policy(original, origin, &now.quote, wasm)) == is)
+}
+
+/// How many times a policy names each origin that live mode can have.
+fn live_origins(csp: &str) -> HashMap<&str, usize> {
+    let mut origins = HashMap::new();
+    for origin in LIVE_ORIGIN_RE.find_iter(csp) {
+        *origins.entry(origin.as_str()).or_insert(0) += 1;
+    }
+    origins
 }
 
 static LIVE_ORIGIN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"http://localhost:\d+").unwrap());
@@ -561,7 +582,7 @@ pub fn patch_csp_meta(content: &str, port: i64) -> String {
         // the marker keeps the raw original so revert restores its bytes.
         let original = content_attr.value.clone();
         let q = content_attr.quote.as_str();
-        let patched = patched_policy(&original, &origin, q, true);
+        let patched = patched_policy(&original, Some(origin.as_str()), q, true);
         if patched == original {
             continue;
         }
@@ -960,6 +981,30 @@ mod tests {
                 9797,
             );
             assert_eq!(unpatch_tag_file(&injected), html, "unpatch: {csp}");
+        }
+    }
+
+    /// impeccable#171, L5: the undo wrote the policy again for each port that the page names, so its time was the square of the page.
+    #[test]
+    fn a_policy_with_thousands_of_ports_is_left_as_it_is_in_time() {
+        let before = format!("default-src {}", "https://example.com ".repeat(2_000));
+        let ports = |n: usize| (0..n).map(|i| format!(" http://localhost:{}", 10_000 + i)).collect::<String>();
+        let page = |policy: &str| {
+            format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\" {CSP_MARKER_ATTR}=\"{}\">", base64_encode(before.as_bytes()))
+        };
+        let html = page(&format!("script-src{}", ports(5_000)));
+        let start = std::time::Instant::now();
+        assert_eq!(revert_csp_meta(&html), html);
+        assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+        // Ports of the user do not hide the one of live mode, also where that one was theirs before, in one directive or in both.
+        for policy in ["script-src 'self'PORTS", "script-src 'self'PORTS http://localhost:8412", "script-src 'self'PORTS http://localhost:8412; connect-src http://localhost:8412"] {
+            let html = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">", policy.replace("PORTS", &ports(100)));
+            let patched = patch_csp_meta(&html, 8412);
+            assert_ne!(patched, html);
+            assert_eq!(revert_csp_meta(&patched), html);
+            // A port that somebody added since is kept, and so is all of the policy.
+            let changed = patched.replace("script-src 'self'", "script-src 'self' http://localhost:3000");
+            assert_eq!(revert_csp_meta(&changed), changed);
         }
     }
 }

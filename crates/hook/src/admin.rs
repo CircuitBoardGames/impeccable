@@ -11,12 +11,13 @@
 //! `on` repairs them to the new form and `off` prunes either.
 
 use impeccable_core::js;
-use impeccable_context::hook_wiring::{HOOK_MANIFEST_TARGETS, claude_manifest_for_command, manifest_is_wired, user_wrapper_is_wired};
+use impeccable_context::hook_wiring::{HOOK_MANIFEST_TARGETS, claude_manifest_for_command, claude_hook_is_managed, manifest_is_wired, user_wrapper_is_wired, writes_no_claude_hook};
 use serde_json::{Map, Value};
 
 use crate::hook_lib::*;
 use crate::util::{
     exists, iso_now, js_str_cmp, js_string, json_pretty, jsp, obj_field, project_file_ok, safe_read,
+    safe_read_json,
 };
 
 const ACTIONS: &[&str] = &[
@@ -444,6 +445,9 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
     let file_state = |info: &RawFile, path: &str, rel_path: &str, absent: &str| -> String {
         if info.exists && is_linked(path) {
             format!("{rel_path} (reached through a link that leads out of the project, to a file that is not JSON, or to nothing; settings that are there apply, and its ignores are not shown here)")
+        } else if info.malformed && safe_read_json(path).is_some_and(|raw| raw.is_object()) {
+            // Refused as a link, and only to be written: `read_config` follows it (impeccable#151).
+            format!("{rel_path} (reached through a link; its settings apply)")
         } else if info.malformed {
             format!("{rel_path} (malformed; ignored)")
         } else if info.exists {
@@ -508,17 +512,27 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
     let hermes_wired = hermes_hook_is_wired(rt);
     let claude_plugin_wired = claude_plugin_hook_is_wired(rt, cwd);
     let mut any = hermes_wired || claude_plugin_wired;
+    // Whether `hooks on`, the repair named below, could wire anything: not Claude Code where its hook is managed.
+    let mut repairable = !claude_hook_is_managed(&rt.env);
     for target in HOOK_MANIFEST_TARGETS {
         let wired = target_is_wired(rt, cwd, target);
-        if target.provider != ".gemini" { any |= wired; }
-        let label = if wired {
-            "wired"
+        let managed = !wired && target.provider == ".claude" && claude_hook_is_managed(&rt.env);
+        if target.provider != ".gemini" {
+            any |= wired;
+            // Antigravity's hook is also written for its user-level skill, as in `repair_hook_manifests`.
+            repairable |= target.provider != ".claude" && exists(&jsp::join(&[cwd, target.skill_rel]))
+                || target.provider == ".agent" && exists(&jsp::join(&[&rt.homedir(), ".gemini/config/skills/impeccable/scripts/impeccable"]));
+        }
+        let state = if wired {
+            "wired".to_string()
         } else if target.provider == ".claude" && claude_plugin_wired {
-            "wired (enabled plugin)"
+            "wired (enabled plugin)".to_string()
+        } else if managed {
+            format!("managed ({MANAGED})")
         } else {
-            "not wired (missing or stale entries)"
+            "not wired (missing or stale entries)".to_string()
         };
-        lines.push(format!("  wiring {}: {}", target.provider, label));
+        lines.push(format!("  wiring {}: {state}", target.provider));
     }
     if hermes_wired {
         lines.push("  wiring .hermes: wired (enabled plugin)".to_string());
@@ -527,8 +541,9 @@ fn status_report(rt: &Runtime, cwd: &str) -> String {
         any = true;
         lines.push("  wiring plugin: active (recent hook activity in hook.cache.json)".to_string());
     }
-    if cfg.enabled && !any {
-        lines.push("enabled in config, not wired in any harness; repair with: impeccable hooks on".to_string());
+    if cfg.enabled && !any && repairable {
+        let none = if claude_hook_is_managed(&rt.env) { "no other harness is wired" } else { "not wired in any harness" };
+        lines.push(format!("enabled in config, {none}; repair with: impeccable hooks on"));
     }
     lines.join("\n")
 }
@@ -604,8 +619,11 @@ fn set_enabled(rt: &Runtime, cwd: &str, value: bool) -> Result<String, String> {
         parts.push("Claude Code design hook plugin is already enabled.".to_string());
     } else if hermes_wired {
         parts.push("Hermes design hook plugin is already enabled.".to_string());
-    } else if repaired.skipped.is_empty() {
+    } else if repaired.skipped.is_empty() && !repaired.managed {
         parts.push("No installed provider skill folders found to repair.".to_string());
+    }
+    if repaired.managed {
+        parts.push(format!("Claude Code: {MANAGED}."));
     }
     if !repaired.skipped.is_empty() {
         parts.push(format!(
@@ -631,6 +649,7 @@ fn set_enabled(rt: &Runtime, cwd: &str, value: bool) -> Result<String, String> {
     }
     if !hermes_wired
         && !claude_plugin_wired
+        && !repaired.managed
         && !HOOK_MANIFEST_TARGETS.iter().any(|target| target.provider != ".gemini" && target_is_wired(rt, cwd, target))
     {
         let user_dir = impeccable_context::context_cli::claude_config_dir(&rt.proc_cwd, &rt.env);
@@ -650,7 +669,12 @@ struct Repaired {
     skipped: Vec<String>,
     /// Manifest paths refused by project_file_ok (impeccable#37); the other providers are still repaired.
     refused: Vec<String>,
+    /// No Claude hook was found, and none was written: `~/.impeccable/hook-managed` is there.
+    managed: bool,
 }
+
+/// What is said of Claude Code then. It names no hook as wired: the engine cannot see whether this session has one.
+const MANAGED: &str = "~/.impeccable/hook-managed exists, so Impeccable writes no Claude hook on this machine; a session whose settings run none has no design hook";
 
 /// JS: repairHookManifests(cwd)
 fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Repaired, String> {
@@ -660,6 +684,7 @@ fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Rep
         backups: vec![],
         skipped: vec![],
         refused: vec![],
+        managed: false,
     };
     let claude_plugin_wired = claude_plugin_hook_is_wired(rt, cwd);
     for target in HOOK_MANIFEST_TARGETS {
@@ -669,8 +694,14 @@ fn repair_hook_manifests(rt: &Runtime, cwd: &str, safe_only: bool) -> Result<Rep
         if safe_only && target_is_wired(rt, cwd, target) {
             continue;
         }
-        if target.provider == ".claude" && user_wrapper_is_wired(&rt.proc_cwd, &rt.env) {
-            result.already.push(target.provider.to_string());
+        if target.provider == ".claude" && writes_no_claude_hook(&rt.proc_cwd, &rt.env) {
+            if target_is_wired(rt, cwd, target) {
+                result.already.push(target.provider.to_string());
+            } else {
+                // Without a skill there is no hook to speak of: the caller says that no skill is there.
+                let user_dir = impeccable_context::context_cli::claude_config_dir(&rt.proc_cwd, &rt.env);
+                result.managed = exists(&jsp::join(&[cwd, target.skill_rel])) || exists(&jsp::join(&[&user_dir, "skills/impeccable/scripts/impeccable"]));
+            }
             continue;
         }
         let mut dest = jsp::join(&[cwd, target.dest_rel]);

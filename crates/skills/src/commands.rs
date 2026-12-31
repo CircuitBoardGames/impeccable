@@ -636,6 +636,22 @@ fn report_doctor(sys: &Sys, io: &mut Io, root: &str, providers: &[&'static str],
     }
 }
 
+/// `providers` without those whose folders a link leads out of the project; each of these is named (impeccable#192).
+fn held_to_project(sys: &Sys, io: &mut Io, root: &str, providers: Vec<&'static str>) -> R<Vec<&'static str>> {
+    let had_some = !providers.is_empty();
+    let kept: Vec<&'static str> = providers
+        .into_iter()
+        .filter(|provider| match sys.folder_led_out(root, provider) {
+            Some(dir) => {
+                err(io, &format!("Left as it is: {dir} is a link that leads out of the project or to nothing, or lies behind one. A checkout can hold such a link to any folder of the user. If it is yours, install at the user level instead (`impeccable install --user`); if not, remove the link itself."));
+                false
+            }
+            None => true,
+        })
+        .collect();
+    if had_some && kept.is_empty() { Err(Flow::Exit(1)) } else { Ok(kept) }
+}
+
 /// The other manifests are written all the same (impeccable#148).
 fn report_refused_hooks(io: &mut Io, refused: &[String]) {
     for why in refused {
@@ -667,6 +683,7 @@ fn link(flags: &[String], io: &mut Io) -> R<()> {
         err(io, "Pass one explicitly, e.g. --providers=claude,cursor");
         return Err(Flow::Exit(1));
     }
+    let targets = held_to_project(&sys, io, &root, targets)?;
     if !yes {
         out(io, &format!("Source checkout: {}", source.checkout_root));
         out(io, &format!("Target harness folder(s): {}", targets.join(", ")));
@@ -768,8 +785,12 @@ fn install(flags: &[String], io: &mut Io) -> R<()> {
         Err(other) => return Err(other),
     };
     let InstallPlan { targets, scope, install_root, hook_root, explicit } = plan;
+    let targets = held_to_project(&sys, io, &install_root, targets)?;
     let scope_opt = Some(scope);
-    let existing = sys.is_already_installed(&install_root, scope_opt);
+    let existing = sys
+        .find_impeccable_providers(&install_root, scope_opt)
+        .into_iter()
+        .find(|provider| sys.folder_led_out(&install_root, provider).is_none());
     let installed_targets: Vec<&'static str> = if existing.is_some() {
         sys.find_installed_providers(&install_root, scope_opt)
     } else {
@@ -1126,6 +1147,7 @@ fn update(flags: &[String], io: &mut Io) -> R<()> {
     };
 
     out(io, &format!("Updating the {scope_label} install: {} ({})", sys.format_path_for_display(&root), providers.join(", ")));
+    let providers = held_to_project(&sys, io, &root, providers)?;
     let user_root = scope != Some(Scope::Project);
     let has_agents = providers.contains(&".agents");
     let managed: Vec<String> = sys

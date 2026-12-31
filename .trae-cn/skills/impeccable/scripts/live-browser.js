@@ -4472,7 +4472,8 @@
       } else {
         showToast('Discarded ' + count + ' edit' + (count === 1 ? '' : 's'), 2500);
       }
-      const left = notRolledBackText(result)
+      const other = (result.canceledApplyEvents || []).find((event) => event.beforeRollbackIn && event.beforeRollbackIn !== result.beforeRollbackIn);
+      const left = [notRolledBackText(result), notRolledBackText(other && { ...other, rollbackFailures: [] })].filter(Boolean).join('. ')
         || (result.unreadApply ? 'An earlier Apply was cut short and is not undone: see ' + result.unreadApply.file : '');
       if (left) {
         console.warn('[impeccable] discard:', result);
@@ -4525,11 +4526,16 @@
     updatePendingCounter(count);
   }
 
-  // What a rollback could not write back, or '' if there is nothing.
+  // What a rollback could not write back, and where what it wrote over is kept, or '' if there is nothing.
   function notRolledBackText(rollback) {
-    const files = (rollback?.rollbackFailures || []).map((failure) => failure.file).join(', ');
-    if (!files) return '';
-    return 'Not rolled back: ' + files + (rollback.keptIn ? '. What could be read of the text from before is in ' + rollback.keptIn : '');
+    // `changed_since`: the edits were taken out, and what else was changed in the file was left there.
+    const files = (wasTakenOut) => (rollback?.rollbackFailures || []).filter((failure) => (failure.reason === 'changed_since') === wasTakenOut).map((failure) => failure.file).join(', ');
+    const said = [];
+    if (files(false)) said.push('Not rolled back: ' + files(false));
+    if (files(true)) said.push('Other changes in ' + files(true) + ' were left there: check that the edits are gone');
+    if (said.length && rollback.keptIn) said.push('What could be read of the text from before is in ' + rollback.keptIn);
+    if (rollback?.beforeRollbackIn) said.push('What was in ' + (rollback.changedFiles || []).join(', ') + ' until now (the edits, and maybe more) is kept in ' + rollback.beforeRollbackIn);
+    return said.join('. ');
   }
 
   // The server has nothing (more) to roll back or to repair: says so and closes the decision. False for any other error.
@@ -4568,7 +4574,8 @@
       }
       const result = await res.json().catch(() => ({}));
       closeManualApplyDecision(numberOrNull(result.remainingCount) || 0);
-      showToast('Rolled back source; edits are still staged.', 3500);
+      const left = notRolledBackText(result.rollback);
+      showToast('Rolled back source; edits are still staged.' + (left ? ' ' + left : ''), left ? 12000 : 3500);
     } catch (err) {
       console.error('[impeccable] manual Apply rollback failed:', err);
       showToast('Rollback failed - see console', 4000);
@@ -4609,6 +4616,16 @@
       if (!msg.repairOnly && pendingCount !== null && pendingCount > 0) resetManualApplyProgress(pendingCount);
       if (msg.repairOnly) updateManualApplyRepairState({ attempt: 1, maxAttempts: 3 }, 'repairing');
       setPendingApplyLoading(true, pendingCount || undefined);
+      // An earlier apply was undone first.
+      const left = notRolledBackText(msg.recoveredTransaction);
+      if (left) showToast(left, 12000);
+      return;
+    }
+
+    // The answer to an apply that had ended: its edits were taken out again.
+    if (msg.type === 'manual_edit_apply_stale_reply_rejected') {
+      const left = notRolledBackText(msg);
+      if (left) showToast(left, 12000);
       return;
     }
 
@@ -4670,7 +4687,8 @@
     if (msg.type === 'manual_edit_commit_failed') {
       if (pendingApplyInFlight) {
         console.error('[impeccable] apply failed:', msg);
-        showToast('Apply failed' + (msg.message ? ': ' + msg.message : ' - see console'), 12000);
+        const left = notRolledBackText(msg);
+        showToast('Apply failed' + (msg.message ? ': ' + msg.message : ' - see console') + (left ? '. ' + left : ''), 12000);
       }
       setPendingApplyLoading(false);
       fetchPendingCount();
@@ -8012,6 +8030,7 @@
         case 'manual_edit_discarded':
         case 'manual_edit_commit_started':
         case 'manual_edit_apply_reply_received':
+        case 'manual_edit_apply_stale_reply_rejected':
         case 'manual_edit_apply_dispatched':
         case 'manual_edit_repair_needs_decision':
         case 'manual_edit_repair_rollback_done':

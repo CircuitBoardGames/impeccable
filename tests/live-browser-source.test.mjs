@@ -377,6 +377,9 @@ describe('live-browser source contracts', () => {
       /function hidePendingApplyDock\(\)[\s\S]*?pendingDockEl\.style\.display = 'none';[\s\S]*?pendingPillEl\.style\.display = 'none';[\s\S]*?pendingTrashBtn\.style\.display = 'none';/,
       'Zero pending copy edits should fully hide the Apply dock controls',
     );
+    const known = [...SOURCE.match(/function handleManualEditActivity\(msg\) \{[\s\S]*?\n  \}/)[0].matchAll(/msg\.type === '(\w+)'/g)].map((found) => found[1]);
+    assert.ok(known.includes('manual_edit_apply_stale_reply_rejected'), known.join());
+    assert.deepEqual(known.filter((type) => !SOURCE.includes("case '" + type + "':")), [], 'each event that the handler knows should reach it');
     assert.match(
       SOURCE,
       /case 'manual_edit_commit_done':[\s\S]{0,120}?handleManualEditActivity\(msg\);/,
@@ -2126,7 +2129,9 @@ describe('Pending dock after Rollback', () => {
     const failed = { rollbackFailures: [{ file: 'web/index.html' }], keptIn: kept };
     for (const [status, body, says] of [
       [200, { remainingCount: 2 }, /^Rolled back source/],
+      [200, { remainingCount: 2, rollback: { beforeRollbackIn: kept, changedFiles: ['web/index.html'] } }, /^Rolled back source.*web\/index\.html.*cache\/x\.json/],
       [409, { error: 'manual_edit_rollback_incomplete', rollback: failed, remainingCount: 2 }, /^Not rolled back: web\/index\.html\..*cache\/x\.json/],
+      [200, { remainingCount: 2, rollback: { rollbackFailures: [{ file: 'a.html', reason: 'changed_since' }] } }, /^Rolled back source(?!.*Not rolled back).*Other changes in a\.html were left/],
       [409, { error: 'manual_edit_transaction_missing', rollback: null, keptApplies: [kept], remainingCount: 2 }, /^Nothing was rolled back.*cache\/x\.json/],
       [409, { error: 'manual_edit_transaction_not_read', file: 'the-file' }, /^Nothing was rolled back: the-file/],
     ]) {

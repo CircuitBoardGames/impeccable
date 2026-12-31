@@ -83,7 +83,7 @@ fn the_pixels_read_halos_and_near_opaque_glass() {
     let pixel = |id: &str| low.iter().any(|(s, sev, snip)| s.contains(id) && *sev != "advisory" && snip.starts_with("pixel contrast"));
     assert!(pixel("flag-halo-copy-on-pale-photo"), "{low:#?}");
     // Over a photo half pale and half dark only the pixels can say; they
-    // read about 4.1:1, and before they refused the box nothing reported.
+    // read about 3.7:1, and before they refused the box nothing reported.
     assert!(pixel("flag-link-on-near-opaque-glass"), "{low:#?}");
     assert!(!low.iter().any(|(s, ..)| s.contains("pass-")), "{low:#?}");
 }

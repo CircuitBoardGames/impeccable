@@ -150,6 +150,11 @@ impl DeclaredCorners {
         self.set_all(None);
     }
 
+    /// One corner, as [`set_corner`](Self::set_corner) numbers them.
+    pub(crate) fn corner(&self, i: usize) -> Option<f64> {
+        self.corners[i]
+    }
+
     /// The corners in px when every one is known, the cascade default `0`
     /// where nothing declared one.
     pub fn to_corners(&self) -> Option<Corners> {

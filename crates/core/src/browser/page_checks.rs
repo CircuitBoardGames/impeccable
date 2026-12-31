@@ -3271,56 +3271,52 @@ fn closed_container_class(token: &str) -> bool {
     panel && (has("tab") || has("tabs") || has("accordion"))
 }
 
+/// What the page says about its closed and its open interface. Each hidden box asks, so it is read once for the page (impeccable#158).
+struct Interface {
+    /// The ids whose controlling triggers all say closed: every element whose `aria-controls` names the id carries
+    /// `aria-expanded="false"` or `aria-selected="false"`, and none says `true`.
+    closed: std::collections::HashSet<String>,
+    /// The ids that a trigger with `aria-expanded="true"` or `aria-selected="true"` controls.
+    open: std::collections::HashSet<String>,
+    /// The ids of the elements that say `aria-selected="true"`.
+    selected: std::collections::HashSet<String>,
+    /// How many characters of text the body has.
+    body_chars: std::cell::OnceCell<usize>,
+}
+
+impl Interface {
+    fn read(dom: &dyn Dom) -> Self {
+        let (mut closed, mut open) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for trigger in dom.query_all(None, "[aria-controls]").unwrap_or_default() {
+            let Some(ids) = dom.attr(trigger, "aria-controls") else { continue };
+            let says = |want: &str| aria_says(dom, trigger, "aria-expanded", want) || aria_says(dom, trigger, "aria-selected", want);
+            let (says_open, says_closed) = (says("true"), says("false"));
+            for id in ids.split_whitespace() {
+                if says_open {
+                    open.insert(id.to_string());
+                } else if says_closed {
+                    closed.insert(id.to_string());
+                }
+            }
+        }
+        closed.retain(|id| !open.contains(id));
+        let tabs = dom.query_all(None, "[aria-selected]").unwrap_or_default().into_iter();
+        let selected = tabs.filter(|tab| aria_says(dom, *tab, "aria-selected", "true")).filter_map(|tab| dom.attr(tab, "id")).collect();
+        Interface { closed, open, selected, body_chars: std::cell::OnceCell::new() }
+    }
+}
+
+fn aria_says(dom: &dyn Dom, el: ElId, name: &str, want: &str) -> bool {
+    dom.attr(el, name).is_some_and(|v| js::to_lower_case(js::trim(&v)) == want)
+}
+
 /// Whether a trigger marks the tab panel `el` open: an element whose
 /// `aria-controls` names its id says `aria-selected="true"` or
 /// `aria-expanded="true"`, or the tab its `aria-labelledby` names says
 /// `aria-selected="true"`.
-fn tab_panel_marked_open(dom: &dyn Dom, el: ElId) -> bool {
-    let says_true = |e: ElId, name: &str| {
-        dom.attr(e, name).map(|v| js::to_lower_case(js::trim(&v))).as_deref() == Some("true")
-    };
-    if let Some(id) = dom.attr(el, "id").map(|id| js::trim(&id).to_string()).filter(|id| !id.is_empty()) {
-        let opens = dom.query_all(None, "[aria-controls]").unwrap_or_default().into_iter().any(|t| {
-            dom.attr(t, "aria-controls").is_some_and(|ids| ids.split_whitespace().any(|i| i == id))
-                && (says_true(t, "aria-selected") || says_true(t, "aria-expanded"))
-        });
-        if opens {
-            return true;
-        }
-    }
-    let labels = dom.attr(el, "aria-labelledby").unwrap_or_default();
-    if labels.trim().is_empty() {
-        return false;
-    }
-    dom.query_all(None, "[aria-selected]").unwrap_or_default().into_iter().any(|t| {
-        says_true(t, "aria-selected")
-            && dom.attr(t, "id").is_some_and(|tid| labels.split_whitespace().any(|l| l == tid))
-    })
-}
-
-/// The ids whose controlling triggers all say closed: every element whose
-/// `aria-controls` names the id carries `aria-expanded="false"` or
-/// `aria-selected="false"`, and none says `true`.
-fn closed_controlled_ids(dom: &dyn Dom) -> std::collections::HashSet<String> {
-    let mut closed = std::collections::HashSet::new();
-    let mut open = std::collections::HashSet::new();
-    for trigger in dom.query_all(None, "[aria-controls]").unwrap_or_default() {
-        let Some(ids) = dom.attr(trigger, "aria-controls") else { continue };
-        let state = |name: &str| dom.attr(trigger, name).map(|v| js::to_lower_case(js::trim(&v)));
-        let (expanded, selected) = (state("aria-expanded"), state("aria-selected"));
-        let is = |v: &Option<String>, want: &str| v.as_deref() == Some(want);
-        let says_open = is(&expanded, "true") || is(&selected, "true");
-        let says_closed = is(&expanded, "false") || is(&selected, "false");
-        for id in ids.split_whitespace() {
-            if says_open {
-                open.insert(id.to_string());
-            } else if says_closed {
-                closed.insert(id.to_string());
-            }
-        }
-    }
-    closed.retain(|id| !open.contains(id));
-    closed
+fn tab_panel_marked_open(dom: &dyn Dom, el: ElId, page: &Interface) -> bool {
+    dom.attr(el, "id").is_some_and(|id| page.open.contains(js::trim(&id)))
+        || dom.attr(el, "aria-labelledby").is_some_and(|tabs| tabs.split_whitespace().any(|tab| page.selected.contains(tab)))
 }
 
 /// Whether `el`, a box that is itself transparent or `visibility: hidden`,
@@ -3332,7 +3328,7 @@ fn closed_controlled_ids(dom: &dyn Dom) -> std::collections::HashSet<String> {
 ///   role in [`CLOSED_NAV_ROLES`];
 /// - the box or an ancestor is `inert`;
 /// - the box or an ancestor is named by an `aria-controls` trigger that says
-///   `aria-expanded="false"` or `aria-selected="false"` (`closed_ids`);
+///   `aria-expanded="false"` or `aria-selected="false"` ([`Interface::closed`]);
 /// - the box itself carries a role in [`CLOSED_PANEL_ROLES`];
 /// - the box itself carries a class token [`closed_container_class`] knows;
 /// - the box itself follows its trigger: the element before it, or that
@@ -3352,7 +3348,7 @@ fn closed_controlled_ids(dom: &dyn Dom) -> std::collections::HashSet<String> {
 /// the panel a visitor was meant to see. The other tests still apply.
 ///
 /// A box none of these describe is base behaviour: its text counts as hidden.
-fn closed_container(dom: &dyn Dom, el: ElId, closed_ids: &std::collections::HashSet<String>) -> bool {
+fn closed_container(dom: &dyn Dom, el: ElId, page: &Interface) -> bool {
     let role = |e: ElId| dom.attr(e, "role").map(|r| js::to_lower_case(js::trim(&r))).unwrap_or_default();
     let own_role = role(el);
     let class = dom.attr(el, "class").unwrap_or_default();
@@ -3363,16 +3359,14 @@ fn closed_container(dom: &dyn Dom, el: ElId, closed_ids: &std::collections::Hash
         || class.split_whitespace().any(|t| class_words(t).iter().any(|w| matches!(w.as_str(), "tab" | "tabs" | "tabpanel" | "tabpane")));
     // Only the panel's own role and class exemptions yield to that: an
     // inert or collapsed wrapper around it still closes it.
-    let selected = tab_like && tab_panel_marked_open(dom, el);
+    let selected = tab_like && tab_panel_marked_open(dom, el, page);
     if !selected && CLOSED_PANEL_ROLES.contains(&own_role.as_str()) {
         return true;
     }
     if !selected && class.split_whitespace().any(closed_container_class) {
         return true;
     }
-    let collapsed = |e: ElId| {
-        dom.attr(e, "aria-expanded").map(|v| js::to_lower_case(js::trim(&v))).as_deref() == Some("false")
-    };
+    let collapsed = |e: ElId| aria_says(dom, e, "aria-expanded", "false");
     if let Some(before) = dom.previous_element_sibling(el) {
         // The wrapped trigger is the accordion heading's: a heading, or a
         // box holding only the trigger. A site header whose first child is a
@@ -3411,7 +3405,7 @@ fn closed_container(dom: &dyn Dom, el: ElId, closed_ids: &std::collections::Hash
             && rect.top <= 1.0
             && rect.right >= viewport_width - 1.0
             && rect.bottom >= viewport_height - 1.0
-            && !holds_the_page(dom, el)
+            && !holds_the_page(dom, el, page)
         {
             return true;
         }
@@ -3426,12 +3420,8 @@ fn closed_container(dom: &dyn Dom, el: ElId, closed_ids: &std::collections::Hash
         if dom.attr(a, "inert").is_some() {
             return true;
         }
-        if !closed_ids.is_empty() {
-            if let Some(id) = dom.attr(a, "id") {
-                if closed_ids.contains(&id) {
-                    return true;
-                }
-            }
+        if !page.closed.is_empty() && dom.attr(a, "id").is_some_and(|id| page.closed.contains(&id)) {
+            return true;
         }
     }
     false
@@ -3440,7 +3430,7 @@ fn closed_container(dom: &dyn Dom, el: ElId, closed_ids: &std::collections::Hash
 /// Whether `el` holds the page rather than an overlay on it: it is, or
 /// holds, a `main` (or `role="main"`) or an `h1`, or it holds at least half
 /// of the document's text.
-fn holds_the_page(dom: &dyn Dom, el: ElId) -> bool {
+fn holds_the_page(dom: &dyn Dom, el: ElId, page: &Interface) -> bool {
     if tag_lower(dom, el) == "main"
         || tag_lower(dom, el) == "h1"
         || dom.attr(el, "role").is_some_and(|r| js::trim(&r).eq_ignore_ascii_case("main"))
@@ -3451,9 +3441,9 @@ fn holds_the_page(dom: &dyn Dom, el: ElId) -> bool {
         return true;
     }
     let Some(body) = dom.body() else { return true };
-    let own = js::trim(&dom.text_content(el)).chars().count();
-    let page = js::trim(&dom.text_content(body)).chars().count();
-    page == 0 || own * 2 >= page
+    let chars = |of: ElId| js::trim(&dom.text_content(of)).chars().count();
+    let all = *page.body_chars.get_or_init(|| chars(body));
+    all == 0 || chars(el) * 2 >= all
 }
 
 /// Whether `el` is a drawer slid off the page: positioned (`absolute` or
@@ -3536,7 +3526,7 @@ pub fn measure_hidden_text_dom(dom: &dyn Dom) -> HiddenTextMeasure {
     let root = dom.document_element();
     let mut cache: std::collections::HashMap<ElId, HiddenState> = std::collections::HashMap::new();
     // Read once, and only when the page has an invisible box to classify.
-    let closed_ids: std::cell::OnceCell<std::collections::HashSet<String>> = std::cell::OnceCell::new();
+    let interface: std::cell::OnceCell<Interface> = std::cell::OnceCell::new();
     // The page's CSS, read once and only for a box an animation holds at 0.
     let style_text: std::cell::OnceCell<String> = std::cell::OnceCell::new();
     // Per slider box: whether it never started.
@@ -3555,7 +3545,7 @@ pub fn measure_hidden_text_dom(dom: &dyn Dom) -> HiddenTextMeasure {
         dom: &dyn Dom,
         root: Option<ElId>,
         cache: &mut std::collections::HashMap<ElId, HiddenState>,
-        closed_ids: &std::cell::OnceCell<std::collections::HashSet<String>>,
+        interface: &std::cell::OnceCell<Interface>,
         style_text: &std::cell::OnceCell<String>,
         sliders: &mut std::collections::HashMap<ElId, bool>,
         el: Option<ElId>,
@@ -3607,7 +3597,7 @@ pub fn measure_hidden_text_dom(dom: &dyn Dom) -> HiddenTextMeasure {
                     // The box where the invisible subtree starts decides for
                     // everything under it.
                     let by_visibility = HIDDEN_VIS_RE.is_match(&dom.style(el, "visibility"));
-                    if closed_container(dom, el, closed_ids.get_or_init(|| closed_controlled_ids(dom))) {
+                    if closed_container(dom, el, interface.get_or_init(|| Interface::read(dom))) {
                         HiddenState::Excluded
                     } else if super::painted::parked_outside_clip(dom, el) {
                         // A box parked outside the ancestor that clips it
@@ -3662,7 +3652,7 @@ pub fn measure_hidden_text_dom(dom: &dyn Dom) -> HiddenTextMeasure {
         if len == 0 {
             continue;
         }
-        let state = state_of(dom, root, &mut cache, &closed_ids, &style_text, &mut sliders, Some(el));
+        let state = state_of(dom, root, &mut cache, &interface, &style_text, &mut sliders, Some(el));
         match state {
             HiddenState::Excluded => continue,
             HiddenState::Unstarted => {
@@ -4449,8 +4439,12 @@ fn draws_inside_latin_band(text: &str) -> bool {
 ///
 /// `None` keeps the content area: the text holds characters that reach past
 /// the Latin band, the font size is unknown, or the rect is taller than one
-/// line and the capture recorded no line rects.
-fn glyph_ink_band(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<Rect> {
+/// line and the capture recorded no line rects of it.
+///
+/// The recorded lines are those of all text in `el`, a larger icon that is
+/// positioned over it included, and such a line is higher than the text's own.
+/// So the lowest one beside `rect` counts, and none is higher than `rect`.
+pub(super) fn glyph_ink_band(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<Rect> {
     if !draws_inside_latin_band(&direct_text(dom, el)) {
         return None;
     }
@@ -4460,26 +4454,18 @@ fn glyph_ink_band(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<Rect> {
     }
     let lines = dom
         .text_line_rects(el)
-        .filter(|l| !l.is_empty() && l.iter().all(|r| r.all_finite()));
-    let (first_height, last_height) = match &lines {
-        Some(l) => {
-            let first = l.iter().fold(None::<&Rect>, |a, r| match a {
-                Some(a) if a.top <= r.top => Some(a),
-                _ => Some(r),
-            })?;
-            let last = l.iter().fold(None::<&Rect>, |a, r| match a {
-                Some(a) if a.bottom >= r.bottom => Some(a),
-                _ => Some(r),
-            })?;
-            (first.height, last.height)
-        }
-        None if rect.height < font_size * 2.0 => (rect.height, rect.height),
+        .filter(|l| l.iter().all(|r| r.all_finite()))
+        .unwrap_or_default();
+    let own = lines.iter().filter(|l| l.top < rect.bottom && l.bottom > rect.top).map(|l| l.height);
+    let line_height = match own.reduce(f64::min) {
+        Some(height) => height.min(rect.height),
+        None if rect.height < font_size * 2.0 => rect.height,
         None => return None,
     };
-    let top_inset = math_max(0.0, first_height * INK_ASCENT_SHARE_MIN - font_size * INK_ASCENDER_EM);
+    let top_inset = math_max(0.0, line_height * INK_ASCENT_SHARE_MIN - font_size * INK_ASCENDER_EM);
     let bottom_inset = math_max(
         0.0,
-        last_height * (1.0 - INK_ASCENT_SHARE_MAX) - font_size * INK_DESCENDER_EM,
+        line_height * (1.0 - INK_ASCENT_SHARE_MAX) - font_size * INK_DESCENDER_EM,
     );
     let height = rect.height - top_inset - bottom_inset;
     if height.is_nan() || height <= 0.0 {
@@ -8155,6 +8141,15 @@ mod tests {
         assert!(glyph_ink_band(&d, el, &Rect::from_xywh(0.0, 0.0, 60.0, 60.0)).is_none());
         d.set_text_lines(el, &[(0.0, 0.0, 60.0, 19.0), (0.0, 22.0, 40.0, 19.0), (0.0, 44.0, 50.0, 19.0)]);
         assert!(glyph_ink_band(&d, el, &Rect::from_xywh(0.0, 0.0, 60.0, 63.0)).is_some());
+        // An icon laid inside the text makes one line higher, and a taller child makes each of them so (impeccable#176).
+        d.set_style(el, "fontSize", "12px");
+        d.set_text_lines(el, &[(0.0, 620.0, 60.0, 29.8), (0.0, 635.0, 60.0, 14.0), (0.0, 650.0, 50.0, 14.0)]);
+        let band = glyph_ink_band(&d, el, &Rect::from_xywh(0.0, 620.0, 60.0, 44.0)).expect("band");
+        assert!((band.top - 620.9).abs() < 1e-9, "{band:?}");
+        d.set_style(el, "fontSize", "40px");
+        d.set_text_lines(el, &[(0.0, 443.0, 60.0, 61.0), (0.0, 487.0, 60.0, 61.0)]);
+        let band = glyph_ink_band(&d, el, &Rect::from_xywh(0.0, 445.0, 60.0, 101.0)).expect("band");
+        assert!((band.top - 458.75).abs() < 1e-9, "{band:?}");
         d.set_style(el, "fontSize", "");
         assert!(glyph_ink_band(&d, el, &Rect::from_xywh(0.0, 0.0, 60.0, 19.0)).is_none());
         let cjk = d.add(Some(body), "div");

@@ -61,6 +61,12 @@ impl ContextNode for StaticNode<'_> {
     fn children(&self) -> Vec<Self> {
         self.0.children().into_iter().map(StaticNode).collect()
     }
+    fn beside(&self) -> [Option<Self>; 2] {
+        [self.0.previous_element_sibling(), self.0.next_element_sibling()].map(|el| el.map(StaticNode))
+    }
+    fn kept(&self, what: &'static str, ask: impl FnOnce() -> bool) -> bool {
+        self.0.kept(what, ask)
+    }
     fn text(&self) -> String {
         self.0.text_content()
     }

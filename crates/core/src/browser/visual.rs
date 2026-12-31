@@ -3392,8 +3392,15 @@ pub fn point_to_image_source(x: f64, y: f64, painted: &PaintedRect) -> Option<(f
 
 /// JS: index.mjs#textSamplePoints(rect)
 pub fn text_sample_points(rect: &Rect, inner_width: f64, inner_height: f64) -> Vec<(f64, f64)> {
+    glyph_sample_points(rect, rect, inner_width, inner_height)
+}
+
+/// [`text_sample_points`] with its rows laid over `band`, the part of `rect` that the glyphs are in. The room over and under
+/// them is the font's: with tall lines (Noto Sans) the last row fell below the letters, past the edge of what they are on, and
+/// was enough for a verdict (impeccable#176).
+fn glyph_sample_points(rect: &Rect, band: &Rect, inner_width: f64, inner_height: f64) -> Vec<(f64, f64)> {
     let inset_x = math_min(12.0, math_max(1.0, rect.width * 0.12));
-    let inset_y = math_min(8.0, math_max(1.0, rect.height * 0.22));
+    let inset_y = math_min(8.0, math_max(1.0, band.height * 0.22));
     let xs: Vec<f64> = if rect.width < 28.0 {
         vec![rect.left + rect.width / 2.0]
     } else {
@@ -3404,12 +3411,12 @@ pub fn text_sample_points(rect: &Rect, inner_width: f64, inner_height: f64) -> V
         ]
     };
     let ys: Vec<f64> = if rect.height < 22.0 {
-        vec![rect.top + rect.height / 2.0]
+        vec![band.top + band.height / 2.0]
     } else {
         vec![
-            rect.top + inset_y,
-            rect.top + rect.height / 2.0,
-            rect.bottom - inset_y,
+            band.top + inset_y,
+            band.top + band.height / 2.0,
+            band.bottom - inset_y,
         ]
     };
     let mut points = Vec::new();
@@ -4329,11 +4336,13 @@ pub fn prepare_analysis(dom: &dyn Dom, candidate: &Value) -> Prepared {
     let Some(text_color) = text_color else {
         return Prepared::Early { early: unresolved(candidate, "unreadable text color") };
     };
-    let rect = dom.direct_text_rect(el).unwrap_or_else(|| dom.rect(el));
+    let text = dom.direct_text_rect(el);
+    let rect = text.unwrap_or_else(|| dom.rect(el));
     if rect.width < 4.0 || rect.height < 4.0 {
         return Prepared::Early { early: unresolved(candidate, "missing text rect") };
     }
-    let points = text_sample_points(&rect, dom.inner_width(), dom.inner_height());
+    let band = text.map_or(rect, |text| super::quality::glyph_band(dom, el, &text));
+    let points = glyph_sample_points(&rect, &band, dom.inner_width(), dom.inner_height());
     if points.is_empty() {
         return Prepared::Early { early: unresolved(candidate, "text outside viewport") };
     }
@@ -5375,6 +5384,27 @@ mod tests {
         match prepare_analysis(&d, &blocked) {
             Prepared::Early { early } => assert_eq!(early["reason"], "opacity stack needs screenshot pixels"),
             _ => panic!(),
+        }
+    }
+
+    /// impeccable#176: a caption of two 24px lines whose last one ends at the edge of its scrim, 96px down. The rect of the text ends below
+    /// it by 4 to 9px, as the font says; the rows are where the letters are in each.
+    #[test]
+    fn sample_rows_do_not_depend_on_the_room_that_a_font_leaves() {
+        let mut d = FakeDom::new();
+        let (_h, body) = d.with_page();
+        let p = d.add(Some(body), "p");
+        d.add_text(p, "Caption over a scrim and a photo");
+        d.add_selector(p, "p");
+        d.set_styles(p, &[("color", "rgb(255, 255, 255)"), ("fontSize", "24px"), ("lineHeight", "32px")]);
+        d.set_rect(p, 16.0, 40.0, 388.0, 64.0);
+        for line in [24.0, 28.0, 33.0] {
+            d.set_text_rect(p, 16.0, 56.0 - line / 2.0, 300.0, 32.0 + line);
+            let Prepared::Ready { points, .. } = prepare_analysis(&d, &json!({ "selector": "p", "reasons": ["gradient background"] })) else {
+                panic!("{line}");
+            };
+            let rows: Vec<f64> = points.iter().step_by(3).map(|point| point["y"].as_f64().unwrap()).collect();
+            assert_eq!(rows, [52.0, 72.0, 92.0], "{line}");
         }
     }
 

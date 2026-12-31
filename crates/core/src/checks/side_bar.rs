@@ -39,6 +39,7 @@ use crate::js::{self, number_to_string};
 use crate::js_ext_a::{advance_utf16, split_commas_outside_parens, utf16_index};
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::collections::HashMap;
 
 macro_rules! re {
     ($name:ident, $pat:expr) => {
@@ -438,7 +439,10 @@ pub fn scan_css_text_for_side_bars_with(content: &str, state_borders: bool) -> V
     let mut findings: Vec<PatternFinding> = Vec::new();
     // Each selector's bar, by its index in `findings` and its thickness: a
     // thicker bar for the same selector replaces a thinner one.
-    let mut seen: Vec<(String, usize, f64)> = Vec::new();
+    let mut seen: HashMap<String, (usize, f64)> = HashMap::new();
+    // The last place in the blanked text that was looked up in `content`, and where it is there: from the start for each
+    // finding took the square of a file (impeccable#165).
+    let mut place = (0, 0);
     for m in RULE_RE.captures_iter(&text) {
         let raw = m.get(1).unwrap();
         let selector = js::trim(raw.as_str());
@@ -490,21 +494,22 @@ pub fn scan_css_text_for_side_bars_with(content: &str, state_borders: bool) -> V
         let selector = parts.join(", ");
         let selector = selector.split_whitespace().collect::<Vec<_>>().join(" ");
         let leading = raw.as_str().len() - js::trim_start(raw.as_str()).len();
-        let index = advance_utf16(content, 0, utf16_index(&text, raw.start() + leading));
+        let start = raw.start() + leading;
+        let way = utf16_index(&text[place.0..], start - place.0);
+        place = (start, advance_utf16(content, place.1, way));
+        let index = place.1;
         if !selector.contains('&') {
-            if let Some(&(_, at, px)) = seen.iter().find(|(s, _, _)| *s == selector) {
+            if let Some((at, px)) = seen.get_mut(&selector) {
                 // The thicker bar replaces the thinner one, its rule's
                 // position with it.
-                if thickness > px {
-                    findings[at].snippet = format!("{selector} — {detail}");
-                    findings[at].index = Some(index);
-                    if let Some(entry) = seen.iter_mut().find(|(s, _, _)| *s == selector) {
-                        entry.2 = thickness;
-                    }
+                if thickness > *px {
+                    findings[*at].snippet = format!("{selector} — {detail}");
+                    findings[*at].index = Some(index);
+                    *px = thickness;
                 }
                 continue;
             }
-            seen.push((selector.clone(), findings.len(), thickness));
+            seen.insert(selector.clone(), (findings.len(), thickness));
         }
         findings.push(PatternFinding {
             id: "side-tab".to_string(),
@@ -608,6 +613,10 @@ mod tests {
         let found = scan_css_text_for_side_bars(css);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].index, Some(css.find(".x { box-shadow: inset 4px").unwrap()));
+        // Each place counts from the one before it, over comments that are shorter once they are blank.
+        let css = "/*é*/.a { box-shadow: inset 2px 0 0 red; }/* 𝕏 é */ .b { box-shadow: inset 2px 0 0 red; }\n.a { box-shadow: inset 4px 0 0 red; }/*—*/.c { box-shadow: inset 2px 0 0 red; }";
+        let places: Vec<Option<usize>> = scan_css_text_for_side_bars(css).into_iter().map(|f| f.index).collect();
+        assert_eq!(places, [css.rfind(".a"), css.find(".b"), css.find(".c")]);
         // Equal borders on both inline sides in a hover state are a frame.
         assert!(scan_css_text_for_side_bars_with(".it:hover { border-left: 2px solid #ddd; border-right: 2px solid #ddd; }", true).is_empty());
         assert_eq!(scan_css_text_for_side_bars_with(".it:hover { border-left: 4px solid #ddd; border-right: 1px solid #ddd; }", true).len(), 1);

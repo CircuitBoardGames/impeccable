@@ -510,8 +510,19 @@ pub fn detect_html_source(
             |f: &impeccable_core::checks::css_scan::PatternFinding| f.id.as_str(),
             || scan_css_text_for_row_stripe(&corpora.style_text, None),
         );
+        // Whether the page has such a row or cell, by selector: many rules can have the same (impeccable#171).
+        let mut painted: HashMap<String, bool> = HashMap::new();
         for f in row_hits {
             let Some(selector) = f.selector.as_deref() else { continue };
+            if let Some(known) = painted.get(selector) {
+                if *known {
+                    findings.extend(mk(&f.id, &f.snippet));
+                }
+                continue;
+            }
+            // The name that the next rule is looked up by, with its state.
+            let key = selector;
+            painted.insert(key.to_string(), false);
             // The selector as written when the engine reads it, so a
             // `:not()` keeps excluding, less any hover or focus state (a
             // stripe in that state paints on those rows whatever their
@@ -533,9 +544,8 @@ pub fn detect_html_source(
             if hosts.is_empty() || hosts.iter().all(|el| scoped_ignore_active(el, &f.id)) {
                 continue;
             }
-            if let Some(item) = mk(&f.id, &f.snippet) {
-                findings.push(item);
-            }
+            painted.insert(key.to_string(), true);
+            findings.extend(mk(&f.id, &f.snippet));
         }
 
         if let Some(analyzers) = options.text_content_analyzers {

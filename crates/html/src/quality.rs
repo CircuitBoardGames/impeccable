@@ -296,6 +296,25 @@ const INTERACTIVE: &str = "a[href], button, summary, label, select, textarea, [r
 /// The browser engine's `FOCUSABLE_CONTROL_MAX_CHARS`.
 const FOCUSABLE_CONTROL_MAX_CHARS: usize = 80;
 
+/// Whether `el` holds more text than that, white space collapsed. Each small
+/// text asks it of the boxes around it, so it stops there and is kept.
+fn holds_long_text(el: &StaticElement<'_>) -> bool {
+    if let Some(known) = el.doc.long_texts.borrow().get(&el.id()) {
+        return *known;
+    }
+    let (mut len, mut gap) = (0, false);
+    let long = el.node.descendants().filter_map(|n| n.value().as_text()).flat_map(|t| t.chars()).any(|c| {
+        if js::is_js_whitespace(c) {
+            gap = len > 0;
+        } else {
+            len += c.len_utf16() + usize::from(std::mem::take(&mut gap));
+        }
+        len > FOCUSABLE_CONTROL_MAX_CHARS
+    });
+    el.doc.long_texts.borrow_mut().insert(el.id(), long);
+    long
+}
+
 /// Whether `el` is, or sits in, a control, as the browser engine reads it:
 /// one of the [`INTERACTIVE`] elements and roles, or a box with a `tabindex`
 /// that is not negative and that holds at most
@@ -310,9 +329,7 @@ fn is_in_control(el: &StaticElement<'_>) -> bool {
         if let Some(value) = c.get_attribute("tabindex") {
             let index = parse_float(js::trim(value));
             let focusable = !(index.is_finite() && index < 0.0);
-            if focusable
-                && utf16_len(js::trim(&collapse_ws(&c.text_content()))) <= FOCUSABLE_CONTROL_MAX_CHARS
-            {
+            if focusable && !holds_long_text(&c) {
                 return true;
             }
         }
@@ -334,9 +351,7 @@ fn is_button_label(el: &StaticElement<'_>) -> bool {
     let mut cur = Some(*el);
     for _ in 0..3 {
         let Some(c) = cur else { return false };
-        if !(c.contains(el) && el.contains(&c))
-            && utf16_len(js::trim(&collapse_ws(&c.text_content()))) > FOCUSABLE_CONTROL_MAX_CHARS
-        {
+        if c != *el && holds_long_text(&c) {
             return false;
         }
         if c.get_attribute("class").is_some_and(&names_button) {

@@ -348,6 +348,21 @@ pub fn manifest_is_wired(path: &str, expected: &Value) -> bool {
 /// itself, so the launcher's own entry beside it would be a second hook on each edit (Agent-Skills#154).
 const HOOK_WRAPPER: &str = "impeccable-hook.sh";
 
+/// A file in the user's `~/.impeccable`, made by whoever wires the Claude hook where the engine does not look: in the settings
+/// of the project that a session was started in, which stay in force when that session works in another one.
+const HOOK_MANAGED: &str = "hook-managed";
+
+/// Whether `~/.impeccable/hook-managed` is there. Then the engine writes no Claude hook on this machine. That says nothing of
+/// the session that asks: its settings may not run a hook. A project's own `.impeccable` cannot say it.
+pub fn claude_hook_is_managed(env: &crate::util::Env) -> bool {
+    std::path::Path::new(&crate::util::homedir(env)).join(".impeccable").join(HOOK_MANAGED).is_file()
+}
+
+/// Whether the engine is to write no Claude hook: the user's settings run the wrapper, or the hook is managed elsewhere.
+pub fn writes_no_claude_hook(cwd: &str, env: &crate::util::Env) -> bool {
+    claude_hook_is_managed(env) || user_wrapper_is_wired(cwd, env)
+}
+
 /// Whether a hook of the user's own Claude settings runs the wrapper. Then the engine adds no Claude hook anywhere: these
 /// settings apply to every project.
 pub fn user_wrapper_is_wired(cwd: &str, env: &crate::util::Env) -> bool {

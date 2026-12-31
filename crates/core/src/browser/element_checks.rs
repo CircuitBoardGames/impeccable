@@ -5841,6 +5841,12 @@ fn text_clipped_away_on_y(
         .all(|r| r.all_finite() && (r.bottom <= top || r.top >= bottom))
 }
 
+/// `t`, the text rect of `el`, without the room over and under its glyphs, where that can be told: in a font with tall lines
+/// (Noto Sans) a label just below a clip has a rect that reaches into it, and nothing of it is seen there (impeccable#176).
+fn inked(dom: &dyn Dom, el: ElId, t: Rect) -> Rect {
+    super::page_checks::glyph_ink_band(dom, el, &t).unwrap_or(t)
+}
+
 /// The rects of what `el`'s descendants paint, for deciding whether its
 /// overflow is seen: text by its text rect, replaced elements and painted
 /// boxes by their border boxes. A descendant that is absolutely or fixed
@@ -5880,7 +5886,7 @@ fn painted_descendant_extents(dom: &dyn Dom, el: ElId, out: &mut Vec<Rect>, unme
         }
         if has_direct_text_longer_than(dom, child, 0) {
             match dom.direct_text_rect(child) {
-                Some(t) if t.all_finite() && t.width > 0.0 && t.height > 0.0 => out.push(t),
+                Some(t) if t.all_finite() && t.width > 0.0 && t.height > 0.0 => out.push(inked(dom, child, t)),
                 Some(_) => {}
                 // Text the Dom cannot measure stands on its box.
                 None if has_area => out.push(r),
@@ -5930,7 +5936,7 @@ fn painted_overflow_extent(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<(f64,
         && matches!(crate::browser::text_geometry::overflow_x(dom, el).as_str(), "hidden" | "clip");
     let mut extents = Vec::new();
     if own.width > 0.0 && own.height > 0.0 {
-        extents.push(own);
+        extents.push(inked(dom, el, own));
     }
     let mut descendants_unmeasured = false;
     painted_descendant_extents(dom, el, &mut extents, &mut descendants_unmeasured);
@@ -11552,6 +11558,24 @@ mod tests {
         // A label that reaches into the box is seen.
         d.set_text_rect(link, 48.0, 620.0, 84.0, 25.0);
         assert_eq!(check_element_text_overflow_dom(&d, link).len(), 1, "the label crosses the clip");
+        d.set_text_rect(link, 48.0, 633.0, 84.0, 25.0);
+        // In a font with tall lines (Noto Sans, 33px for 24px type) the rect
+        // of a label 4px below the clip starts in it, over its letters
+        // (impeccable#176). One that shows the tops of its letters is seen.
+        d.set_text_rect(link, 48.0, 629.0, 84.0, 33.0);
+        assert!(check_element_text_overflow_dom(&d, link).is_empty(), "only blank room crosses the clip");
+        d.set_text_rect(link, 48.0, 620.0, 84.0, 33.0);
+        assert_eq!(check_element_text_overflow_dom(&d, link).len(), 1, "the letters cross the clip");
+        // The same above the clip, where the room is under the letters.
+        d.set_text_rect(link, 48.0, 568.0, 84.0, 33.0);
+        assert_eq!(check_element_text_overflow_dom(&d, link).len(), 1, "a descender may reach in");
+        // The lines of the capture are of all text in the link. A larger icon that is laid over it does not say how tall its label is.
+        d.set_style(link, "fontSize", "12px");
+        d.set_text_lines(link, &[(48.0, 600.0, 24.0, 28.8), (48.0, 622.0, 84.0, 14.4)]);
+        d.set_text_rect(link, 48.0, 622.0, 84.0, 14.4);
+        assert_eq!(check_element_text_overflow_dom(&d, link).len(), 1, "the label shows beside the icon");
+        d.set_text_lines(link, &[]);
+        d.set_style(link, "fontSize", "24px");
         d.set_text_rect(link, 48.0, 633.0, 84.0, 25.0);
         // Generated words, not a glyph, may themselves spill: taken as read.
         d.set_pseudo_style(link, "::before", "content", "\"Watch us on Youtube\"");

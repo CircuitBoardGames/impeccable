@@ -18,7 +18,7 @@
 //! writers and the three readers can never disagree on what counts as ours.
 
 use impeccable_context::hermes;
-use impeccable_context::hook_wiring::user_wrapper_is_wired;
+use impeccable_context::hook_wiring::writes_no_claude_hook;
 use impeccable_context::links::{install_link, install_link_message};
 use impeccable_context::hook_markers::{cursor_hook_manifest, cursor_manifest_has_retired_gate, gemini_windows_launcher_hook_command, git_bash_launcher_hook_command, guarded_launcher_hook_command, is_impeccable_hook_command, is_launcher_hook_command, is_named_hook_manifest, manifest_hook_subtree, merge_named_hooks, parse_manifest_jsonc, strip_named_hooks, windows_launcher_hook_command};
 use serde_json::{Map, Value};
@@ -458,7 +458,7 @@ pub fn hook_installed_for_provider(sys: &Sys, root: &str, provider: &str) -> boo
     if provider == ".hermes" {
         return hermes_plugin_installed(sys);
     }
-    if provider == ".claude" && user_wrapper_is_wired(&sys.cwd, &sys.env) {
+    if provider == ".claude" && writes_no_claude_hook(&sys.cwd, &sys.env) {
         return true;
     }
     let artifacts = provider_hook_artifacts(provider);
@@ -491,7 +491,7 @@ pub fn hook_installed_for_provider(sys: &Sys, root: &str, provider: &str) -> boo
 /// install wrote does not, and a repeat install moves the hook home.
 pub fn hook_installed_for_provider_at_scope(sys: &Sys, root: &str, provider: &str, user_scope: bool) -> bool {
     if user_scope && provider == ".claude" {
-        return user_claude_hook_is_current(root) || user_wrapper_is_wired(&sys.cwd, &sys.env);
+        return user_claude_hook_is_current(root) || writes_no_claude_hook(&sys.cwd, &sys.env);
     }
     if user_scope && provider == ".agent" {
         return user_antigravity_hook_is_current(root);
@@ -801,7 +801,7 @@ pub fn copy_provider_hooks(sys: &crate::providers::Sys, bundle_dir: &str, root: 
             }
             continue;
         }
-        if *provider == ".claude" && user_wrapper_is_wired(&sys.cwd, &sys.env) {
+        if *provider == ".claude" && writes_no_claude_hook(&sys.cwd, &sys.env) {
             continue;
         }
         for artifact in hook_artifacts_for_install(sys, bundle_dir, root, skill_root, provider, user_scope) {
@@ -1123,6 +1123,10 @@ pub fn repair_stale_hook_manifests(sys: &Sys, root: &str, providers: &[&'static 
     let other_root = skill_root.unwrap_or(root);
     let mut done = HookWrites::default();
     for provider in providers {
+        // A dead `.mjs` entry made to run again would be the second hook (Agent-Skills#154).
+        if *provider == ".claude" && writes_no_claude_hook(&sys.cwd, &sys.env) {
+            continue;
+        }
         // A project that has its own skill for this provider owns its hook:
         // the stale manifest is the team's, so it is retargeted at that skill
         // in the portable project form, never at another root's (a global

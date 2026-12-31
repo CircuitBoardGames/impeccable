@@ -9,6 +9,7 @@
 use std::io::Read;
 
 use impeccable_common::Io;
+use impeccable_context::links::is_led_out;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -721,7 +722,7 @@ pub fn is_up_to_date(sys: &Sys, root: &str, providers: &[&str], bundle_dir: &str
 }
 
 /// JS: isInProjectProviderLink(localSkillsDir, root, provider)
-fn is_in_project_provider_link(local_skills_dir: &str, root: &str, provider: &str) -> bool {
+pub(crate) fn is_in_project_provider_link(local_skills_dir: &str, root: &str, provider: &str) -> bool {
     if !util::is_symlink(local_skills_dir) {
         return false;
     }
@@ -858,7 +859,8 @@ pub fn copy_provider_commands(sys: &Sys, bundle_dir: &str, root: &str, targets: 
         let entries = util::read_dir_names(&src_dir).unwrap_or_default();
         for entry in &entries {
             let src = jsp::join(&[&src_dir, entry]);
-            if !util::is_file(&src) {
+            // The source of `link` can lie in the checkout itself.
+            if !util::is_file(&src) || is_led_out(&src, root, &sys.env) {
                 continue;
             }
             let dest = jsp::join(&[&local_commands_dir, entry]);
@@ -921,6 +923,10 @@ struct AgentArtifact {
     ext: &'static str,
     user_dir: fn(&str) -> String,
     user_shadows_project: bool,
+}
+
+pub(crate) fn has_agents(provider: &str) -> bool {
+    agent_artifact(provider).is_some()
 }
 
 fn agent_artifact(provider: &str) -> Option<AgentArtifact> {
@@ -1000,7 +1006,12 @@ pub fn copy_provider_agents(sys: &Sys, bundle_dir: &str, root: &str, providers: 
         };
         util::mkdir_p(&dest_dir)?;
         for name in &agent_files {
-            util::write_bytes(&jsp::join(&[&dest_dir, name]), &util::read_bytes(&jsp::join(&[&src_dir, name]))?)?;
+            let dest = jsp::join(&[&dest_dir, name]);
+            // The file is the engine's own, so a link that a checkout holds in its place gives way to it (impeccable#192).
+            if util::is_symlink(&dest) && is_led_out(&dest, root, &sys.env) {
+                util::rm_rf(&dest);
+            }
+            util::write_bytes(&dest, &util::read_bytes(&jsp::join(&[&src_dir, name]))?)?;
         }
         let user_dir = (artifact.user_dir)(&sys.home);
         let shadowed: Vec<String> = if artifact.user_shadows_project && scope != Some(Scope::User) {

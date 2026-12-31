@@ -1767,8 +1767,13 @@ fn handle_poll_post(
         }
         // 2. Timed-out apply id
         if st.timed_out_apply_ids.iter().any(|(k, _)| k == id) {
+            let page_url = st.timed_out_apply_ids.iter().find(|(k, _)| k == id).map(|(_, apply)| apply.batch["pageUrl"].clone());
             let rollback = manual_apply::rollback_timed_out_reply(&mut st, &msg);
             let mut details = Map::new();
+            details.insert("pageUrl".into(), json!(page_url));
+            if let Some(failures) = manual_apply::summarize_manual_diagnostics(rollback.get("rollbackFailures"), &cwd) {
+                details.insert("rollbackFailures".into(), failures);
+            }
             details.insert("id".into(), msg_id_val.clone());
             details.insert(
                 "rolledBackFileCount".into(),
@@ -1786,6 +1791,11 @@ fn handle_poll_post(
                     .map(|a| a.len())
                     .unwrap_or(0)),
             );
+            for key in manual_apply::KEPT_KEYS {
+                if let Some(value) = rollback.get(key) {
+                    details.insert(key.into(), value.clone());
+                }
+            }
             st.record_manual_edit_activity("manual_edit_apply_stale_reply_rejected", details);
             let mut body = Map::new();
             body.insert("error".into(), json!("stale_manual_edit_apply_reply"));
@@ -2451,15 +2461,22 @@ fn handle_manual_edit_route(
                 {
                     t.insert("rollbackFailures".into(), rf);
                 }
-                if let Some(s) = tr.get("skipped") {
-                    t.insert("skipped".into(), s.clone());
+                if let Some(skipped) = tr.get("skipped") {
+                    t.insert("skipped".into(), skipped.clone());
                 }
                 details.insert("transactionRollback".into(), Value::Object(t));
             }
+            // Where the transaction gave the files back, the events of its apply find nothing to undo.
+            let of_a_copy = transaction_rollback.iter().chain(&canceled).find(|r| r["beforeRollbackIn"].is_string());
+            let of_a_copy: Vec<(&str, Value)> = of_a_copy.map(|r| manual_apply::KEPT_KEYS.map(|key| (key, r[key].clone()))).into_iter().flatten().collect();
+            details.extend(of_a_copy.iter().map(|(key, value)| (key.to_string(), value.clone())));
             details.insert("totalCount".into(), json!(total));
             st.record_manual_edit_activity("manual_edit_discarded", details);
             drop(st);
             let mut answer = json!({ "discarded": discarded, "entries": discarded_entries, "canceledApplyEvents": canceled, "totalCount": total, "perPage": per_page });
+            for (key, value) in of_a_copy {
+                answer[key] = value;
+            }
             // The edits are gone, and the source is not as it was before them.
             let undone = transaction_rollback.as_ref().filter(|r| r["rollbackFailures"].as_array().is_some_and(|f| !f.is_empty()));
             if let Some(rollback) = undone {
@@ -2578,6 +2595,11 @@ fn handle_manual_edit_commit(
                     manual_apply::summarize_manual_diagnostics(r.get("rollbackFailures"), cwd)
                 {
                     m.insert("rollbackFailures".into(), rf);
+                }
+                for key in ["keptIn", "beforeRollbackIn", "changedFiles"] {
+                    if let Some(value) = r.get(key) {
+                        m.insert(key.into(), value.clone());
+                    }
                 }
                 Value::Object(m)
             }
@@ -2749,14 +2771,18 @@ fn handle_manual_edit_commit(
         Ok(r) => r,
         Err(message) => {
             let mut st = lock(shared);
-            if transaction.is_some() {
-                manual_apply::rollback_transaction(
-                    &mut st,
-                    page_url.as_deref(),
-                    "manual_edit_commit_exception",
-                );
-            }
+            let undone = transaction.as_ref().and_then(|_| manual_apply::rollback_transaction(&mut st, page_url.as_deref(), "manual_edit_commit_exception"));
             let mut details = Map::new();
+            if let Some(undone) = &undone {
+                if let Some(failures) = manual_apply::summarize_manual_diagnostics(undone.get("rollbackFailures"), cwd) {
+                    details.insert("rollbackFailures".into(), failures);
+                }
+                for key in ["keptIn", "beforeRollbackIn", "changedFiles"] {
+                    if let Some(value) = undone.get(key) {
+                        details.insert(key.into(), value.clone());
+                    }
+                }
+            }
             details.insert("pageUrl".into(), page_url_val.clone());
             details.insert("provider".into(), json!(routed_provider));
             details.insert("error".into(), json!("manual_edit_commit_failed"));
@@ -2769,6 +2795,12 @@ fn handle_manual_edit_commit(
                     .cloned()
                     .unwrap_or(Value::Null),
             );
+            let mut answer = json!({ "error": "manual_edit_commit_failed", "message": message });
+            for key in manual_apply::KEPT_KEYS {
+                if let Some(value) = details.get(key) {
+                    answer[key] = value.clone();
+                }
+            }
             // The rollback above cleared the transaction, or has left it because it is still needed.
             st.record_manual_edit_activity("manual_edit_commit_failed", details);
             st.end_commit(page_url.as_deref());
@@ -2777,10 +2809,7 @@ fn handle_manual_edit_commit(
                 respond(
                     stream,
                     cors,
-                    json_res(
-                        500,
-                        json!({ "error": "manual_edit_commit_failed", "message": message }),
-                    ),
+                    json_res(500, answer),
                 );
             }
             return;
@@ -2812,7 +2841,7 @@ fn handle_manual_edit_commit(
             result["rollbackFailures"] = json!(left);
         }
         // `changed_since`: some of the edits can be left in the file.
-        let not_restored = |f: &Value| f["reason"] == "restore_failed" || f["reason"] == "changed_since";
+        let not_restored = |f: &Value| ["restore_failed", "changed_since", "present_text_not_kept"].iter().any(|reason| f["reason"] == *reason);
         if result["rollbackFailures"].as_array().is_some_and(|f| f.iter().any(not_restored)) && !keep {
             // It has the text of a file that the rollback could not write.
             if let Some(kept) = manual_apply::keep_manual_apply_transaction(cwd, env, id) {
@@ -2835,6 +2864,9 @@ fn handle_manual_edit_commit(
         .map(|s| json!(s))
         .unwrap_or(Value::Null);
     let mut st = lock(shared);
+    if let Some(line) = manual_apply::kept_line(&result) {
+        st.log_err(&line);
+    }
     // The queue, the deferreds, or the transaction on disk carry the
     // in-flight signal from here on.
     st.end_commit(page_url.as_deref());
@@ -2915,7 +2947,7 @@ fn handle_manual_edit_commit(
         {
             details.insert("rollbackFailures".into(), rf);
         }
-        for key in ["keptIn", "setAside"] {
+        for key in ["keptIn", "setAside", "beforeRollbackIn", "changedFiles"] {
             if let Some(file) = result.get(key) {
                 details.insert(key.into(), file.clone());
             }

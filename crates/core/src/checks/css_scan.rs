@@ -3,6 +3,7 @@
 //! carry a source `index` (a byte offset here; JS reports UTF-16 units, see
 //! `crate::js_ext_a::utf16_index`) and/or a `selector`.
 
+use crate::checks::measures::Budget;
 use crate::checks::rules::{
     extract_shadow_lengths, find_shadow_color, glow_is_perceptible, is_radius_property,
     DeclaredCorners, ANY, B, D, NOMINAL_CARD_WIDTH_PX,
@@ -14,12 +15,13 @@ use crate::color::{
 use crate::js::{self, ci, math_max, math_min, number_to_string, parse_float, WS, WS_CHARS};
 
 use crate::js_ext_a::{
-    advance_utf16, is_word_byte, last_index_of_byte, split_commas_outside_parens, split_ws,
-    utf16_index, JsMap,
+    advance_utf16, is_word_byte, split_commas_outside_parens, split_ws,
+    utf16_index, utf16_length, JsMap,
 };
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 
 /// The stylesheet-text utilities and finding shapes these scanners are built
 /// on are shared; re-exported so `checks::css_scan` stays one path.
@@ -333,7 +335,7 @@ pub fn scan_css_text_for_radial_halo_with(
         return Vec::new();
     }
     let mut findings = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for m in HALO_DECL_RE.captures_iter(content) {
         if !starts_css_property_token(content, m.get(0).unwrap().start()) {
             continue;
@@ -432,10 +434,9 @@ pub fn scan_css_text_for_radial_halo_with(
                 "radial-gradient halo ({} → transparent) on dark page",
                 color_to_hex(Some(&first_color))
             );
-            if seen.contains(&snippet) {
+            if !seen.insert(snippet.clone()) {
                 continue;
             }
-            seen.push(snippet.clone());
             findings.push(IndexedHit {
                 index: m.get(0).unwrap().start(),
                 snippet,
@@ -680,7 +681,9 @@ pub fn scan_css_text_for_pseudo_stripe(raw_content: &str) -> Vec<PatternFinding>
     let content = blank_comments(raw_content);
     let custom_props = collect_css_custom_props(&content);
     let mut findings = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    // The last place in the blanked text that was looked up in `raw_content`, and where it is there.
+    let mut place = (0, 0);
     for m in CSS_RULE_BLOCK_RE.captures_iter(&content) {
         let sel_raw = m.get(1).unwrap();
         let selector = js::trim(sel_raw.as_str());
@@ -826,17 +829,16 @@ pub fn scan_css_text_for_pseudo_stripe(raw_content: &str) -> Vec<PatternFinding>
 
         // A nested selector (`&::before`) names a different element in every
         // rule it sits in, so only a selector without `&` dedupes on its text.
-        if !selector.contains('&') {
-            if seen.iter().any(|s| s == selector) {
-                continue;
-            }
-            seen.push(selector.to_string());
+        if !selector.contains('&') && !seen.insert(selector) {
+            continue;
         }
         let sel_text = sel_raw.as_str();
         // Offset into the blanked text; map it back onto `raw_content`
         // (blanking keeps UTF-16 positions, not byte positions).
         let blanked_start = sel_raw.start() + (sel_text.len() - js::trim_start(sel_text).len());
-        let selector_start = advance_utf16(raw_content, 0, utf16_index(&content, blanked_start));
+        let way = utf16_index(&content[place.0..], blanked_start - place.0);
+        place = (blanked_start, advance_utf16(raw_content, place.1, way));
+        let selector_start = place.1;
         findings.push(PatternFinding {
             id: "side-tab".to_string(),
             snippet: format!(
@@ -860,9 +862,9 @@ re!(INSET_RE, format!(r"{B}{}{B}", ci("inset")));
 pub fn scan_css_text_for_inset_stripe(content: &str) -> Vec<PatternFinding> {
     let custom_props = collect_css_custom_props(content);
     let mut findings = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for m in CSS_RULE_BLOCK_RE.captures_iter(content) {
-        let selector = js::trim(&m[1]);
+        let selector = js::trim(m.get(1).unwrap().as_str());
         if STATE_PSEUDO_TARGET_RE.is_match(selector) {
             continue;
         }
@@ -944,10 +946,9 @@ pub fn scan_css_text_for_inset_stripe(content: &str) -> Vec<PatternFinding> {
             if !is_stripe {
                 continue;
             }
-            if seen.iter().any(|s| s == selector) {
+            if !seen.insert(selector) {
                 break;
             }
-            seen.push(selector.to_string());
             let edge = if ay == 0.0 {
                 if x > 0.0 {
                     "left"
@@ -1227,9 +1228,24 @@ struct RadiusRule {
     decls: Vec<RadiusDecl>,
     /// The block draws a border across the top or bottom.
     draws_frame: Option<bool>,
+    /// The corners that they set, known or not.
+    sets: [bool; 4],
+    /// Whether one of them is a radius declaration ([`is_radius_property`]).
+    declares: bool,
 }
 
 impl RadiusRule {
+    fn new(order: usize, decls: Vec<RadiusDecl>, draws_frame: Option<bool>) -> Self {
+        let declares = decls.iter().any(|d| matches!(d, RadiusDecl::Set(prop, _) if is_radius_property(prop)));
+        let mut rule = RadiusRule { order, decls, draws_frame, sets: [false; 4], declares };
+        // What it sets is the same whatever was there before.
+        let (mut square, mut unknown) = (DeclaredCorners::default(), DeclaredCorners::unknown());
+        rule.apply_to(&mut square);
+        rule.apply_to(&mut unknown);
+        rule.sets = std::array::from_fn(|i| square.corner(i) == unknown.corner(i));
+        rule
+    }
+
     fn apply_to(&self, corners: &mut DeclaredCorners) {
         for decl in &self.decls {
             match decl {
@@ -1283,6 +1299,9 @@ struct HostFrame {
     seg_start: usize,
 }
 
+/// The tied rules of a selector that is a single compound, and its simple selectors.
+type TiedCompound = (Vec<usize>, Vec<String>);
+
 /// A stylesheet's rule blocks read once, nesting kept, for the rounded-card
 /// gate on the CSS-text stripe scans. Every block knows the selectors of the
 /// element it styles: a nested `&::before` or `&.is-accent` resolves to the
@@ -1291,6 +1310,9 @@ struct HostFrame {
 pub struct CssHostIndex<'a> {
     raw: &'a str,
     content: String,
+    /// Where each comment is in the raw text and in the blanked one. Empty
+    /// where these are of one length.
+    comments: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
     /// Offsets of every block's `{` in the comment-blanked text, ascending,
     /// parallel to `closes`, `hosts` and `hosts_unknown`.
     opens: Vec<usize>,
@@ -1305,9 +1327,12 @@ pub struct CssHostIndex<'a> {
     interpolations: Vec<(usize, usize)>,
     /// Radius rules by one of their selectors, exactly as resolved.
     exact: HashMap<String, Vec<usize>>,
-    /// Radius rules whose selector is a single compound, by its first simple
-    /// selector, with the compound's simple selectors.
-    by_first_token: HashMap<String, Vec<(usize, Vec<String>)>>,
+    /// The rules in `exact` that a box can tell from the others of the same
+    /// selector ([`last_to_tell`](Self::last_to_tell)).
+    tied: HashMap<String, Vec<usize>>,
+    /// Those whose selector is a single compound, with its simple selectors,
+    /// by the one of these that the fewest compounds have.
+    by_token: HashMap<String, Vec<TiedCompound>>,
 }
 
 impl<'a> CssHostIndex<'a> {
@@ -1317,6 +1342,7 @@ impl<'a> CssHostIndex<'a> {
         let mut index = CssHostIndex {
             raw: css,
             content: String::new(),
+            comments: Vec::new(),
             opens: Vec::new(),
             closes: Vec::new(),
             hosts: Vec::new(),
@@ -1325,7 +1351,8 @@ impl<'a> CssHostIndex<'a> {
             unapplied: Vec::new(),
             interpolations: Vec::new(),
             exact: HashMap::new(),
-            by_first_token: HashMap::new(),
+            tied: HashMap::new(),
+            by_token: HashMap::new(),
         };
         let b = content.as_bytes();
         let mut stack = vec![HostFrame {
@@ -1461,8 +1488,55 @@ impl<'a> CssHostIndex<'a> {
             frame.direct.push_str(&content[start..]);
             index.add_rule(frame, &custom_props);
         }
+        if content.len() != css.len() {
+            let mut shorter = 0;
+            for comment in COMMENT_RE.find_iter(css) {
+                let start = comment.start() - shorter;
+                shorter += comment.len() - utf16_length(comment.as_str());
+                index.comments.push((comment.range(), start..comment.end() - shorter));
+            }
+        }
         index.content = content;
+        index.tie();
         index
+    }
+
+    /// Fills `tied` and `by_token`. Each stripe asks which rules tie to its
+    /// box, and a sheet can have thousands of both, for one selector or with
+    /// one class in each (impeccable#171).
+    fn tie(&mut self) {
+        let compounds: Vec<(&String, Vec<String>)> =
+            self.exact.keys().filter(|key| last_compound(key) == key.as_str()).map(|key| (key, compound_tokens(key))).collect();
+        let mut uses: HashMap<&str, usize> = HashMap::new();
+        for token in compounds.iter().flat_map(|(_, tokens)| tokens) {
+            *uses.entry(token).or_default() += 1;
+        }
+        let tied: HashMap<String, Vec<usize>> = self.exact.iter().map(|(key, ids)| (key.clone(), self.last_to_tell(ids))).collect();
+        let mut by_token: HashMap<String, Vec<TiedCompound>> = HashMap::new();
+        for (key, tokens) in &compounds {
+            if let Some(rarest) = tokens.iter().min_by_key(|token| uses[token.as_str()]) {
+                by_token.entry(rarest.clone()).or_default().push((tied[*key].clone(), tokens.clone()));
+            }
+        }
+        (self.tied, self.by_token) = (tied, by_token);
+    }
+
+    /// The rules of `ids` without those that change nothing for a box all of
+    /// them style: each corner is as the last one that sets it says, and so is
+    /// the frame ([`is_declaration_framed`](Self::is_declaration_framed)).
+    fn last_to_tell(&self, ids: &[usize]) -> Vec<usize> {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable_by_key(|id| std::cmp::Reverse((self.rules[*id].order, *id)));
+        let (mut set, mut declares, mut framed) = ([false; 4], false, false);
+        ids.retain(|id| {
+            let rule = &self.rules[*id];
+            let tells = (rule.declares && !declares) || (rule.draws_frame.is_some() && !framed) || (0..4).any(|i| rule.sets[i] && !set[i]);
+            (0..4).for_each(|i| set[i] |= rule.sets[i]);
+            declares |= rule.declares;
+            framed |= rule.draws_frame.is_some();
+            tells
+        });
+        ids
     }
 
     fn add_rule(&mut self, frame: HostFrame, custom_props: &CustomProps) {
@@ -1524,21 +1598,8 @@ impl<'a> CssHostIndex<'a> {
         }
         for key in &frame.keys {
             self.exact.entry(key.clone()).or_default().push(id);
-            if last_compound(key) == key.as_str() {
-                let tokens = compound_tokens(key);
-                if let Some(first) = tokens.first() {
-                    self.by_first_token
-                        .entry(first.clone())
-                        .or_default()
-                        .push((id, tokens));
-                }
-            }
         }
-        self.rules.push(RadiusRule {
-            order: frame.order,
-            decls,
-            draws_frame,
-        });
+        self.rules.push(RadiusRule::new(frame.order, decls, draws_frame));
     }
 
     /// The corners every rule naming one of `hosts` declares, in source
@@ -1572,27 +1633,21 @@ impl<'a> CssHostIndex<'a> {
                 }
             }
         }
-        self.tied_rules(&hosts).iter().any(|id| {
-            self.rules[*id]
-                .decls
-                .iter()
-                .any(|d| matches!(d, RadiusDecl::Set(prop, _) if is_radius_property(prop)))
-        })
+        self.tied_rules(&hosts).iter().any(|id| self.rules[*id].declares)
     }
 
-    /// The radius rules naming one of `hosts`, in source order: what
+    /// The radius rules naming one of `hosts`, in source order, without those
+    /// that others of the same selector leave nothing of: what
     /// [`corners_for_hosts`](Self::corners_for_hosts) applies.
     fn tied_rules(&self, hosts: &[String]) -> Vec<usize> {
         let mut ids: Vec<usize> = Vec::new();
         for host in hosts {
-            if let Some(found) = self.exact.get(host) {
-                ids.extend(found.iter().copied());
-            }
+            ids.extend(self.tied.get(host).into_iter().flatten());
             let tokens = compound_tokens(last_compound(host));
             for token in &tokens {
-                for (id, compound) in self.by_first_token.get(token).into_iter().flatten() {
+                for (rules, compound) in self.by_token.get(token).into_iter().flatten() {
                     if compound.iter().all(|c| tokens.contains(c)) {
-                        ids.push(*id);
+                        ids.extend(rules);
                     }
                 }
             }
@@ -1798,10 +1853,13 @@ impl<'a> CssHostIndex<'a> {
 
     /// A raw-text byte offset in the comment-blanked text.
     fn content_offset(&self, raw_index: usize) -> usize {
-        if self.raw.len() == self.content.len() {
-            raw_index
-        } else {
-            advance_utf16(&self.content, 0, utf16_index(self.raw, raw_index))
+        let before = self.comments.partition_point(|(raw, _)| raw.start <= raw_index);
+        match self.comments[..before].last() {
+            None => raw_index,
+            Some((raw, blank)) if raw_index < raw.end => {
+                advance_utf16(&self.content, blank.start, utf16_index(&self.raw[raw.start..], raw_index - raw.start))
+            }
+            Some((raw, blank)) => blank.end + (raw_index - raw.end),
         }
     }
 
@@ -2571,9 +2629,21 @@ pub(crate) fn organic_polygon_vertices(body: &str) -> Option<usize> {
 /// per selector.
 pub fn scan_css_text_for_organic_clip_path(style_text: &str) -> Vec<PatternFinding> {
     let mut findings: Vec<PatternFinding> = Vec::new();
-    let push = |findings: &mut Vec<PatternFinding>, f: PatternFinding| {
-        if !findings.iter().any(|g| g.snippet == f.snippet && g.selector == f.selector) {
-            findings.push(f);
+    let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+    let selectors = OnceCell::new();
+    let mut push = |snippet: String, index: usize| {
+        let selector = selectors.get_or_init(|| EnclosingSelectors::new(style_text)).at(index);
+        if findings.last().is_some_and(|last: &PatternFinding| last.selector == selector && last.snippet == snippet) {
+            return;
+        }
+        if seen.insert((selector.clone(), snippet.clone())) {
+            findings.push(PatternFinding {
+                id: "organic-clip-path".to_string(),
+                snippet,
+                selector,
+                index: None,
+                severity: None,
+            });
         }
     };
     for m in ORGANIC_CLIP_RE.captures_iter(style_text) {
@@ -2588,28 +2658,13 @@ pub fn scan_css_text_for_organic_clip_path(style_text: &str) -> Vec<PatternFindi
             if curves < 3 || path_is_rounded_rectangle(body) {
                 continue;
             }
-            push(&mut findings, PatternFinding {
-                id: "organic-clip-path".to_string(),
-                snippet: format!("clip-path: path() with {curves} curve segments"),
-                selector: enclosing_css_selector(style_text, index),
-                index: None,
-                severity: None,
-            });
+            push(format!("clip-path: path() with {curves} curve segments"), index);
             continue;
         }
         let Some(vertices) = organic_polygon_vertices(body) else {
             continue;
         };
-        push(&mut findings, PatternFinding {
-            id: "organic-clip-path".to_string(),
-            snippet: format!(
-                "clip-path: polygon() with {} vertices approximating an organic contour",
-                vertices
-            ),
-            selector: enclosing_css_selector(style_text, index),
-            index: None,
-            severity: None,
-        });
+        push(format!("clip-path: polygon() with {vertices} vertices approximating an organic contour"), index);
     }
     findings
 }
@@ -2749,9 +2804,17 @@ fn buried_alpha_of(a: Option<&str>) -> f64 {
     }
 }
 
+/// Each finding holds the selector of its rule, which can be as long as half of the file, with a finding for each some bytes of the other
+/// half: gigabytes (impeccable#165). So this many bytes are copied. The first finding of a rule is always there.
+const MAX_COPIED_SELECTORS: usize = 10 << 20;
+
 /// JS: checks.mjs#scanCssTextForBuriedRaster
 pub fn scan_css_text_for_buried_raster(style_text: &str) -> Vec<PatternFinding> {
-    let mut findings = Vec::new();
+    let mut findings: Vec<PatternFinding> = Vec::new();
+    let selectors = OnceCell::new();
+    let copies = Budget::new(MAX_COPIED_SELECTORS);
+    // The rule of the last declaration, which can have thousands of them (impeccable#165), and whether it keeps the raster visible.
+    let (mut from, mut rule, mut blends) = (0, 0..0, false);
     for m in BURIED_DECL_RE.captures_iter(style_text) {
         let value = m.get(1).map(|g| g.as_str()).unwrap_or("");
         let decl_index = m.get(0).unwrap().start();
@@ -2759,15 +2822,20 @@ pub fn scan_css_text_for_buried_raster(style_text: &str) -> Vec<PatternFinding> 
             continue;
         }
         // a blend mode declared in the same rule keeps the raster visible
-        let rule_start = last_index_of_byte(style_text, b'{', decl_index).unwrap_or(0);
-        let rule_end = style_text[decl_index..]
-            .find('}')
-            .map(|p| p + decl_index)
-            .unwrap_or(style_text.len());
-        let rule = &style_text[rule_start..rule_end];
-        if blend_mode_declared_not_normal(rule, &BURIED_BG_BLEND_RE)
-            || blend_mode_declared_not_normal(rule, &BURIED_MIX_BLEND_RE)
-        {
+        let rule_start = style_text[from..decl_index].rfind('{').map_or(rule.start, |p| p + from);
+        let rule_end = if decl_index < rule.end {
+            rule.end
+        } else {
+            style_text[decl_index..].find('}').map_or(style_text.len(), |p| p + decl_index)
+        };
+        from = decl_index;
+        if rule != (rule_start..rule_end) {
+            rule = rule_start..rule_end;
+            let text = &style_text[rule.clone()];
+            blends = blend_mode_declared_not_normal(text, &BURIED_BG_BLEND_RE)
+                || blend_mode_declared_not_normal(text, &BURIED_MIX_BLEND_RE);
+        }
+        if blends {
             continue;
         }
         // Layers are painted first-on-top: only a wash listed BEFORE the
@@ -2811,13 +2879,17 @@ pub fn scan_css_text_for_buried_raster(style_text: &str) -> Vec<PatternFinding> 
         if !opaque_wash {
             continue;
         }
+        let selector = selectors.get_or_init(|| EnclosingSelectors::new(style_text)).at(decl_index);
+        if findings.last().is_some_and(|last| last.selector == selector) && !copies.spend(selector.as_ref().map_or(0, String::len)) {
+            continue;
+        }
         findings.push(PatternFinding {
             id: "buried-raster".to_string(),
             snippet: format!(
                 "raster under a near-opaque gradient wash: {}",
                 crate::js_ext_b::slice_utf16_prefix(js::trim(value), 90)
             ),
-            selector: enclosing_css_selector(style_text, decl_index),
+            selector,
             index: None,
             severity: None,
         });
@@ -3013,19 +3085,23 @@ pub fn scan_css_text_for_marquee(content: &str, markup: Option<&str>) -> Vec<Pat
     if marquee_keyframes.is_empty() {
         return findings;
     }
-    let mut seen: Vec<String> = Vec::new();
+    let marquee_keyframes: HashSet<String> = marquee_keyframes.into_iter().collect();
+    // The names that a selector has a finding for.
+    let mut seen: HashMap<&str, HashSet<String>> = HashMap::new();
+    let copies = Budget::new(MAX_COPIED_SELECTORS);
     for m in CSS_RULE_BLOCK_RE.captures_iter(content) {
-        let selector = js::trim(&m[1]);
+        let selector = js::trim(m.get(1).unwrap().as_str());
         let decls = parse_css_decl_block(&m[2]);
-        for name in infinite_animation_names(&decls) {
-            if !marquee_keyframes.contains(&name) {
+        let names: Vec<String> = infinite_animation_names(&decls).into_iter().filter(|name| marquee_keyframes.contains(name)).collect();
+        if names.is_empty() {
+            continue;
+        }
+        let seen = seen.entry(selector).or_default();
+        for name in names {
+            if seen.contains(&name) || (!seen.is_empty() && !copies.spend(selector.len())) {
                 continue;
             }
-            let key = format!("{} {}", selector, name);
-            if seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
+            seen.insert(name.clone());
             findings.push(PatternFinding {
                 id: "marquee".to_string(),
                 snippet: format!(
@@ -3100,9 +3176,9 @@ pub fn scan_css_text_for_pulsing_dot(content: &str, markup: Option<&str>) -> Vec
     let markup = markup.unwrap_or(content);
     let custom_props = collect_css_custom_props(content);
     let keyframes = collect_pulse_keyframes(content);
-    let hero_ranges = landmark_source_ranges(markup);
+    let landmarks = Landmarks::new(markup, &landmark_source_ranges(markup));
     let mut findings = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
     let stripped = strip_reduced_motion_blocks(content);
     let scan_text = COMMENT_RE.replace_all(&stripped, " ").into_owned();
@@ -3175,11 +3251,10 @@ pub fn scan_css_text_for_pulsing_dot(content: &str, markup: Option<&str>) -> Vec
         if !is_round_dot_radius(&radius, w, h) {
             continue;
         }
-        if seen.iter().any(|s| s == selector) {
+        if !seen.insert(selector.clone()) {
             continue;
         }
-        seen.push(selector.clone());
-        let in_landmark = selector_hits_landmark(markup, selector, &hero_ranges);
+        let in_landmark = landmarks.hit_by(selector);
         findings.push(PatternFinding {
             id: "pulsing-dot".to_string(),
             snippet: format!(
@@ -3228,11 +3303,10 @@ pub fn scan_css_text_for_pulsing_dot(content: &str, markup: Option<&str>) -> Vec
             }
         }
         let key = format!("tw:{}", cls);
-        if seen.contains(&key) {
+        if !seen.insert(key) {
             continue;
         }
-        seen.push(key);
-        let in_landmark = index_in_source_ranges(cm.get(0).unwrap().start(), &hero_ranges);
+        let in_landmark = landmarks.hold(cm.get(0).unwrap().start());
         findings.push(PatternFinding {
             id: "pulsing-dot".to_string(),
             snippet: format!(
@@ -4276,5 +4350,55 @@ mod tests {
         let twice = "@keyframes k{0%{transform:scale(0)}100%{transform:scale(1)}} @-webkit-keyframes k{0%{transform:translateY(-10px)}}";
         assert_eq!(css_keyframes_only_pulse(twice, "k"), Some(false));
         assert_eq!(css_keyframes_only_pulse("@keyframes k{0%{opacity:0}", "k"), Some(false));
+    }
+    /// impeccable#171: what a stripe is told of the rules tied to its box is what all of them say, one after the other.
+    #[test]
+    fn the_rules_left_for_a_selector_say_what_all_of_them_do() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // A `&` in a rule has the selector of the rule: it starts later and ends sooner. The last one stands in a rule only.
+        const SELECTORS: [&str; 9] = [".a", ".a.b", ".b.a", ".b", ".c .a", "div.a", ".a:hover", "&.b", "&"];
+        const DECLS: [&str; 12] = [
+            "border-radius:2px", "border-radius:12px", "border-top-left-radius:0", "border-end-end-radius:9px", "border-radius:var(--x)",
+            "-webkit-border-radius:3px", "--card-radius:4px", "@include round", "color:red", "border:1px solid #ccc", "border-width:0", "border-top:none",
+        ];
+        let (mut rounded, mut framed) = ([0, 0], [0, 0, 0]);
+        for _ in 0..2_000 {
+            let css: String = (0..1 + next(8))
+                .map(|_| {
+                    let nested = if next(3) == 0 { format!("{}{{{}}}", SELECTORS[next(9)], DECLS[next(12)]) } else { String::new() };
+                    format!("{}{{{};{nested}{}}}", SELECTORS[next(8)], DECLS[next(12)], DECLS[next(12)])
+                })
+                .collect();
+            let index = CssHostIndex::new(&css);
+            for host in [".a", ".a.b", "div.a.b.c", ".c .b.a", ".c"] {
+                let tokens = compound_tokens(last_compound(host));
+                let names = |key: &str| key == host || (last_compound(key) == key && compound_tokens(key).iter().all(|token| tokens.contains(token)));
+                let mut ids: Vec<usize> = index.exact.iter().filter(|(key, _)| names(key)).flat_map(|(_, ids)| ids.clone()).collect();
+                ids.sort_unstable_by_key(|id| (index.rules[*id].order, *id));
+                ids.dedup();
+                let mut all = DeclaredCorners::default();
+                ids.iter().for_each(|id| index.rules[*id].apply_to(&mut all));
+                let found = index.tied_rules(&[host.to_string()]);
+                assert_eq!(index.corners_for_hosts(&[host.to_string()]), all, "{host} in {css}");
+                assert_eq!(found.iter().any(|id| index.rules[*id].declares), ids.iter().any(|id| index.rules[*id].declares), "{host} in {css}");
+                let frame = |ids: &[usize]| ids.iter().filter_map(|id| index.rules[*id].draws_frame).next_back();
+                assert_eq!(frame(&found), frame(&ids), "{host} in {css}");
+                framed[frame(&ids).map_or(2, usize::from)] += 1;
+                rounded[usize::from(all.is_rounded_away_from_side(3))] += 1;
+            }
+        }
+        assert!(rounded.iter().all(|n| *n > 500) && framed.iter().all(|n| *n > 200), "{rounded:?} {framed:?}");
+        // The place of a declaration behind comments that are shorter once they are blank.
+        let css = "/*é*/.a{b:c}/* 𝕏 é */.d{/*—*/e:f}";
+        let index = CssHostIndex::new(css);
+        for (at, _) in css.char_indices() {
+            assert_eq!(index.content_offset(at), advance_utf16(&index.content, 0, utf16_index(css, at)), "{at}");
+        }
     }
 }

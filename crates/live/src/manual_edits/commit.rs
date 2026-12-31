@@ -89,7 +89,8 @@ pub fn commit_manual_edits_value(opts: CommitOptions, page_url: Value) -> Result
         named: Vec::new(),
     };
     let transaction_id = opts.transaction_id.map(String::from);
-    run_commit(
+    let kept = std::cell::RefCell::new(None);
+    let mut result = run_commit(
         &cwd,
         &env,
         page_url,
@@ -99,7 +100,13 @@ pub fn commit_manual_edits_value(opts: CommitOptions, page_url: Value) -> Result
         opts.batch,
         opts.transaction,
         opts.on_undo.unwrap_or(&|| ()),
-    )
+        &kept,
+    )?;
+    if let Some((place, files)) = kept.take() {
+        result["beforeRollbackIn"] = json!(place);
+        result["changedFiles"] = json!(files);
+    }
+    Ok(result)
 }
 
 struct Agent<'a> {
@@ -1898,6 +1905,7 @@ fn run_commit(
     provided_batch: Option<&Value>,
     transaction: Option<&Value>,
     on_undo: &dyn Fn(),
+    kept: &std::cell::RefCell<Option<(String, Vec<String>)>>,
 ) -> Result<Value, String> {
     if let Err(message) = read_buffer_strict(cwd, env) {
         let mut m = base_result(vec![], vec![], vec![], 0, 0, &page_url);
@@ -1927,7 +1935,30 @@ fn run_commit(
     let rollback_snapshot = snapshot_rollback_files(cwd, Some(&base_rollback_scope));
     let give_back = |extra_files: &[Value], scope: &[String]| {
         on_undo();
-        rollback_changed_files(cwd, &rollback_snapshot, extra_files, scope)
+        // The files are written back whole: the user, or an apply of another page, can have written there since (impeccable#151).
+        let in_scope: HashSet<String> =
+            scope.iter().map(|s| json!(s)).chain(extra_files.iter().cloned()).filter_map(|file| path_to_roll_back(cwd, &rollback_snapshot, &file)).collect();
+        let files: Vec<Value> = rollback_snapshot
+            .iter()
+            .filter(|(rel, _)| in_scope.contains(*rel))
+            .map(|(rel, before)| {
+                let mut item = before.clone();
+                item["file"] = json!(rel);
+                item["exists"] = json!(before.get("existed") != Some(&Value::Bool(false)));
+                item
+            })
+            .collect();
+        let ops: Vec<Value> = get_arr(&batch, "entries").iter().flat_map(|e| get_arr(e, "ops")).collect();
+        let (place, not_kept) = super::apply::keep_what_is_not_of_the_edits(&files, &ops, &json!(transaction_id), cwd, env);
+        if place.is_some() {
+            kept.replace(place);
+        }
+        let may_write = |file: &Value| path_to_roll_back(cwd, &rollback_snapshot, file).is_none_or(|rel| !not_kept.iter().any(|f| f["file"] == rel.as_str()));
+        let extra: Vec<Value> = extra_files.iter().filter(|file| may_write(file)).cloned().collect();
+        let scope: Vec<String> = scope.iter().filter(|file| may_write(&json!(file))).cloned().collect();
+        let (rolled, mut failures) = rollback_changed_files(cwd, &rollback_snapshot, &extra, &scope);
+        failures.extend(not_kept);
+        (rolled, failures)
     };
 
     let result = if repair_only {
@@ -1956,7 +1987,11 @@ fn run_commit(
             let ops: Vec<Value> = get_arr(&batch, "entries").iter().flat_map(|e| get_arr(e, "ops")).collect();
             let files = transaction.map(|t| arr(t.get("files"))).unwrap_or_default();
             let given_back = message == DISCARDED;
-            super::apply::take_edits_back(if given_back { &[] } else { &files }, &files, named, &ops, cwd)
+            let (rolled, failures, place) = super::apply::take_edits_back(if given_back { &[] } else { &files }, &files, named, &ops, &json!(transaction_id), cwd, env);
+            if place.is_some() {
+                kept.replace(place);
+            }
+            (rolled, failures)
         } else {
             give_back(&[], &base_rollback_scope)
         };
@@ -2406,6 +2441,62 @@ mod tests {
             "element": { "tagName": "p" },
             "ops": [{ "ref": format!("ref-{id}"), "tag": "p", "originalText": "a", "newText": "b" }],
         })
+    }
+
+    /// impeccable#151: the rollback of a failed apply writes the file back whole. What the user typed there meanwhile is kept.
+    #[test]
+    fn a_failed_apply_keeps_what_the_user_typed_meanwhile() {
+        let cwd = project("typed");
+        let env = Env::new();
+        let page = std::path::Path::new(&cwd).join("index.html");
+        let before = "<p>One here</p>\n<p>mine</p>\n";
+        let op = json!({ "ref": "p", "tag": "p", "originalText": "One here", "newText": "Eins hier", "sourceHint": { "file": "index.html", "line": 1 } });
+        let entries = json!([{ "id": "e1", "pageUrl": "/", "element": { "tagName": "p" }, "ops": [op] }]);
+        crate::manual_edits::buffer::write_buffer(&cwd, &env, &crate::manual_edits::buffer::Buffer { entries: entries.as_array().unwrap().clone() }).unwrap();
+        let batch = json!({ "pageUrl": "/", "count": 1, "entries": entries, "candidates": [] });
+        let fail_with = |now: &str| {
+            std::fs::write(&page, before).unwrap();
+            let mut apply = |_: &Value, _: Option<&Value>| {
+                std::fs::write(&page, now).unwrap();
+                Err("no answer".to_string())
+            };
+            let result = commit_manual_edits(CommitOptions {
+                cwd: &cwd,
+                env: &env,
+                page_url: Some("/"),
+                provider: Some("chat"),
+                timeout_ms: None,
+                apply_batch_to_source: Some(&mut apply),
+                chat_available: Some(&|| true),
+                repair_only: false,
+                transaction_id: Some("t1"),
+                batch: Some(&batch),
+                stop: None,
+                transaction: None,
+                on_undo: None,
+            });
+            (result.unwrap(), std::fs::read_to_string(&page).unwrap())
+        };
+        // Only the edit: there is nothing to keep.
+        let (result, now) = fail_with("<p>Eins hier</p>\n<p>mine</p>\n");
+        assert_eq!((now.as_str(), &result["rolledBackFiles"]), (before, &json!(["index.html"])), "{result}");
+        assert!(result["beforeRollbackIn"].is_null(), "{result}");
+        let typed = "<p>Eins hier</p>\n<p>mine, and typed now</p>\n";
+        let (result, now) = fail_with(typed);
+        assert_eq!((now.as_str(), &result["changedFiles"]), (before, &json!(["index.html"])), "{result}");
+        let kept = std::fs::read_to_string(std::path::Path::new(&cwd).join(result["beforeRollbackIn"].as_str().unwrap())).unwrap();
+        assert!(kept.contains("mine, and typed now"), "{kept}");
+        // Also on the very line of an edit.
+        let (result, now) = fail_with("<p>Eins hier, and a sentence of mine</p>\n<p>mine</p>\n");
+        assert_eq!((now.as_str(), &result["changedFiles"]), (before, &json!(["index.html"])), "{result}");
+        // Where it cannot be kept, it is not written over.
+        let cache = std::path::Path::new(&cwd).join(".impeccable/live/cache");
+        std::fs::remove_dir_all(&cache).unwrap();
+        std::fs::write(&cache, "").unwrap();
+        let (result, now) = fail_with(typed);
+        assert_eq!((now.as_str(), &result["rolledBackFiles"]), (typed, &json!([])), "{result}");
+        assert_eq!(result["rollbackFailures"][0]["reason"], json!("present_text_not_kept"), "{result}");
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     fn staged_ids(cwd: &str, env: &Env) -> Vec<String> {

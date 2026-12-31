@@ -159,4 +159,82 @@ mod tests {
             .expect("walk finished");
         println!("{WALKED}");
     }
+    /// impeccable#158: a selector of the page's own CSS is asked of the page. One that is nested deep, or has thousands of combinators with
+    /// as many elements to match, overflowed the stack in the `selectors` library, so it runs in a child process.
+    #[test]
+    fn a_page_with_a_selector_too_deep_is_scanned() {
+        run_in_child("a_page_with_a_selector_too_deep_is_scanned_in_child");
+    }
+
+    #[test]
+    #[ignore = "run by a_page_with_a_selector_too_deep_is_scanned, in a child process"]
+    fn a_page_with_a_selector_too_deep_is_scanned_in_child() {
+        if std::env::var_os(IN_CHILD).is_none() {
+            return;
+        }
+        // The main thread has 1 MiB on Windows. A debug build needs more of it for a selector that is just not too deep.
+        const STACK: usize = if cfg!(debug_assertions) { 2 } else { 1 } * 1024 * 1024;
+        let deep = |is: &str, n: usize| format!("{}p{}", is.repeat(n), ")".repeat(n));
+        let row = |n: usize| format!("i{}", "+i".repeat(n));
+        let stripes = |selector: &str| format!("{selector}{{background:repeating-linear-gradient(45deg,red,red 1px,blue 2px)}}");
+        let scan = move |css: String| {
+            // An overflow says nothing itself: the last of these lines is the one that did it.
+            println!("{} bytes of {}", css.len(), &css[..css.len().min(12)]);
+            const SIBLINGS: u32 = 5_001;
+            let ids: Vec<String> = (3..4 + SIBLINGS).map(|id| id.to_string()).collect();
+            let html = serde_json::json!(format!("<html><head><style>{css}</style></head><body></body></html>"));
+            let json = format!(
+                r#"{{"documentElement":1,"body":2,"html":{html},"els":[{{"t":"HTML","c":[2]}},{{"t":"BODY","c":[{}]}},{{"t":"P"}}{}]}}"#,
+                ids.join(","),
+                r#",{"t":"I"}"#.repeat(SIBLINGS as usize)
+            );
+            let walk = move || {
+                let d = SnapshotDom::from_json(&json).expect("snapshot json");
+                crate::browser::driver::scoped_html_pattern_findings(&d).iter().filter(|f| f.type_ == "repeating-stripes-gradient").count()
+            };
+            std::thread::Builder::new().stack_size(STACK).spawn(walk).expect("spawn").join().expect("walk finished")
+        };
+        // What is not too deep and not too long is still asked.
+        for selector in [deep(":is(", 64), row(128)] {
+            assert_eq!(scan(stripes(&selector)), 1, "{}", &selector[..20]);
+        }
+        for selector in [deep(":is(", 50_000), deep(":\\69s(", 50_000), deep(":not(", 50_000), row(5_000), row(100_000)] {
+            assert_eq!(scan(stripes(&selector)), 0, "{}", &selector[..20]);
+            assert_eq!(scan(stripes(&selector) + &stripes("p")), 1, "the next rule counts: {}", &selector[..20]);
+        }
+        println!("{WALKED}");
+    }
+
+    /// impeccable#158: what a hidden box asks of the page is read once: the triggers of the tab panels, and how much text there is.
+    #[test]
+    fn many_hidden_boxes_are_measured_in_time() {
+        const BOXES: usize = 4_000;
+        let measure = |attrs: &dyn Fn(usize) -> String, style: &str, rect: &str, more: String| {
+            let mut els = vec![String::new(), String::new()];
+            let mut add = |el: String| els.push(el);
+            (0..BOXES).for_each(|i| add(format!(r#"{{"t":"DIV","a":[{}],"s":{style},"r":{rect},"c":["some text"]}}"#, attrs(i))));
+            (0..BOXES).for_each(|i| add(format!(r#"{{"t":"A","a":[["id","t{i}"],["aria-controls","p{i} q{i}"],["aria-selected","{}"]],"s":[0,3,5]}}"#, i % 2 == 0)));
+            add(format!(r#"{{"t":"P","s":[0,3,5],"c":["{more}"]}}"#));
+            let ids: Vec<String> = (3..=els.len()).map(|id| id.to_string()).collect();
+            els[0] = r#"{"t":"HTML","c":[2]}"#.to_string();
+            // Without an opacity of its own the body counts as hidden, and all that is in it.
+            els[1] = format!(r#"{{"t":"BODY","s":[0,3,5],"c":[{}]}}"#, ids.join(","));
+            let json = format!(
+                r#"{{"innerWidth":100,"innerHeight":100,"styleProps":["opacity","position","visibility"],"strings":["1","0","fixed","static","hidden","visible"],"documentElement":1,"body":2,"els":[{}]}}"#,
+                els.join(",")
+            );
+            let d = SnapshotDom::from_json(&json).expect("snapshot json");
+            let start = std::time::Instant::now();
+            let measured = crate::browser::page_checks::measure_hidden_text_dom(&d);
+            assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+            measured.hidden_chars
+        };
+        // Each second panel is the one its tab marks open, by the id of either: its text should be seen. The other half is closed.
+        let half = (BOXES / 2 * "some text".len()) as f64;
+        assert_eq!(measure(&|i| format!(r#"["role","tabpanel"],["id"," p{i}"]"#), "[1,3,5]", "[0,0,10,10]", String::new()), half);
+        assert_eq!(measure(&|i| format!(r#"["role","tabpanel"],["aria-labelledby","x t{i}"]"#), "[1,3,5]", "[0,0,10,10]", String::new()), half);
+        // A hidden layer over the whole page waits to open, unless it holds half of the text.
+        assert_eq!(measure(&|_| String::new(), "[0,2,4]", "[0,0,100,100]", "x".repeat(400_000)), 0.0);
+        assert_eq!(measure(&|_| String::new(), "[0,2,4]", "[0,0,50,100]", "x".repeat(400_000)), 2.0 * half);
+    }
 }

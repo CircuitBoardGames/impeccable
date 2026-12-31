@@ -216,3 +216,202 @@ fn a_long_list_with_many_declarations_is_read() {
     let long = |elements: usize| scan(&format!("*{{--a:{}}} a{LOW}", "x".repeat(200_000)), &format!("{link}{}", "<i></i>".repeat(elements)));
     assert_eq!((long(3_000), long(50)), ((2, vec![1, 0]), (2, vec![])));
 }
+
+/// The findings of a page that took minutes, or the memory of the machine: some loop went over all of it again for each selector,
+/// declaration, element or text (impeccable#165, impeccable#171). What it has to find is counted, so none is lost for the time.
+fn in_time(css: &str, body: &str) -> Vec<impeccable_core::findings::Finding> {
+    let (found, took) = timed(css, body);
+    // A debug build on a slow machine takes up to a minute for one of these; the loops that this is about took more than two.
+    assert!(took.as_secs() < 120, "{took:?}");
+    found
+}
+
+/// The same for a loop that takes less than those minutes: a page as large that has no need of the loop is timed first, and the
+/// page itself may take 2.5 times as long and a second. So a slow machine is slow for both.
+fn in_time_beside(plain: (&str, &str), page: (&str, &str)) -> Vec<impeccable_core::findings::Finding> {
+    let (_, plain) = timed(plain.0, plain.1);
+    let (found, took) = timed(page.0, page.1);
+    assert!(took < plain.mul_f64(2.5) + std::time::Duration::from_secs(1), "{took:?}, and {plain:?} without the loop");
+    found
+}
+
+fn timed(css: &str, body: &str) -> (Vec<impeccable_core::findings::Finding>, std::time::Duration) {
+    let html = format!("<!doctype html><html><head><style>{css}</style></head><body>{body}</body></html>");
+    let start = std::time::Instant::now();
+    let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &DetectHtmlOptions::default());
+    let took = start.elapsed();
+    eprintln!("{took:?} for {} KB", html.len() / 1024);
+    (found, took)
+}
+
+fn many(n: usize, one: impl Fn(usize) -> String) -> String {
+    (0..n).map(one).collect()
+}
+
+fn dot(list: String) -> String {
+    format!("@keyframes pulse{{50%{{opacity:.5}}}} {}{{width:8px;height:8px;border-radius:50%;animation:pulse 1s infinite}}", list.trim_end_matches(','))
+}
+
+#[test]
+fn many_selectors_of_a_pulsing_dot_end_with_the_same_class() {
+    let same = dot(many(1_000, |i| format!(".b{i} .a,")));
+    for landmarks in ["<nav></nav>", ""] {
+        let found = in_time(&same, &format!("{}{}", landmarks.repeat(3_000), "<p class=\"a\"></p>".repeat(3_000)));
+        assert_eq!(times("pulsing-dot", &found), 1_000);
+    }
+}
+
+#[test]
+fn each_selector_of_a_pulsing_dot_is_looked_up_in_the_landmarks() {
+    let body = "<header><i class=\"a7 a3\"></i></header><i class=\"a5\"></i>";
+    let found = in_time(&dot(many(30_000, |i| format!(".a{i},"))), body);
+    assert_eq!(times("pulsing-dot", &found), 30_000);
+    let in_header: Vec<_> = found.iter().filter(|finding| finding.snippet.ends_with(" in header/nav")).map(|finding| &finding.snippet[..3]).collect();
+    assert_eq!(in_header, [".a3", ".a7"]);
+}
+
+fn marquees(names: &[String]) -> String {
+    names.iter().map(|name| format!("@keyframes {name}{{to{{transform:translateX(-99%)}}}}")).collect()
+}
+
+fn all_of(names: &[String]) -> String {
+    format!("{{animation-name:{};animation-iteration-count:infinite}}", names.join(","))
+}
+
+#[test]
+fn many_marquees_are_found_once_each() {
+    let names: Vec<String> = ('a'..='z').chain('A'..='Z').map(String::from).collect();
+    let rules = many(3_500, |i| format!(".r{}{}", i % 2_600, all_of(&names)));
+    assert_eq!(times("marquee", &in_time(&(marquees(&names) + &rules), "")), 2_600 * names.len());
+}
+
+/// A long list of selectors was copied for each of the animations: gigabytes for 400 KB. What is left out is told.
+#[test]
+fn a_long_list_with_many_marquees_is_not_copied_for_each() {
+    let warnings = std::cell::RefCell::new(Vec::new());
+    let warn = |m: &str| warnings.borrow_mut().push(m.to_string());
+    let options = DetectHtmlOptions { warn: Some(&warn), ..Default::default() };
+    let names: Vec<String> = (0..3_000).map(|i| format!("m{i}")).collect();
+    let long = |class: &str| format!("{}.last{}", many(15_000, |i| format!(".{class}{i},")), all_of(&names));
+    let css = format!("{}{} {} .other{}", marquees(&names), long("s"), long("t"), all_of(&names[..2]));
+    let html = format!("<!doctype html><html><head><style>{css}</style></head><body></body></html>");
+    let found = detect_html_source(&html, Path::new("/nonexistent/x.html"), &options);
+    let copied: usize = found.iter().map(|finding| finding.snippet.len()).sum();
+    assert!((5_000_000..15_000_000).contains(&copied), "{copied}");
+    let of = |start: &str| found.iter().filter(|finding| finding.snippet.starts_with(start)).count();
+    assert!(of(".s0") > 50 && of(".t0") == 1 && of(".other") == 2, "each rule has a first one: {} {} {}", of(".s0"), of(".t0"), of(".other"));
+    let warnings = warnings.into_inner();
+    assert!(warnings.len() == 1 && warnings[0].contains("some were skipped"), "{warnings:?}");
+}
+
+#[test]
+fn many_declarations_of_a_rule_find_its_selector() {
+    let clip = "clip-path:path(ccc);";
+    let wash = "background:linear-gradient(#fff,#fff),url(a);";
+    let one_rule = format!("{}.a{{{}{}}}", "/**/".repeat(60_000), clip.repeat(12_000), wash.repeat(2_000));
+    let found = in_time(&one_rule, "");
+    assert_eq!((times("organic-clip-path", &found), times("buried-raster", &found)), (1, 2_000));
+}
+
+#[test]
+fn many_rules_find_their_selectors() {
+    let (clip, wash) = ("clip-path:path(ccc);", "background:linear-gradient(#fff,#fff),url(a);");
+    let found = in_time(&many(5_000, |i| format!(".c{i}{{{clip}{wash}}}/* é */.c{i}::before{{position:absolute;left:0;top:0;bottom:0;width:4px;background:red}}")), "");
+    assert_eq!((times("organic-clip-path", &found), times("buried-raster", &found)), (5_000, 5_000));
+}
+
+#[test]
+fn nested_clips_with_many_elements_in_them() {
+    let layer = "<div role=menu style='position:absolute;top:100%'>x</div>";
+    let body = |layer: &str| format!("{}{}{layer}", "<div class=c>".repeat(480), "<br>".repeat(20_000));
+    let css = ".c{position:absolute;overflow:hidden}";
+    assert_eq!(times("clipped-overflow-container", &in_time(css, &body(""))), 0);
+    assert_eq!(times("clipped-overflow-container", &in_time(css, &body(layer))), 1, "the nearest one");
+}
+
+#[test]
+fn many_small_texts_in_one_box() {
+    let found = in_time(".t{font-size:10px}", &format!("<div class=t>{}</div>", "<span>some small text of a table</span> ".repeat(5_000)));
+    assert_eq!(times("tiny-text", &found), 5_000);
+}
+
+#[test]
+fn many_children_of_one_flex_box() {
+    let stripe = "<span style='width:4px;background:#e11d48'></span>";
+    let body = format!("<div class=f>{stripe}{}</div>", "<span></span>".repeat(40_000));
+    assert_eq!(times("side-tab", &in_time(".f{display:flex;border-radius:12px}", &body)), 1);
+}
+
+#[test]
+fn many_fields_with_a_pale_placeholder() {
+    let css = "input{background-color:#fff}input::placeholder{color:#ddd}";
+    let severe = |body: String| {
+        let found = in_time_beside(("input{background-color:#fff}input::placeholder{color:#222}", &body), (css, &body));
+        let low = found.iter().filter(|finding| finding.antipattern == "low-contrast");
+        low.map(|finding| (finding.severity.clone(), 1 + split_more_count(&finding.snippet).1)).collect::<Vec<_>>()
+    };
+    let unnamed = severe(many(8_000, |i| format!("<input id=i{i} placeholder=Name>")));
+    let named = severe(many(4_000, |i| format!("<label for=i{i}>Name</label><b><input id=i{i} placeholder=Name></b>")));
+    assert_eq!((unnamed.iter().map(|(_, n)| n).sum::<usize>(), named.iter().map(|(_, n)| n).sum::<usize>()), (8_000, 4_000));
+    assert!(unnamed.iter().all(|(severity, _)| severity != "advisory") && named.iter().all(|(severity, _)| severity == "advisory"), "{unnamed:?} {named:?}");
+}
+
+#[test]
+fn many_cards_in_one_card() {
+    let card = "<div class='shadow-lg rounded-lg bg-white border'>";
+    let body = |dialog: &str, outer: &str| format!("<div {dialog}>{}{outer}{}", "<div>".repeat(450), format!("{card}text of an inner card</div>").repeat(5_000));
+    let found = |dialog: &str| times("nested-cards", &in_time_beside(("", &body(dialog, "<div>")), ("", &body(dialog, card))));
+    assert_eq!((found(""), found("role=dialog")), (5_000, 0));
+}
+
+#[test]
+fn many_controls_in_nested_drawings() {
+    // One of them is beside the drawings. Only a card with a caption is asked for its drawings.
+    let card = "<div class='shadow-lg rounded-lg bg-white border'>";
+    let control = "<g role=button></g>";
+    let page = |tag: &str| format!("{card}{card}<figure>{}{}{}{control}<{tag}>caption of it</{tag}></figure>", "<svg>".repeat(450), control.repeat(20_000), "</svg>".repeat(450));
+    assert_eq!(times("nested-cards", &in_time_beside(("", &page("p")), ("", &page("figcaption")))), 1);
+}
+
+#[test]
+fn many_rules_for_the_same_rows() {
+    // A stripe that does not paint is left out before its rows are looked up.
+    let (plain, stripe, rows) = (".row{border-left:3px solid transparent}".repeat(1_500), ".row{border-left:3px solid #d0342c}".repeat(1_500), "<div class=row>text</div>".repeat(1_500));
+    let found = in_time_beside((&plain, &rows), (&stripe, &rows));
+    assert_eq!(found.iter().filter(|finding| finding.snippet.contains("stripe on a row or cell")).count(), 1_500);
+}
+
+/// Each gradient asks for the selector of its rule: from one reading of the CSS (impeccable#165).
+#[test]
+fn many_gradients_of_a_legend_find_their_selectors() {
+    let css = |gradient: &str| many(5_000, |i| format!(".legend.k{i}{{background:{gradient}(45deg,#c00 0 2px,#fff 2px 4px)}}"));
+    let found = in_time_beside((&css("linear-gradient"), ""), (&css("repeating-linear-gradient"), ""));
+    assert_eq!(times("repeating-stripes-gradient", &found), 0, "the swatches of a legend are data");
+}
+
+/// What is known of the rows of a selector is kept by its name as it is written, with its state.
+#[test]
+fn each_rule_for_a_row_in_a_state_is_found() {
+    let css = "tr:hover{border-left:3px solid #d0342c}tr:hover{border-left:4px solid #2563eb}th:hover{border-left:3px solid red}th:hover{border-left:4px solid red}";
+    let (found, _) = timed(css, "<table><tr><td>text</td></tr></table>");
+    let stripes: Vec<&str> = found.iter().map(|finding| finding.snippet.as_str()).filter(|snippet| snippet.contains("stripe on a row or cell")).collect();
+    assert!(stripes.len() == 2 && stripes[0].contains("3px") && stripes[1].contains("4px"), "the page has no th: {stripes:?}");
+}
+
+#[test]
+fn many_texts_over_a_long_gradient_and_many_fills() {
+    let stops: Vec<String> = (0..4_000).map(|i| format!("#{:06x}", 0x101010 + i)).collect();
+    let css = format!("body{{background:linear-gradient({})}}div{{background:rgba(0,0,0,.01)}}b{{color:#222}}", stops.join(","));
+    let found = in_time(&css, &format!("{}{}", "<div>".repeat(480), "<b>some text that is long enough</b>".repeat(2_000)));
+    assert_eq!(times("low-contrast", &found), 2_000);
+}
+
+#[test]
+fn many_sizes_of_text_over_many_fills() {
+    // The dark strip is as high as a text of 15px: the larger ones are on the page, which the fills leave light.
+    let css = "body{background:linear-gradient(#111,#121212) no-repeat 0 100% / 100% 15px}div{background:rgba(0,0,0,.001)}b{color:#222}";
+    let page = format!("{}{}", "<div>".repeat(480), many(5_000, |i| format!("<b style='font-size:{}px'>some text that is long enough</b>", 13.0 + i as f64 * 0.001)));
+    // Its time says nothing: the old code read this page as fast. What it holds is the count, which is less if sizes share an answer.
+    let (found, _) = timed(css, &page);
+    assert_eq!(times("low-contrast", &found), 2_001);
+}

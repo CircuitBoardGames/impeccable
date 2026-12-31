@@ -46,6 +46,9 @@ impl ContextNode for DomNode<'_> {
     fn children(&self) -> Vec<Self> {
         self.dom.children(self.el).into_iter().map(|el| DomNode { dom: self.dom, el }).collect()
     }
+    fn beside(&self) -> [Option<Self>; 2] {
+        [self.dom.previous_element_sibling(self.el), self.dom.next_element_sibling(self.el)].map(|el| el.map(|el| DomNode { dom: self.dom, el }))
+    }
     fn text(&self) -> String {
         self.dom.text_content(self.el)
     }

@@ -121,21 +121,31 @@ fn fetch_binary(url: &str, expected: &str, download: &dyn Fn(&str) -> Result<Vec
 /// dir copy preserve modes themselves, but any channel that loses them (a
 /// zip with no unix modes, a mode-dropping copier) would otherwise turn every
 /// hook and Setup call into "Permission denied". No-op off unix and for
-/// missing paths.
+/// missing paths. No link in the skill dir is followed: a checkout can hold
+/// `scripts/impeccable -> ~/.ssh/id_rsa` (impeccable#192). The dir itself can
+/// be one, into the source checkout of `link`.
 pub fn ensure_executable_scripts(skill_dir: &str) {
-    let launcher = jsp::join(&[skill_dir, "scripts", "impeccable"]);
-    if util::exists(&launcher) {
+    let scripts = jsp::join(&[skill_dir, "scripts"]);
+    if !util::is_real_dir(&scripts) {
+        return;
+    }
+    let launcher = jsp::join(&[&scripts, "impeccable"]);
+    if util::exists(&launcher) && !util::is_symlink(&launcher) {
         let _ = util::set_executable(&launcher);
     }
-    let bin_root = jsp::join(&[skill_dir, "scripts", "bin"]);
+    let bin_root = jsp::join(&[&scripts, "bin"]);
+    if !util::is_real_dir(&bin_root) {
+        return;
+    }
     for tag in util::read_dir_names(&bin_root).unwrap_or_default() {
         let dir = jsp::join(&[&bin_root, &tag]);
-        if !util::is_dir(&dir) {
+        if !util::is_real_dir(&dir) {
             continue;
         }
         for name in util::read_dir_names(&dir).unwrap_or_default() {
-            if name.starts_with("impeccable") {
-                let _ = util::set_executable(&jsp::join(&[&dir, &name]));
+            let file = jsp::join(&[&dir, &name]);
+            if name.starts_with("impeccable") && !util::is_symlink(&file) {
+                let _ = util::set_executable(&file);
             }
         }
     }

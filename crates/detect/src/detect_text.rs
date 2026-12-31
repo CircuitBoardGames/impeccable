@@ -1413,30 +1413,23 @@ pub fn scan_inset_stripe_css(
 
 /// JS `value.split(/,(?![^(]*\))/)`: split on commas not inside parens.
 fn split_layers(value: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = value.chars().collect();
-    for (i, ch) in chars.iter().enumerate() {
-        if *ch == ',' {
-            // Lookahead `(?![^(]*\))`: no `)` before the next `(`.
-            let mut inside = false;
-            for c in &chars[i + 1..] {
-                if *c == '(' {
-                    break;
-                }
-                if *c == ')' {
-                    inside = true;
-                    break;
-                }
-            }
-            if !inside {
-                out.push(std::mem::take(&mut current));
-                continue;
-            }
+    // Lookahead `(?![^(]*\))`: no `)` before the next `(`. Read from the end, as each comma asks for it (impeccable#171).
+    let (mut commas, mut inside) = (Vec::new(), false);
+    for (i, b) in value.bytes().enumerate().rev() {
+        match b {
+            b')' => inside = true,
+            b'(' => inside = false,
+            b',' if !inside => commas.push(i),
+            _ => {}
         }
-        current.push(*ch);
     }
-    out.push(current);
+    let mut out = Vec::new();
+    let mut start = 0;
+    for comma in commas.into_iter().rev() {
+        out.push(value[start..comma].to_string());
+        start = comma + 1;
+    }
+    out.push(value[start..].to_string());
     out
 }
 
@@ -2814,10 +2807,52 @@ export const C = () => <div style={{ borderLeft: '1px solid #ddd' }} />;\n";
         let typography = "blockquote { border-left: 4px solid #ddd; }\npre .diff-add { box-shadow: inset 3px 0 0 #2a2; }\n.pullquote { border-left: 3px solid #ddd; border-radius: 8px; }\n";
         assert_eq!(side_tabs(typography, "/x/t.css"), vec!["border-left: 3px solid #ddd".to_string()]);
         // Not side bars: a frame (a hairline of another colour on one side of
-        // it too), a transparent edge, a table's grid line, a caret.
+        // it too, also where one rule draws the frame and another rounds it),
+        // a transparent edge, a table's grid line, a caret.
         let not = ".frame { border: 2px solid #ddd; }\n.t { border-left: 3px solid transparent; }\ntd + td { border-left: 2px solid #ddd; background: #fff; }\n\
 .caret { width: 0; height: 0; border-top: 6px solid transparent; border-bottom: 6px solid transparent; border-left: 6px solid #333; }\n\
-.x { border: 1px solid #ddd; border-radius: 6px; border-left: 1px solid #06c; }\n.btn { border: 1px solid #ccc; border-radius: 6px; }\n.g .btn + .btn { border-left: 1px solid #999; }\n";
+.x { border: 1px solid #ddd; border-radius: 6px; border-left: 1px solid #06c; }\n.btn { border: 1px solid #ccc; border-radius: 6px; }\n.g .btn + .btn { border-left: 1px solid #999; }\n\
+.k { border: 1px solid #ccc; }\n.k { border-radius: 6px; }\n.g .k + .k { border-left: 1px solid #999; }\n";
         assert_eq!(side_tabs(not, "/x/not.css"), Vec::<String>::new());
+    }
+    /// impeccable#171: each of the sheets below took the square of its length, or the square of its rules.
+    fn side_tabs(css: String) -> usize {
+        let start = std::time::Instant::now();
+        let found = detect_text(&css, "/x/a.css", &TextOptions::default());
+        eprintln!("{:?} for {} KB", start.elapsed(), css.len() / 1024);
+        assert!(start.elapsed().as_secs() < 30, "{:?} for {}", start.elapsed(), &css[..40]);
+        found.iter().filter(|f| f.antipattern == "side-tab").count()
+    }
+
+    #[test]
+    fn many_rules_with_a_radius_are_read_in_time() {
+        let card = |class: &str, radius: &str| format!(".card{class}{{border-radius:{radius};border-left:4px solid red}}\n");
+        assert_eq!(side_tabs(card("", "0").repeat(10_000)), 0);
+        // The last rule that ties to a box decides, so the rounded ones come last and have a class of their own.
+        assert_eq!(side_tabs(format!("{}{}", card("", "0").repeat(10), (card(".own", "12px") + "\n\n\n").repeat(2))), 2, "control: the rounded ones, too far apart to be one finding");
+    }
+
+    #[test]
+    fn many_rules_with_a_class_each_are_read_in_time() {
+        assert_eq!(side_tabs((0..10_000).map(|i| format!(".card.x{i}{{border-radius:0;border-left:4px solid red}}\n")).collect()), 0);
+    }
+
+    #[test]
+    fn a_shadow_of_many_layers_is_read_in_time() {
+        assert_eq!(side_tabs(format!(".a{{box-shadow:inset 4px 0 0 red{}}}", ",".repeat(200_000))), 0);
+        assert_eq!(side_tabs(format!(".a{{border-radius:12px;box-shadow:inset 4px 0 0 red{}}}", ",".repeat(200_000))), 1);
+    }
+
+    #[test]
+    fn layers_end_at_the_commas_that_javascript_sees() {
+        for (value, layers) in [
+            ("a, b", vec!["a", " b"]),
+            ("a rgb(1,2,3), b", vec!["a rgb(1,2,3)", " b"]),
+            ("a(b,(c),d),e", vec!["a(b", "(c),d)", "e"]),
+            ("a,b),c(", vec!["a,b)", "c("]),
+            (",é,", vec!["", "é", ""]),
+        ] {
+            assert_eq!(split_layers(value), layers, "{value}");
+        }
     }
 }

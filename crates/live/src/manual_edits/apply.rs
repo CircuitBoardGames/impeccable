@@ -555,7 +555,8 @@ pub fn collect_manual_apply_files(batch: &Value, extra_files: &[Value], cwd: &st
             continue;
         }
         seen.push(f.clone());
-        if let Some(rel) = normalize_project_file(Some(&f), cwd) {
+        // One file can be named in two ways: from the project on, and by its whole path (impeccable#151).
+        if let Some(rel) = normalize_project_file(Some(&f), cwd).filter(|rel| !out.contains(rel)) {
             out.push(rel);
         }
     }
@@ -1115,39 +1116,44 @@ pub fn snapshot_apply_event_files(batch: &Value, cwd: &str) -> Vec<(String, File
 }
 
 /// JS: rollbackApplySnapshot(batch, rollbackSnapshot, extraFiles, reason, cwd). For a late answer `late` has the edits of its apply:
-/// the user can have written in the files since, and that stays (impeccable#132).
+/// the user can have written in the files since, and that stays (impeccable#132), or is kept (impeccable#151). `of` is its transaction.
 pub fn rollback_apply_snapshot(
     batch: &Value,
     snapshot: &[(String, FileSnapshot)],
     extra_files: &[Value],
     cwd: &str,
-    late: Option<&[Value]>,
+    env: &Env,
+    late: Option<(&[Value], &Value)>,
 ) -> Value {
     let scope = collect_manual_apply_files(batch, extra_files, cwd);
     let mut rolled: Vec<String> = Vec::new();
     let left = |f: &&Value| f.as_str().is_some_and(|s| !s.is_empty()) && normalize_project_file(Some(*f), cwd).is_none();
     let mut failures: Vec<Value> =
         extra_files.iter().filter(left).map(|f| json!({ "file": f, "reason": "outside_project" })).collect();
+    let of_scope = snapshot.iter().filter(|(rel, _)| scope.contains(rel)).map(|(rel, before)| {
+        let mut item = json!({ "file": rel, "exists": before.exists });
+        item.as_object_mut().unwrap().extend(before.content.as_deref().map(super::content_to_keep).into_iter().flatten());
+        item
+    });
+    let without = late.map(|(ops, of)| without_the_edits(&of_scope.collect::<Vec<_>>(), ops, of, cwd, env)).unwrap_or_default();
     for rel in scope {
+        if without.is_left_alone(&rel) {
+            continue;
+        }
         let Some((_, before)) = snapshot.iter().find(|(k, _)| *k == rel) else {
             // Only the answer names it: nobody knows what it was.
             failures.push(json!({ "file": rel, "reason": "no_snapshot" }));
             continue;
         };
         let abs = jsp::resolve(cwd, &[&rel]);
-        let now = late.filter(|_| before.exists).and_then(|_| std::fs::read(&abs).ok());
         let res: Result<(), String> = (|| {
             if before.exists {
                 let content = before.content.as_ref().ok_or(NOT_READ)?;
-                match (late, now) {
-                    (Some(ops), Some(now)) => {
-                        let (text, others) = super::late::without_the_edits(ops, &rel, content, &now);
-                        crate::util::write_back(&abs, &text).map_err(|e| e.to_string())?;
-                        if others {
-                            failures.push(json!({ "file": rel, "reason": "changed_since" }));
-                        }
-                    }
-                    _ => crate::util::write_back(&abs, content).map_err(|e| e.to_string())?,
+                let of_edits = without.texts.iter().find(|(file, ..)| *file == rel);
+                let text = of_edits.map_or(Some(content), |(_, text, _)| text.as_ref());
+                text.map_or(Ok(()), |text| crate::util::write_back(&abs, text)).map_err(|e| e.to_string())?;
+                if of_edits.is_some_and(|(_, _, others)| *others) {
+                    failures.push(json!({ "file": rel, "reason": "changed_since" }));
                 }
             } else if exists(&abs) {
                 std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
@@ -1161,7 +1167,13 @@ pub fn rollback_apply_snapshot(
             }
         }
     }
-    json!({ "rolledBackFiles": rolled, "rollbackFailures": failures })
+    failures.extend(without.not_kept);
+    let mut result = json!({ "rolledBackFiles": rolled, "rollbackFailures": failures });
+    if let Some((place, files)) = without.kept {
+        result["beforeRollbackIn"] = json!(place);
+        result["changedFiles"] = json!(files);
+    }
+    result
 }
 
 /// JS: manualApplyTransactionPath(cwd)
@@ -1210,11 +1222,13 @@ fn set_transaction_aside(cwd: &str, env: &Env) -> Result<String, String> {
 }
 
 /// The transaction, out of the way if that can be, as it may be all that is left of what was not written back. Returns where it
-/// is, or None if there is no transaction with that id.
+/// is, or None if there is no transaction with that id. An apply of another page may have moved it before.
 pub fn keep_manual_apply_transaction(cwd: &str, env: &Env, transaction_id: Option<&str>) -> Option<String> {
-    let there = read_manual_apply_transaction(cwd, env)?;
-    if transaction_id.is_some_and(|id| there.get("id").and_then(Value::as_str) != Some(id)) {
-        return None;
+    let is_it = |there: &Value| transaction_id.is_none_or(|id| there.get("id").and_then(Value::as_str) == Some(id));
+    if !read_manual_apply_transaction(cwd, env).is_some_and(|there| is_it(&there)) {
+        let at = |name: &String| jsp::join(&[&live_dir(cwd, env), "cache", &jsp::basename(name)]);
+        let moved = kept_manual_apply_transactions(cwd, env).into_iter().filter(|name| name != TRANSACTION_FILE);
+        return transaction_id.and_then(|_| moved.into_iter().find(|name| read_json(&at(name)).is_some_and(|there| is_it(&there))));
     }
     Some(set_transaction_aside(cwd, env).unwrap_or_else(|_| TRANSACTION_FILE.to_string()))
 }
@@ -1248,6 +1262,126 @@ fn about_to_change(files: &[Value], cwd: &str) -> AboutToChange {
         }
     }
     found
+}
+
+/// Of what a rollback is about to write over, what is not the old text with edits in it: half of an apply, an edit that the agent wrote
+/// in its own way, or what the user or an apply of another page wrote in the same file since (impeccable#151). A file that was not
+/// there before is that too. `late::without_the_edits` does not say it: what the user wrote on the line of an edit counts as the edit there.
+fn not_of_the_edits(changing: Vec<(String, Vec<u8>)>, files: &[Value], ops: &[Value], cwd: &str) -> Vec<(String, Vec<u8>)> {
+    let before = |rel: &String| {
+        let item = files.iter().find(|item| normalize_project_file(item.get("file"), cwd).as_ref() == Some(rel))?;
+        truthy(item.get("exists")).then(|| super::content_to_restore(item))?
+    };
+    changing.into_iter().filter(|(rel, now)| !before(rel).is_some_and(|before| is_only_edited(ops, rel, &before, now, cwd))).collect()
+}
+
+/// Whether `now` is `before` with some of the edits of that file in its lines, and nothing else. A short text is an edit only on the
+/// line that the edit is said to be on: a `3` that became a `4` somewhere else can be the user's.
+fn is_only_edited(ops: &[Value], file: &str, before: &[u8], now: &[u8], cwd: &str) -> bool {
+    let text = |op: &Value, name: &str| op.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+    // The hint is as the page gave it: Astro names a file by its whole path, or by that from the root of the project on.
+    let is_the_file = |hint: &str| {
+        let of_the_root = || hint.strip_prefix('/').is_some_and(|hint| hint == file.replace('\\', "/"));
+        hint.is_empty() || hint.trim_start_matches("./") == file || of_the_root() || normalize_project_file(Some(&json!(hint)), cwd).as_deref() == Some(file)
+    };
+    let of_file = |op: &&Value| op["sourceHint"]["file"].as_str().is_none_or(is_the_file);
+    let edits: Vec<(String, String, Option<usize>)> =
+        ops.iter().filter(of_file).map(|op| (text(op, "originalText"), text(op, "newText"), super::late::hinted_line(op))).filter(|(from, ..)| !from.is_empty()).collect();
+    let is_edited = |at: usize, old: &[u8], new: &[u8]| {
+        if old == new {
+            return true;
+        }
+        let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new)) else { return false };
+        let mut line = old.to_string();
+        let mut here = edits.iter().filter(|(from, _, hint)| super::late::is_long_enough(from) || *hint == Some(at));
+        here.any(|(from, to, _)| {
+            let alone = old.replacen(from, to, 1);
+            line = line.replacen(from, to, 1);
+            alone == new || line == new
+        })
+    };
+    let lines = |text: &[u8]| text.iter().filter(|b| **b == b'\n').count();
+    lines(before) == lines(now) && before.split(|b| *b == b'\n').zip(now.split(|b| *b == b'\n')).enumerate().all(|(at, (old, new))| is_edited(at, old, new))
+}
+
+/// Files with the edits taken out of them line by line, and not written back whole.
+#[derive(Default)]
+struct Without {
+    /// Each file that is not as it was: its text without the edits, or None if that is what is there, and whether other changes are left in it.
+    texts: Vec<(String, Option<Vec<u8>>, bool)>,
+    /// Where what goes with the edits is kept, and of which files.
+    kept: Option<(String, Vec<String>)>,
+    /// The files whose text cannot be kept. They are not to be written over.
+    not_kept: Vec<Value>,
+}
+
+impl Without {
+    fn is_left_alone(&self, rel: &str) -> bool {
+        self.not_kept.iter().any(|failure| failure["file"] == rel)
+    }
+}
+
+/// `files` without the edits. What the user wrote on the line of an edit goes with the edit, and so does a file that was not there
+/// before: that is kept first (impeccable#151). `of` is the transaction.
+fn without_the_edits(files: &[Value], ops: &[Value], of: &Value, cwd: &str, env: &Env) -> Without {
+    let about = about_to_change(files, cwd);
+    let (mut texts, mut keep) = (Vec::new(), Vec::new());
+    for (rel, now) in about.keep {
+        let item = files.iter().find(|item| normalize_project_file(item.get("file"), cwd).as_ref() == Some(&rel));
+        if let Some(before) = item.filter(|item| truthy(item.get("exists"))).and_then(super::content_to_restore) {
+            let (text, others) = super::late::without_the_edits(ops, &rel, &before, &now);
+            let is_as_now = text == now;
+            let loses_nothing = is_only_edited(ops, &rel, &text, &now, cwd);
+            texts.push((rel.clone(), (!is_as_now).then_some(text), others));
+            if loses_nothing {
+                continue;
+            }
+        }
+        keep.push((rel, now));
+    }
+    let mut not_kept: Vec<Value> = about.unread.iter().map(|(rel, e)| present_text_not_kept(rel, e)).collect();
+    let kept = keep_or_say(&keep, of, cwd, env, &mut not_kept);
+    Without { texts, kept, not_kept }
+}
+
+/// Keeps what is in these files. Where that fails, they are among `not_kept`.
+fn keep_or_say(keep: &[(String, Vec<u8>)], of: &Value, cwd: &str, env: &Env, not_kept: &mut Vec<Value>) -> Option<(String, Vec<String>)> {
+    if keep.is_empty() {
+        return None;
+    }
+    let names = keep.iter().map(|(rel, _)| rel.clone());
+    match keep_before_rollback(keep, of, cwd, env) {
+        Ok(place) => Some((place, names.collect())),
+        Err(e) => {
+            not_kept.extend(names.map(|rel| present_text_not_kept(&rel, &e)));
+            None
+        }
+    }
+}
+
+/// Before `files` are written back whole: keeps what else is in them. Returns where and of which, and those whose text cannot be kept
+/// and why: these are not to be written over.
+#[allow(clippy::type_complexity)]
+pub fn keep_what_is_not_of_the_edits(files: &[Value], ops: &[Value], transaction: &Value, cwd: &str, env: &Env) -> (Option<(String, Vec<String>)>, Vec<Value>) {
+    let about = about_to_change(files, cwd);
+    let mut not_kept: Vec<Value> = about.unread.iter().map(|(rel, e)| present_text_not_kept(rel, e)).collect();
+    let kept = keep_or_say(&not_of_the_edits(about.keep, files, ops, cwd), transaction, cwd, env, &mut not_kept);
+    (kept, not_kept)
+}
+
+fn present_text_not_kept(rel: &str, why: &str) -> Value {
+    json!({ "file": rel, "reason": "present_text_not_kept", "message": why })
+}
+
+/// Where what a rollback wrote over is kept, and of which files.
+pub const KEPT_KEYS: [&str; 2] = ["beforeRollbackIn", "changedFiles"];
+
+/// What the log says of it.
+pub fn kept_line(undone: &Value) -> Option<String> {
+    let place = undone["beforeRollbackIn"].as_str()?;
+    let files = undone["changedFiles"].as_array()?.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+    let files = crate::instructions::one_line(&files);
+    Some(format!("[impeccable] before an apply of copy edits was to be undone, what was in {files} was kept in {place}: it can be more than the edits, half of the apply or a change of yours.\n"))
 }
 
 /// Keeps what is in these files now, in one file beside the transactions that are kept. Returns where.
@@ -1446,21 +1580,37 @@ pub fn report_named(failures: &mut Vec<Value>, named: &[Value], files: &[Value],
 }
 
 /// Takes the edits of a discarded apply out of `files`, those of its transaction as they were before. `all` are all of them: a file
-/// that only the agent named is reported, as nobody knows what it was.
-pub fn take_edits_back(files: &[Value], all: &[Value], named: &[Value], ops: &[Value], cwd: &str) -> (Vec<String>, Vec<Value>) {
+/// that only the agent named is reported, as nobody knows what it was. The last is where what goes with the edits is kept, and of which
+/// files. `of` is the transaction.
+#[allow(clippy::type_complexity)]
+pub fn take_edits_back(
+    files: &[Value],
+    all: &[Value],
+    named: &[Value],
+    ops: &[Value],
+    of: &Value,
+    cwd: &str,
+    env: &Env,
+) -> (Vec<String>, Vec<Value>, Option<(String, Vec<String>)>) {
     let (mut rolled, mut failures) = (Vec::new(), Vec::new());
+    let mut without = without_the_edits(files, ops, of, cwd, env);
     for item in files {
         let rel = normalize_project_file(item.get("file"), cwd);
-        let now = rel.as_ref().and_then(|rel| std::fs::read(jsp::resolve(cwd, &[rel])).ok());
-        let before = truthy(item.get("exists")).then(|| super::content_to_restore(item)).flatten();
-        let (Some(rel), Some(now), Some(before)) = (rel, now, before) else {
-            let (back, left) = restore_files(std::slice::from_ref(item), cwd);
-            rolled.extend(back);
-            failures.extend(left);
+        if rel.as_ref().is_some_and(|rel| without.is_left_alone(rel)) {
+            continue;
+        }
+        let Some(at) = without.texts.iter().position(|(file, ..)| rel.as_ref() == Some(file)) else {
+            let before = truthy(item.get("exists")).then(|| super::content_to_restore(item)).flatten();
+            let is_as_before = |rel: &String| before.is_some() && std::fs::read(jsp::resolve(cwd, &[rel])).ok() == before;
+            if !rel.as_ref().is_some_and(is_as_before) {
+                let (back, left) = restore_files(std::slice::from_ref(item), cwd);
+                rolled.extend(back);
+                failures.extend(left);
+            }
             continue;
         };
-        let (text, others) = super::late::without_the_edits(ops, &rel, &before, &now);
-        if text != now {
+        let (rel, text, others) = without.texts.swap_remove(at);
+        if let Some(text) = text {
             match crate::util::write_back(&jsp::resolve(cwd, &[&rel]), &text) {
                 Ok(()) => rolled.push(rel.clone()),
                 Err(e) => {
@@ -1473,8 +1623,9 @@ pub fn take_edits_back(files: &[Value], all: &[Value], named: &[Value], ops: &[V
             failures.push(json!({ "file": rel, "reason": "changed_since" }));
         }
     }
+    failures.extend(without.not_kept);
     report_named(&mut failures, named, all, cwd);
-    (rolled, failures)
+    (rolled, failures, without.kept)
 }
 
 /// JS: rollbackManualApplyTransaction({ cwd, pageUrl, reason,
@@ -1523,7 +1674,14 @@ pub fn rollback_manual_apply_transaction(
         );
     }
     let files = arr(transaction.get("files"));
-    let AboutToChange { keep, unread: mut not_kept, gone } = if of_before { about_to_change(files, cwd) } else { AboutToChange::default() };
+    let mut about = about_to_change(files, cwd);
+    if !of_before {
+        let of_apply = |entry: &&Value| entry.get("id").is_some_and(|id| entry_ids.contains(id));
+        let ops: Vec<Value> = buffer.entries.iter().filter(of_apply).flat_map(|entry| arr(entry.get("ops")).to_vec()).collect();
+        about.keep = not_of_the_edits(about.keep, files, &ops, cwd);
+        about.gone.clear();
+    }
+    let AboutToChange { keep, unread: mut not_kept, gone } = about;
     let mut before_rollback = None;
     if !keep.is_empty() {
         match keep_before_rollback(&keep, &tid, cwd, env) {
@@ -1533,7 +1691,7 @@ pub fn rollback_manual_apply_transaction(
     }
     let left_alone = |item: &Value| not_kept.iter().any(|(rel, _)| normalize_project_file(item.get("file"), cwd).as_ref() == Some(rel));
     let (rolled, mut failures) = restore_files(&files.iter().filter(|item| !left_alone(item)).cloned().collect::<Vec<_>>(), cwd);
-    failures.extend(not_kept.iter().map(|(rel, e)| json!({ "file": rel, "reason": "present_text_not_kept", "message": e })));
+    failures.extend(not_kept.iter().map(|(rel, e)| present_text_not_kept(rel, e)));
     // It may hold the only copy of what could not be written back.
     let kept = if failures.is_empty() { None } else { keep_manual_apply_transaction(cwd, env, None) };
     if failures.is_empty() {
@@ -1542,7 +1700,10 @@ pub fn rollback_manual_apply_transaction(
     failures.extend(changed_beside_the_project(&transaction, cwd));
     let mut activity = Map::new();
     opt_insert(&mut activity, "keptIn", kept.clone().map(Value::String));
-    opt_insert(&mut activity, "beforeRollbackIn", before_rollback.clone().map(Value::String));
+    if let Some(place) = &before_rollback {
+        activity.insert("beforeRollbackIn".into(), json!(place));
+        activity.insert("changedFiles".into(), json!(keep.iter().map(|(rel, _)| rel).collect::<Vec<_>>()));
+    }
     activity.insert("id".into(), tid.clone());
     activity.insert(
         "pageUrl".into(),
@@ -2084,13 +2245,12 @@ pub fn rollback_timed_out_reply(
         .and_then(|f| f.as_array())
         .cloned()
         .unwrap_or_default();
-    rollback_apply_snapshot(
-        &details.batch,
-        &details.rollback_snapshot,
-        &extra,
-        &details.cwd,
-        Some(&details.ops),
-    )
+    let of = json!(details.transaction);
+    let undone = rollback_apply_snapshot(&details.batch, &details.rollback_snapshot, &extra, &details.cwd, &st.env, Some((&details.ops[..], &of)));
+    if let Some(line) = kept_line(&undone) {
+        st.log_err(&line);
+    }
+    undone
 }
 
 /// JS: cancelPendingEvents(pageUrl, reason), for a discard: the reason is `DISCARDED` for an event of an apply that it undid. There
@@ -2153,8 +2313,12 @@ pub fn cancel_pending_events(
             &deferred.rollback_snapshot,
             &[],
             &deferred.cwd,
-            Some(&deferred.ops),
+            &env,
+            Some((&deferred.ops[..], &json!(deferred.transaction))),
         );
+        if let Some(line) = kept_line(&rollback) {
+            st.log_err(&line);
+        }
         tombstone(
             st,
             &eid,
@@ -2167,13 +2331,18 @@ pub fn cancel_pending_events(
             },
         );
         remove_manual_apply_evidence(deferred.event.get("evidencePath"), &deferred.cwd, &env);
-        let rec = json!({
+        let mut rec = json!({
             "id": eid,
             "pageUrl": deferred.page_url,
             "entryCount": entries_of(&deferred.batch).len(),
             "rolledBackFiles": rollback.get("rolledBackFiles").cloned().unwrap_or(json!([])),
             "rollbackFailures": rollback.get("rollbackFailures").cloned().unwrap_or(json!([])),
         });
+        for key in KEPT_KEYS {
+            if let Some(value) = rollback.get(key) {
+                rec[key] = value.clone();
+            }
+        }
         canceled.retain(|(k, _)| *k != eid);
         canceled.push((eid.clone(), rec));
         let over = deferred.transaction.as_ref().is_some_and(|id| st.discarded_applies.contains(id));
@@ -2199,6 +2368,8 @@ pub fn rollback_transaction(
     let (result, activity) = rollback_manual_apply_transaction(&cwd, &env, page_url, reason, of_before);
     if let Some(undone) = result.as_ref().filter(|_| of_before && reason != AT_START) {
         kept_lines(undone).iter().for_each(|line| st.log_err(line));
+    } else if let Some(line) = result.as_ref().filter(|_| !of_before).and_then(kept_line) {
+        st.log_err(&line);
     }
     if let Some(a) = activity {
         if let Some(t) = &transaction {
@@ -2575,7 +2746,7 @@ mod link_tests {
         assert_eq!(result.unwrap()["rolledBackFiles"], json!(files.map(|(file, _)| file)));
         same("transaction");
         put(true);
-        rollback_apply_snapshot(&batch, &snapshot, &[], cwd, None);
+        rollback_apply_snapshot(&batch, &snapshot, &[], cwd, &env, None);
         same("snapshot");
         // One that cannot be read (a folder), or not even be looked for (its name is too long), is there and has no content.
         std::fs::create_dir(app.join("web")).unwrap();
@@ -2592,7 +2763,7 @@ mod link_tests {
         std::fs::write(app.join("web"), "theirs").unwrap();
         let (result, _) = rollback_manual_apply_transaction(cwd, &env, None, "test", false);
         let result = result.unwrap();
-        for (how, result) in [("transaction", &result), ("snapshot", &rollback_apply_snapshot(&batch, &snapshot, &[], cwd, None))] {
+        for (how, result) in [("transaction", &result), ("snapshot", &rollback_apply_snapshot(&batch, &snapshot, &[], cwd, &env, None))] {
             let failed: Vec<&Value> = arr(result.get("rollbackFailures")).iter().map(|f| &f["file"]).collect();
             assert_eq!(json!(failed), json!(unread[..2]), "{how}: {result}");
             assert_eq!(result["rollbackFailures"][0]["message"], json!(NOT_READ), "{how}");
@@ -2600,6 +2771,59 @@ mod link_tests {
         }
         assert!(app.join(result["keptIn"].as_str().unwrap()).is_file(), "{result}");
         same("unread");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#151: a discard while the apply runs writes the files of its transaction back whole.
+    #[test]
+    fn a_rollback_keeps_what_the_edits_do_not_explain() {
+        let (tmp, env) = project("explained");
+        let app = tmp.join("app");
+        let cwd = app.to_str().unwrap();
+        let op = json!({ "ref": "p", "tag": "p", "originalText": "One here", "newText": "Eins hier", "sourceHint": { "file": "index.html", "line": 1 } });
+        let entries = vec![json!({ "id": "e1", "pageUrl": "/", "ops": [op] })];
+        crate::manual_edits::buffer::write_buffer(cwd, &env, &crate::manual_edits::buffer::Buffer { entries: entries.clone() }).unwrap();
+        let page = app.join("index.html");
+        for (now, is_kept) in [("Eins hier\nmine\n", false), ("Eins hier\nmine, typed now\n", true)] {
+            std::fs::write(&page, "One here\nmine\n").unwrap();
+            write_manual_apply_transaction(cwd, &env, &json!("/"), &json!({ "entries": entries })).unwrap();
+            std::fs::write(&page, now).unwrap();
+            let result = rollback_manual_apply_transaction(cwd, &env, None, "test", false).0.unwrap();
+            assert_eq!(std::fs::read_to_string(&page).unwrap(), "One here\nmine\n", "{result}");
+            assert_eq!(result["beforeRollbackIn"].is_string(), is_kept, "{result}");
+            assert_eq!(kept_line(&result).is_some_and(|line| line.contains("index.html")), is_kept, "{result}");
+        }
+        let twice = ["index.html", page.to_str().unwrap()].map(|file| json!({ "ops": [{ "sourceHint": { "file": file } }] }));
+        assert_eq!(collect_manual_apply_files(&json!({ "entries": twice }), &[], cwd), ["index.html"]);
+        // A short text is an edit only on its line, and an edit of another file is none.
+        let op = |file: &str, line: usize| [json!({ "originalText": "3", "newText": "4", "sourceHint": { "file": file, "line": line } })];
+        let here = format!("{cwd}/a.html");
+        let beside = format!("{cwd}/blog/a.html");
+        for (file, line, now, is_edit) in [("a.html", 1, "4 a\n3 years", true), ("a.html", 1, "4 a\n4 years", false), ("a.html", 2, "4 a\n3 years", false), ("b.html", 1, "4 a\n3 years", false), (here.as_str(), 1, "4 a\n3 years", true), ("/a.html", 1, "4 a\n3 years", true), (beside.as_str(), 1, "4 a\n3 years", false), ("", 1, "4 a\n3 years", true), ("../a.html", 1, "4 a\n3 years", false)] {
+            assert_eq!(is_only_edited(&op(file, line), "a.html", b"3 a\n3 years", now.as_bytes(), cwd), is_edit, "{file} {line} {now}");
+        }
+        // Line by line: what the user wrote on the line of the edit is kept. A file where only other lines changed is neither written nor kept.
+        let ops = arr(entries[0].get("ops"));
+        for (before, now, after, is_kept) in [
+            (&b"One here\n\xe9\n"[..], &b"One here, and mine\n\xe9\n"[..], &b"One here\n\xe9\n"[..], true),
+            (b"One here\n\xe9\n", b"Eins hier\n\xe9\n", b"One here\n\xe9\n", false),
+            (b"One here\n\xe9\n", b"One here\n\xe9\nmine\n", b"One here\n\xe9\nmine\n", false),
+        ] {
+            let mut file = json!({ "file": "index.html", "exists": true });
+            file.as_object_mut().unwrap().extend(crate::manual_edits::content_to_keep(before));
+            std::fs::write(&page, now).unwrap();
+            let files = [file];
+            let (rolled, _, kept) = take_edits_back(&files, &files, &[], ops, &json!("t1"), cwd, &env);
+            assert_eq!((std::fs::read(&page).unwrap(), rolled.len(), kept.is_some()), (after.to_vec(), usize::from(now != after), is_kept), "{}", String::from_utf8_lossy(now));
+            if let Some((place, _)) = kept {
+                assert!(std::fs::read_to_string(app.join(place)).unwrap().contains("and mine"));
+            }
+        }
+        // The place of a transaction is known also after an apply of another page moved it.
+        let id = write_manual_apply_transaction(cwd, &env, &json!("/"), &json!({ "entries": entries })).unwrap()["id"].as_str().unwrap().to_string();
+        let moved = set_transaction_aside(cwd, &env).unwrap();
+        assert_eq!(keep_manual_apply_transaction(cwd, &env, Some(&id)), Some(moved));
+        assert_eq!(keep_manual_apply_transaction(cwd, &env, Some("another")), None);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
@@ -2625,7 +2849,7 @@ mod link_tests {
         assert!(kept.contains("src/new.html"), "{kept}");
         assert!(!std::path::Path::new(&manual_apply_transaction_path(cwd, &env)).exists());
         // Of the late answer to an apply, too, each file that is not the project's is named.
-        let late = rollback_apply_snapshot(&json!({}), &[], &names[1..3].iter().map(|n| json!(n)).collect::<Vec<_>>(), cwd, Some(&[]));
+        let late = rollback_apply_snapshot(&json!({}), &[], &names[1..3].iter().map(|n| json!(n)).collect::<Vec<_>>(), cwd, &env, Some((&[][..], &json!(null))));
         assert_eq!(late["rollbackFailures"], json!(refused[..2]));
         assert!(!app.join("web/.git").exists());
         assert_eq!(std::fs::read_to_string(app.join("index.html")).unwrap(), "theirs", "control");

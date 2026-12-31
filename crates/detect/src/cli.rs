@@ -1083,6 +1083,7 @@ fn detect_cli(
         io,
         engines,
         cwd: cwd.clone(),
+        tokens: ProjectTokens::new(&home),
         home,
         config: detection_config,
         config_enabled,
@@ -1105,7 +1106,6 @@ fn detect_cli(
         regex_only_exts: BTreeSet::new(),
         dev_server_ports: BTreeSet::new(),
         design_notes: Vec::new(),
-        tokens: ProjectTokens::default(),
         report_unused_ignores,
     };
 
@@ -1131,7 +1131,9 @@ fn detect_cli(
                     // notes say which checks did not run (a hidden window skips
                     // the pixel reads), so they go to stderr there and stdout
                     // stays the JSON.
-                    if ctx.json_mode || ctx.github_mode || ctx.sarif_mode {
+                    // What was not looked at is said in every mode, also
+                    // with `--quiet` (impeccable#158).
+                    if ctx.json_mode || ctx.github_mode || ctx.sarif_mode || is_refusal(&note) {
                         ctx.io.err(&format!("{note}\n"));
                     } else if !ctx.design_notes.contains(&note) {
                         ctx.design_notes.push(note);
@@ -1475,6 +1477,14 @@ fn fatal(io: &mut Io, e: EngineError) -> Exit {
     Exit(1)
 }
 
+/// Whether a note of a page's scan is [`refusal_notice`]. The engine names the page without the credentials of its URL, and an
+/// attached page has a URL that is not known here, so the note is known by the text around that.
+fn is_refusal(note: &str) -> bool {
+    let any = refusal_notice("\0");
+    let (head, tail) = any.trim_end().split_once('\0').unwrap_or_default();
+    note.starts_with(head) && note.ends_with(tail)
+}
+
 fn scan_targets(
     ctx: &mut Ctx,
     paths: &[String],
@@ -1527,7 +1537,10 @@ fn scan_targets(
                     ctx.note_scanned(&url_options);
                     all.extend(ctx.filter_findings_for_config(scan.findings, &url_cfg));
                     for note in scan.notes {
-                        if !ctx.design_notes.contains(&note) {
+                        // What was not looked at is said in every mode, as for a file.
+                        if is_refusal(&note) {
+                            ctx.io.err(&format!("{note}\n"));
+                        } else if !ctx.design_notes.contains(&note) {
                             ctx.design_notes.push(note);
                         }
                     }
@@ -1741,7 +1754,7 @@ fn stderr_is_tty() -> bool {
 #[cfg(test)]
 mod design_note_tests {
     use super::*;
-    use crate::engines::{HtmlEngine, MissingHtmlEngine};
+    use crate::engines::{HtmlEngine, MissingHtmlEngine, UrlEngine, UrlScan};
 
     struct CleanHtml;
     impl HtmlEngine for CleanHtml {
@@ -1788,6 +1801,39 @@ mod design_note_tests {
         assert!(err.contains("purple/violet check is off"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// impeccable#158: what a budget kept from the scan of a page is said in every mode, as for a file. Other notes are for the text.
+    #[test]
+    fn what_a_url_scan_skipped_is_said_in_every_mode() {
+        struct Skipping;
+        impl UrlEngine for Skipping {
+            fn detect_url(&self, _url: &str, _options: &ScanOptions) -> Result<Vec<Finding>, EngineError> {
+                Ok(Vec::new())
+            }
+            fn detect_url_scan(&self, _url: &str, _options: &ScanOptions) -> Result<UrlScan, EngineError> {
+                Ok(UrlScan { findings: Vec::new(), notes: vec!["Hid a tour.".to_string(), refusal_notice("https://x.test/").trim_end().to_string()] })
+            }
+            fn detect_cdp_scan(&self, _: &crate::cdp_endpoint::CdpEndpoint, _: Option<&str>, options: &ScanOptions) -> Result<UrlScan, EngineError> {
+                self.detect_url_scan("", options)
+            }
+        }
+        let said = |mode: Option<&str>, target: &[&str]| {
+            let (mut io, captured) = Io::captured_reader(Box::new(std::io::empty()), std::env::temp_dir(), std::collections::HashMap::new());
+            let args: Vec<String> = mode.iter().chain(target).map(|arg| arg.to_string()).collect();
+            run_detect(&args, &mut io, &Engines { html: &CleanHtml, url: Some(&Skipping) });
+            let err = String::from_utf8(captured.stderr.borrow().clone()).unwrap();
+            assert_eq!(err.matches("some were skipped").count(), 1, "{mode:?} {target:?} {err}");
+            err
+        };
+        for mode in [None, Some("--json"), Some("--github"), Some("--sarif"), Some("--quiet")] {
+            let err = said(mode, &["https://user:word@x.test/"]);
+            assert!(err.contains(" in https://x.test/ are") && !err.contains("user:word"), "{mode:?} {err}");
+            assert_eq!(err.contains("Hid a tour."), mode.is_none(), "{mode:?} {err}");
+            // The page of a running app: its other notes go to stderr too, but not with `--quiet`.
+            let err = said(mode, &["--cdp", "9222"]);
+            assert_eq!(err.contains("Hid a tour."), mode != Some("--quiet"), "{mode:?} {err}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1831,6 +1877,26 @@ mod nearest_config_tests {
             serde_json::from_str(&stdout).expect("valid JSON findings")
         };
         (code, parsed)
+    }
+
+    /// impeccable#171: the search for a file's tokens stops at the home of the user who runs the command.
+    #[test]
+    fn the_sheets_of_the_home_give_a_file_no_tokens() {
+        let home = std::env::temp_dir().join(format!("impeccable-cli-home-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let notes = home.join("notes");
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(home.join("other.css"), ":root { --mark: transparent; }\n").unwrap();
+        std::fs::write(notes.join("a.vue"), "<style>\ntd.is-bad { box-shadow: inset 3px 0 0 var(--mark); }\n</style>\n").unwrap();
+        let stripes = |home: &std::path::Path| {
+            let (_, found) = run_detect_json(&notes, home, &["--json", "a.vue"]);
+            found.iter().filter(|f| f["antipattern"] == "side-tab").count()
+        };
+        // A token that no sheet of the project gives paints; a transparent one does not.
+        assert_eq!(stripes(&home), 1);
+        assert_eq!(stripes(&home.join("of-another-user")), 0, "control: then the folder above is the file's project");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

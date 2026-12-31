@@ -7797,3 +7797,9 @@ impeccable#139.
 impeccable#171.
 
 - `comp-spec-usage`: one line more, `REGION IDS: ...`, before `REGION COORDINATES`. It is the text of the refusal.
+
+## Recorded 2026-12-31: a rollback of copy edits keeps the text that it writes over
+
+impeccable#151.
+
+- `live-commit-mock-unreported-file-change`: the mock changes `index.html` and does not report it. The rollback still writes the old text back, and now keeps the changed text in `.impeccable/live/cache/before-rollback.<ID>.json` and names that file. The name is random, so the case puts `<ID>` in its place.

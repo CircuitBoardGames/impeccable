@@ -297,7 +297,12 @@ Two release kinds touch the runtime, in this order:
    and `impeccable install` download from
    `github.com/pbakaus/impeccable/releases/download/engine-v<X>/` and verify
    each binary against `skill/scripts/engine-checksums.txt`, never the
-   sidecar. After the release, `node scripts/check-engine-release.mjs --record`
+   sidecar. `IMPECCABLE_DOWNLOAD_BASE` names a mirror. The launcher, the shim
+   and `scripts/fetch-engine.mjs` take an `http://` one on purpose
+   (impeccable#192): a binary that does not match its digest is refused, so
+   such a mirror can withhold an engine but not change one. That is not so for
+   `--record` below, which takes the digests from what it downloads: run it
+   without a mirror. The engine's own downloads are HTTPS only. After the release, `node scripts/check-engine-release.mjs --record`
    rewrites that file; commit it with the `ENGINE_VERSION` bump.
 2. **npm platform packages**, then the **skill** and **CLI** releases, which
    `scripts/check-engine-release.mjs` gates on the engine release.

@@ -263,14 +263,14 @@ thread_local! {
     static REFUSALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How often a budget of this thread has refused something. Where a scan makes it grow, values were skipped: see `refusal_notice`.
+/// How often a budget of this thread has refused something. Where a scan makes it grow, values or selectors were skipped: see `refusal_notice`.
 pub fn refusals() -> usize {
     REFUSALS.get()
 }
 
 /// What to tell the user of such a scan.
 pub fn refusal_notice(file_path: &str) -> String {
-    format!("impeccable detect: the values in {file_path} are too long, or expand to too much text, and some were skipped; color and custom-property rules will be incomplete\n")
+    format!("impeccable detect: the values or selectors in {file_path} are too long, nested too deep, or expand to too much text, and some were skipped; color, custom-property, marquee, buried-raster and other CSS rules will be incomplete\n")
 }
 
 impl Budget {
@@ -285,7 +285,8 @@ impl Budget {
     }
 }
 
-fn refuse() -> bool {
+/// Counts one more, and is false.
+pub(crate) fn refuse() -> bool {
     REFUSALS.set(REFUSALS.get() + 1);
     false
 }

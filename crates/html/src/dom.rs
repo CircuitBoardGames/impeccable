@@ -95,6 +95,14 @@ pub struct StaticDocument {
     pub(crate) from_above: RefCell<crate::background::FromAbove>,
     /// What `closest` found, by selector: each element asks for the same few (impeccable#58).
     closest: RefCell<HashMap<String, HashMap<NodeId, Option<NodeId>>>>,
+    // What else many elements ask of the same ones, each time over all of the page or of a part of it (impeccable#171).
+    /// The popover layer that each clipping container traps.
+    pub(crate) trapped: OnceCell<HashMap<NodeId, NodeId>>,
+    /// Whether an element holds more text than a control does.
+    pub(crate) long_texts: RefCell<HashMap<NodeId, bool>>,
+    /// What a box is, by the question.
+    pub(crate) kept: RefCell<HashMap<(NodeId, &'static str), bool>>,
+    pub(crate) labels: crate::field_label::Labels,
 }
 
 impl std::fmt::Debug for StaticDocument {
@@ -435,6 +443,10 @@ impl StaticDocument {
             skipped_styles: 0,
             from_above: RefCell::default(),
             closest: RefCell::default(),
+            trapped: OnceCell::new(),
+            long_texts: RefCell::default(),
+            kept: RefCell::default(),
+            labels: Default::default(),
         }
     }
 
@@ -634,6 +646,9 @@ impl StaticDocument {
 
     pub fn set_style(&mut self, node: NodeId, style: StyleValues) {
         *self.from_above.get_mut() = Default::default();
+        self.trapped = OnceCell::new();
+        self.kept = RefCell::default();
+        self.labels = Default::default();
         self.styles.insert(node, style);
     }
     /// JS `getStyle(el)`: the computed style, or the default style for a
@@ -836,6 +851,17 @@ impl<'a> StaticElement<'a> {
             .next_siblings()
             .find(node_is_plain_tag)
             .map(|n| self.doc.wrap(n))
+    }
+
+    /// The answer to `ask`, which depends on this element alone: each text in a box asks the same of it.
+    pub(crate) fn kept(&self, what: &'static str, ask: impl FnOnce() -> bool) -> bool {
+        let key = (self.id(), what);
+        if let Some(known) = self.doc.kept.borrow().get(&key) {
+            return *known;
+        }
+        let answer = ask();
+        self.doc.kept.borrow_mut().insert(key, answer);
+        answer
     }
 
     /// JS `firstElementChild`: the first `tag`-typed child node, read without

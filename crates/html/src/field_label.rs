@@ -13,7 +13,10 @@ use crate::background::sv;
 use crate::dom::StaticElement;
 use crate::quality::is_visually_hidden;
 use impeccable_core::browser::field_label::TEXT_LABEL_MAX_CHARS;
+use ego_tree::NodeId;
 use impeccable_core::js;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 
 const NOT_LABEL_TEXT_TAGS: &[&str] =
     &["input", "select", "textarea", "button", "option", "script", "style", "template", "noscript"];
@@ -41,11 +44,53 @@ fn shows(el: &StaticElement<'_>) -> bool {
     })
 }
 
-/// Whether `root` holds text of its own, outside any control, that shows.
-fn shows_text(root: &StaticElement<'_>, field: &StaticElement<'_>) -> bool {
+/// What the page has to name its fields with, read once: each field asks for it (impeccable#171).
+#[derive(Default)]
+pub(crate) struct Labels {
+    /// The `<label for="x">` by `for x`, and all elements with an id by `id x`.
+    named: OnceCell<HashMap<String, Vec<NodeId>>>,
+    /// Whether one of these shows text.
+    shown: RefCell<HashMap<String, bool>>,
+    /// The same for a label by itself.
+    shows: RefCell<HashMap<NodeId, bool>>,
+}
+
+/// Whether an element that names a field by `key`, see [`Labels`], shows text.
+fn named_text_shows(field: &StaticElement<'_>, key: String) -> bool {
+    let labels = &field.doc.labels;
+    if let Some(known) = labels.shown.borrow().get(&key) {
+        return *known;
+    }
+    let named = labels.named.get_or_init(|| {
+        let mut named: HashMap<String, Vec<NodeId>> = HashMap::new();
+        for e in field.doc.all_elements() {
+            let of = e.get_attribute("for").filter(|_| e.tag_lower() == "label").map(|of| format!("for {of}"));
+            let id = Some(e.id_attr()).filter(|id| !id.is_empty()).map(|id| format!("id {id}"));
+            for key in of.into_iter().chain(id) {
+                named.entry(key).or_default().push(e.id());
+            }
+        }
+        named
+    });
+    let shown = named.get(&key).into_iter().flatten().filter_map(|id| field.doc.element(*id)).any(|e| shows_text(&e));
+    labels.shown.borrow_mut().insert(key, shown);
+    shown
+}
+
+/// Whether `root` holds text of its own, outside any control, that shows. A field is a control, so it does not matter which one asks.
+fn shows_text(root: &StaticElement<'_>) -> bool {
+    if let Some(known) = root.doc.labels.shows.borrow().get(&root.id()) {
+        return *known;
+    }
+    let shows = reads_text(root);
+    root.doc.labels.shows.borrow_mut().insert(root.id(), shows);
+    shows
+}
+
+fn reads_text(root: &StaticElement<'_>) -> bool {
     let mut stack = vec![*root];
     while let Some(el) = stack.pop() {
-        if el == *field || NOT_LABEL_TEXT_TAGS.contains(&el.tag_lower().as_str()) {
+        if NOT_LABEL_TEXT_TAGS.contains(&el.tag_lower().as_str()) {
             continue;
         }
         if !js::trim(&el.direct_text()).is_empty() && shows(&el) {
@@ -80,7 +125,7 @@ fn label_before(field: &StaticElement<'_>) -> bool {
                 return false;
             }
             let chars = prev.text_content().split_whitespace().collect::<Vec<_>>().join(" ").chars().count();
-            return chars > 0 && chars <= TEXT_LABEL_MAX_CHARS && !holds_control(&prev) && shows_text(&prev, field);
+            return chars > 0 && chars <= TEXT_LABEL_MAX_CHARS && !holds_control(&prev) && shows_text(&prev);
         }
         let Some(parent) = cur.parent_element() else {
             return false;
@@ -95,25 +140,14 @@ fn label_before(field: &StaticElement<'_>) -> bool {
 
 /// Whether a visible label names `field`: a `<label for>`, a `<label>`
 /// around it or right before it, or the text `aria-labelledby` points at.
+/// `field` is an `<input>` or a `<textarea>`.
 pub fn field_has_visible_label(field: &StaticElement<'_>) -> bool {
     let id = field.id_attr();
-    let labelledby: Vec<&str> = field
-        .get_attribute("aria-labelledby")
-        .map(|v| v.split_whitespace().collect())
-        .unwrap_or_default();
-    if !id.is_empty() || !labelledby.is_empty() {
-        for e in field.doc.all_elements() {
-            if e == *field {
-                continue;
-            }
-            let names = !id.is_empty() && e.tag_lower() == "label" && e.get_attribute("for") == Some(id);
-            let pointed = !e.id_attr().is_empty() && labelledby.contains(&e.id_attr());
-            if (names || pointed) && shows_text(&e, field) {
-                return true;
-            }
-        }
+    let mut labelledby = field.get_attribute("aria-labelledby").unwrap_or("").split_whitespace();
+    if (!id.is_empty() && named_text_shows(field, format!("for {id}"))) || labelledby.any(|id| named_text_shows(field, format!("id {id}"))) {
+        return true;
     }
-    if field.closest("label").is_some_and(|l| shows_text(&l, field)) {
+    if field.closest("label").is_some_and(|l| shows_text(&l)) {
         return true;
     }
     label_before(field)

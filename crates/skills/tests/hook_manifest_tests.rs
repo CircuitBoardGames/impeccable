@@ -1610,6 +1610,40 @@ fn an_install_leaves_the_settings_that_run_the_wrapper_alone() {
     }
     assert_eq!(read(&format!("{home}/.claude/settings.json")), settings);
     assert!(!dir.join("project/.claude").exists());
+    // Nor is a dead v3 entry of the project made to run again beside the wrapper.
+    let stale = json!({"hooks": {"PostToolUse": [{"matcher": "Edit|Write", "hooks": [{"type": "command",
+        "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/hook.mjs\"", "timeout": 5}]}]}}).to_string();
+    let local = format!("{project}/.claude/settings.local.json");
+    write(&local, &stale);
+    assert!(repair_stale_hook_manifests(&sys, &project, &[".claude"], Some(&home)).unwrap().written.is_empty());
+    assert_eq!(read(&local), stale);
+    std::fs::remove_dir_all(dir.join("project/.claude")).unwrap();
+    // The same where the hook is wired in settings that the engine does not read, and the user's file says so.
+    std::fs::remove_file(format!("{home}/.claude/settings.json")).unwrap();
+    assert!(!hook_installed_for_provider_at_scope(&sys, &home, ".claude", true));
+    write(&format!("{home}/.impeccable/hook-managed"), "");
+    for skill_root in [&home, &project] {
+        let done = copy_provider_hooks(&sys, &bundle, &project, &[".claude"], false, Some(skill_root), Some(&project)).unwrap();
+        assert!(done.written.is_empty() && done.refused.is_empty(), "{done:?}");
+        assert!(hook_installed_for_provider_at_scope(&sys, skill_root, ".claude", skill_root == &home));
+    }
+    assert!(!dir.join("home/.claude/settings.json").exists() && !dir.join("project/.claude").exists());
+    // Nor does an update make a dead v3 entry run again, in either place.
+    let manifests = [(&home, format!("{home}/.claude/settings.json")), (&project, format!("{project}/.claude/settings.local.json"))];
+    for (root, manifest) in &manifests {
+        write(manifest, &stale);
+        assert!(repair_stale_hook_manifests(&sys, root, &[".claude"], Some(&home)).unwrap().written.is_empty());
+        assert_eq!(read(manifest), stale);
+    }
+    std::fs::rename(format!("{home}/.impeccable/hook-managed"), format!("{home}/off")).unwrap();
+    for (root, manifest) in &manifests {
+        assert_eq!(repair_stale_hook_manifests(&sys, root, &[".claude"], Some(&home)).unwrap().written, [".claude"]);
+        std::fs::remove_file(manifest).unwrap();
+    }
+    std::fs::rename(format!("{home}/off"), format!("{home}/.impeccable/hook-managed")).unwrap();
+    std::fs::remove_file(format!("{home}/.impeccable/hook-managed")).unwrap();
+    let done = copy_provider_hooks(&sys, &bundle, &project, &[".claude"], false, Some(&home), Some(&project)).unwrap();
+    assert_eq!(done.written.len(), 1, "{done:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

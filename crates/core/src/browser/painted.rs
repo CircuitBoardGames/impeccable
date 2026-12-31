@@ -2597,6 +2597,7 @@ pub fn opacity_held_by_scroll_timeline(dom: &dyn Dom, el: ElId, style_text: &str
     }
     const DECL: &str = "animation-timeline";
     let lower = style_text.to_ascii_lowercase();
+    let selectors = std::cell::OnceCell::new();
     let mut from = 0;
     while let Some(found) = lower[from..].find(DECL) {
         let at = from + found;
@@ -2610,7 +2611,7 @@ pub fn opacity_held_by_scroll_timeline(dom: &dyn Dom, el: ElId, style_text: &str
         if !scroll_driven {
             continue;
         }
-        let Some(selector) = crate::checks::css_scan::enclosing_css_selector(style_text, at) else {
+        let Some(selector) = selectors.get_or_init(|| crate::checks::css_scan::EnclosingSelectors::new(style_text)).at(at) else {
             continue;
         };
         if dom.matches(el, &selector) == Ok(true) {

@@ -29,7 +29,10 @@
     .ellipsis-panel .list { padding: 12px 15px; }
     .ellipsis-panel .name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
     .band { background: #f5f5f5; }
-    .band-top { margin: 0; padding: 12px 16px 0; }
+    /* 21px of line height leaves 2.5px under the letters whatever face sets
+       them; the 24px of the page left 4px, which is where the rule ends. Less
+       than 21px is tight leading. */
+    .band-top { margin: 0; padding: 12px 16px 0; line-height: 21px; }
     .band-next { padding: 4px 16px 12px; }
     .band-next.other { background: #e0e7ff; }
     .white-wrap { background: #ffffff; }
