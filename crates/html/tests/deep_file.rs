@@ -392,7 +392,8 @@ fn many_texts_over_a_long_gradient_and_many_fills() {
 fn many_sizes_of_text_over_many_fills() {
     // The dark strip is as high as a text of 15px: the larger ones are on the page, which the fills leave light.
     let css = "body{background:linear-gradient(#111,#121212) no-repeat 0 100% / 100% 15px}div{background:rgba(0,0,0,.001)}b{color:#222}";
-    let page = |step: f64| format!("{}{}", "<div>".repeat(480), many(5_000, |i| format!("<b style='font-size:{}px'>some text that is long enough</b>", 13.0 + i as f64 * step)));
-    let found = in_time_beside((css, &page(0.0)), (css, &page(0.001)));
+    let page = format!("{}{}", "<div>".repeat(480), many(5_000, |i| format!("<b style='font-size:{}px'>some text that is long enough</b>", 13.0 + i as f64 * 0.001)));
+    // Its time says nothing: the old code read this page as fast. What it holds is the count, which is less if sizes share an answer.
+    let (found, _) = timed(css, &page);
     assert_eq!(times("low-contrast", &found), 2_001);
 }
