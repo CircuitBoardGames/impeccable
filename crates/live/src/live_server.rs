@@ -2804,7 +2804,7 @@ fn handle_manual_edit_commit(
             result["rollbackFailures"] = json!(left);
         }
         // `changed_since`: some of the edits can be left in the file.
-        let not_restored = |f: &Value| f["reason"] == "restore_failed" || f["reason"] == "changed_since";
+        let not_restored = |f: &Value| ["restore_failed", "changed_since", "present_text_not_kept"].iter().any(|reason| f["reason"] == *reason);
         if result["rollbackFailures"].as_array().is_some_and(|f| f.iter().any(not_restored)) && !keep {
             // It has the text of a file that the rollback could not write.
             if let Some(kept) = manual_apply::keep_manual_apply_transaction(cwd, env, id) {
@@ -2827,6 +2827,9 @@ fn handle_manual_edit_commit(
         .map(|s| json!(s))
         .unwrap_or(Value::Null);
     let mut st = lock(shared);
+    if let Some(line) = manual_apply::kept_line(&result) {
+        st.log_err(&line);
+    }
     // The queue, the deferreds, or the transaction on disk carry the
     // in-flight signal from here on.
     st.end_commit(page_url.as_deref());
@@ -2907,7 +2910,7 @@ fn handle_manual_edit_commit(
         {
             details.insert("rollbackFailures".into(), rf);
         }
-        for key in ["keptIn", "setAside"] {
+        for key in ["keptIn", "setAside", "beforeRollbackIn"] {
             if let Some(file) = result.get(key) {
                 details.insert(key.into(), file.clone());
             }

@@ -1245,6 +1245,43 @@ fn about_to_change(files: &[Value], cwd: &str) -> AboutToChange {
     found
 }
 
+/// Of what a rollback is about to write over, what the edits do not explain: half of an apply, or what the user or an apply of another
+/// page wrote in the same file since (impeccable#151). A file that was not there before is that too.
+fn not_of_the_edits(changing: Vec<(String, Vec<u8>)>, files: &[Value], ops: &[Value], cwd: &str) -> Vec<(String, Vec<u8>)> {
+    let before = |rel: &String| {
+        let item = files.iter().find(|item| normalize_project_file(item.get("file"), cwd).as_ref() == Some(rel))?;
+        truthy(item.get("exists")).then(|| super::content_to_restore(item))?
+    };
+    changing.into_iter().filter(|(rel, now)| before(rel).is_none_or(|before| super::late::without_the_edits(ops, rel, &before, now).1)).collect()
+}
+
+/// Before `files` are written back whole: keeps what else is in them. Returns where and of which, and those whose text cannot be kept
+/// and why: these are not to be written over.
+#[allow(clippy::type_complexity)]
+pub fn keep_what_is_not_of_the_edits(files: &[Value], ops: &[Value], transaction: &Value, cwd: &str, env: &Env) -> (Option<(String, Vec<String>)>, Vec<Value>) {
+    let keep = not_of_the_edits(about_to_change(files, cwd).keep, files, ops, cwd);
+    if keep.is_empty() {
+        return (None, Vec::new());
+    }
+    let names = keep.iter().map(|(rel, _)| rel.clone());
+    match keep_before_rollback(&keep, transaction, cwd, env) {
+        Ok(place) => (Some((place, names.collect())), Vec::new()),
+        Err(e) => (None, names.map(|rel| present_text_not_kept(&rel, &e)).collect()),
+    }
+}
+
+fn present_text_not_kept(rel: &str, why: &str) -> Value {
+    json!({ "file": rel, "reason": "present_text_not_kept", "message": why })
+}
+
+/// What the log says of it.
+pub fn kept_line(undone: &Value) -> Option<String> {
+    let place = undone["beforeRollbackIn"].as_str()?;
+    let files = undone["changedFiles"].as_array()?.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+    let files = crate::instructions::one_line(&files);
+    Some(format!("[impeccable] an apply of copy edits was undone. What was in {files} until then was more than its edits, half of the apply or a change of yours, and is kept in {place}.\n"))
+}
+
 /// Keeps what is in these files now, in one file beside the transactions that are kept. Returns where.
 fn keep_before_rollback(changing: &[(String, Vec<u8>)], transaction: &Value, cwd: &str, env: &Env) -> Result<String, String> {
     if !live_folder_is_real("cache", cwd, env) {
@@ -1518,7 +1555,13 @@ pub fn rollback_manual_apply_transaction(
         );
     }
     let files = arr(transaction.get("files"));
-    let AboutToChange { keep, unread: mut not_kept, gone } = if of_before { about_to_change(files, cwd) } else { AboutToChange::default() };
+    let mut about = about_to_change(files, cwd);
+    if !of_before {
+        let of_apply = |entry: &&Value| entry.get("id").is_some_and(|id| entry_ids.contains(id));
+        let ops: Vec<Value> = buffer.entries.iter().filter(of_apply).flat_map(|entry| arr(entry.get("ops")).to_vec()).collect();
+        about = AboutToChange { keep: not_of_the_edits(about.keep, files, &ops, cwd), ..Default::default() };
+    }
+    let AboutToChange { keep, unread: mut not_kept, gone } = about;
     let mut before_rollback = None;
     if !keep.is_empty() {
         match keep_before_rollback(&keep, &tid, cwd, env) {
@@ -1528,7 +1571,7 @@ pub fn rollback_manual_apply_transaction(
     }
     let left_alone = |item: &Value| not_kept.iter().any(|(rel, _)| normalize_project_file(item.get("file"), cwd).as_ref() == Some(rel));
     let (rolled, mut failures) = restore_files(&files.iter().filter(|item| !left_alone(item)).cloned().collect::<Vec<_>>(), cwd);
-    failures.extend(not_kept.iter().map(|(rel, e)| json!({ "file": rel, "reason": "present_text_not_kept", "message": e })));
+    failures.extend(not_kept.iter().map(|(rel, e)| present_text_not_kept(rel, e)));
     // It may hold the only copy of what could not be written back.
     let kept = if failures.is_empty() { None } else { keep_manual_apply_transaction(cwd, env, None) };
     if failures.is_empty() {
@@ -2194,6 +2237,8 @@ pub fn rollback_transaction(
     let (result, activity) = rollback_manual_apply_transaction(&cwd, &env, page_url, reason, of_before);
     if let Some(undone) = result.as_ref().filter(|_| of_before && reason != AT_START) {
         kept_lines(undone).iter().for_each(|line| st.log_err(line));
+    } else if let Some(line) = result.as_ref().filter(|_| !of_before).and_then(kept_line) {
+        st.log_err(&line);
     }
     if let Some(a) = activity {
         if let Some(t) = &transaction {
@@ -2595,6 +2640,28 @@ mod link_tests {
         }
         assert!(app.join(result["keptIn"].as_str().unwrap()).is_file(), "{result}");
         same("unread");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// impeccable#151: a discard while the apply runs writes the files of its transaction back whole.
+    #[test]
+    fn a_rollback_keeps_what_the_edits_do_not_explain() {
+        let (tmp, env) = project("explained");
+        let app = tmp.join("app");
+        let cwd = app.to_str().unwrap();
+        let op = json!({ "ref": "p", "tag": "p", "originalText": "One here", "newText": "Eins hier", "sourceHint": { "file": "index.html", "line": 1 } });
+        let entries = vec![json!({ "id": "e1", "pageUrl": "/", "ops": [op] })];
+        crate::manual_edits::buffer::write_buffer(cwd, &env, &crate::manual_edits::buffer::Buffer { entries: entries.clone() }).unwrap();
+        let page = app.join("index.html");
+        for (now, is_kept) in [("Eins hier\nmine\n", false), ("Eins hier\nmine, typed now\n", true)] {
+            std::fs::write(&page, "One here\nmine\n").unwrap();
+            write_manual_apply_transaction(cwd, &env, &json!("/"), &json!({ "entries": entries })).unwrap();
+            std::fs::write(&page, now).unwrap();
+            let result = rollback_manual_apply_transaction(cwd, &env, None, "test", false).0.unwrap();
+            assert_eq!(std::fs::read_to_string(&page).unwrap(), "One here\nmine\n", "{result}");
+            assert_eq!(result["beforeRollbackIn"].is_string(), is_kept, "{result}");
+            assert_eq!(kept_line(&result).is_some_and(|line| line.contains("index.html")), is_kept, "{result}");
+        }
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
