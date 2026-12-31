@@ -2104,7 +2104,7 @@ mod tests {
         assert!(!matches_query("<H10>Other</H10>", &queries[0], Some("h1")));
         assert!(find_element(&lines(&["<H1>Title</H1>"]), &queries[0], Some("h1"), Dialect::Html).is_some());
         assert!(matches!(
-            resolve_in_project(&queries, cwd, Some("h1"), None),
+            resolve_in_project("ab12cd34", &queries, cwd, Some("h1"), None),
             Resolution::Match(_, ElementMatch { start_line: 0, end_line: Some(0) })
         ));
         assert_eq!(
@@ -2121,7 +2121,7 @@ mod tests {
         assert!(!matches_query("<card>Title</card>", &queries[0], Some("Card")));
         assert!(matches_query("<Card>Title</Card>", &queries[0], Some("Card")));
         assert!(matches!(
-            resolve_in_project(&queries, cwd, Some("Card"), None),
+            resolve_in_project("ab12cd34", &queries, cwd, Some("Card"), None),
             Resolution::NotFound
         ));
         assert!(find_file_with_query(&queries[0], cwd, true, Some("Card")).is_none());
@@ -2132,7 +2132,7 @@ mod tests {
         let project = TagProject::new("index.html", "<h2>First</h2>\n<h2>Second</h2>\n");
         let queries = build_search_queries(None, None, Some("h2"), None);
         assert!(matches!(
-            resolve_in_project(&queries, project.0.to_str().unwrap(), Some("h2"), Some("Second")),
+            resolve_in_project("ab12cd34", &queries, project.0.to_str().unwrap(), Some("h2"), Some("Second")),
             Resolution::Match(_, ElementMatch { start_line: 1, end_line: Some(1) })
         ));
     }
@@ -2141,7 +2141,7 @@ mod tests {
     fn tag_only_project_short_text_keeps_duplicate_headings_ambiguous() {
         let project = TagProject::new("index.html", "<h2>Same</h2>\n<h2>Same</h2>\n");
         let queries = build_search_queries(None, None, Some("h2"), None);
-        match resolve_in_project(&queries, project.0.to_str().unwrap(), Some("h2"), Some("Same")) {
+        match resolve_in_project("ab12cd34", &queries, project.0.to_str().unwrap(), Some("h2"), Some("Same")) {
             Resolution::Ambiguous(_, candidates) => assert_eq!(candidates.len(), 2),
             _ => panic!("duplicate whole text must remain ambiguous"),
         }
@@ -2151,7 +2151,7 @@ mod tests {
     fn tag_only_project_short_text_does_not_select_a_substring() {
         let project = TagProject::new("index.html", "<h2>First heading</h2>\n<h2>Second heading</h2>\n");
         let queries = build_search_queries(None, None, Some("h2"), None);
-        match resolve_in_project(&queries, project.0.to_str().unwrap(), Some("h2"), Some("Second")) {
+        match resolve_in_project("ab12cd34", &queries, project.0.to_str().unwrap(), Some("h2"), Some("Second")) {
             Resolution::Ambiguous(_, candidates) => assert_eq!(candidates.len(), 2),
             _ => panic!("short text must only disambiguate a whole-text match"),
         }

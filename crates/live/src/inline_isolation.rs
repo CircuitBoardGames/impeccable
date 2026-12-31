@@ -329,7 +329,7 @@ mod tests {
         let queries = build_search_queries(None, Some("demo-exit"), Some("a"), None);
         // #1583: Next's `<Link>` renders `a`, on a line it shares with `<nav>`.
         let link = r#"<nav><Link href="/journal" className="demo-exit">Leave demo</Link></nav>"#;
-        let Resolution::Match(found, m) = resolve_in_file(file("app/page.tsx", link), &queries, Some("a"), Some("Leave demo")) else { panic!() };
+        let Resolution::Match(found, m) = resolve_in_file("ab12cd34", file("app/page.tsx", link), &queries, Some("a"), Some("Leave demo")) else { panic!() };
         assert!(found.isolation.is_some());
         assert_eq!(found.lines[m.start_line].trim(), r#"<Link href="/journal" className="demo-exit">Leave demo</Link>"#);
         // An element of the picked tag on the same line wins.
@@ -338,11 +338,11 @@ mod tests {
         assert_eq!(found.lines[m.start_line].trim(), r#"<a className="demo-exit">A</a>"#);
         // Unless only the component carries the picked text, on one line or several.
         let both = r#"<nav><a className="demo-exit">Home</a><Link className="demo-exit">Leave demo</Link></nav>"#;
-        let Resolution::Match(found, m) = resolve_in_file(file("app/page.tsx", both), &queries, Some("a"), Some("Leave demo")) else { panic!() };
+        let Resolution::Match(found, m) = resolve_in_file("ab12cd34", file("app/page.tsx", both), &queries, Some("a"), Some("Leave demo")) else { panic!() };
         assert_eq!(found.lines[m.start_line].trim(), r#"<Link className="demo-exit">Leave demo</Link>"#);
         let lines = ["<nav>", r#"  <a className="demo-exit">Home</a>"#, r#"  <Link className="demo-exit">Leave demo</Link>"#, "</nav>"];
         let split = SourceFile { isolation: None, path: "app/page.tsx".into(), lines: lines.map(String::from).to_vec() };
-        let Resolution::Match(found, m) = resolve_in_file(split, &queries, Some("a"), Some("Leave demo")) else { panic!() };
+        let Resolution::Match(found, m) = resolve_in_file("ab12cd34", split, &queries, Some("a"), Some("Leave demo")) else { panic!() };
         assert_eq!(found.lines[m.start_line], lines[2]);
         // Or in another file.
         let exact = r#"<nav><a href="/x" className="demo-exit">Leave demo</a></nav>"#;

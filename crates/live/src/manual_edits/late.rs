@@ -98,7 +98,8 @@ fn without_the_edits_in(mut cells: usize, ops: &[Value], file: &str, before: &[u
         Some(undo(&edits, gone, &old, &new)).filter(|undone| !undone.is_unclear)
     };
     let lines: Vec<String> = old.iter().map(|line| String::from_utf8_lossy(line).into_owned()).collect();
-    let around: Vec<Vec<(usize, usize)>> = removed.iter().map(|place| elements_around(&lines, *place)).collect();
+    let dialect = crate::wrap_common::Dialect::of(file);
+    let around: Vec<Vec<(usize, usize)>> = removed.iter().map(|place| elements_around(&lines, *place, dialect)).collect();
     // The elements to remove themselves, as far as they are known. A search may take the widest that can be meant; what is said not.
     let targets: Vec<Target> = removals.iter().zip(&around).filter_map(|((edit, _), around)| target(edit, &old, &lines, around)).collect();
     let likely: Vec<(usize, usize)> = targets.iter().map(|target| target.element).collect();
@@ -332,7 +333,7 @@ fn edits(ops: &[Value], file: &str, old: Lines) -> Vec<Edit> {
 }
 
 /// The elements that have the lines of `place`, and their own lines for themselves. The innermost one first.
-fn elements_around(lines: &[String], place: (usize, usize)) -> Vec<(usize, usize)> {
+fn elements_around(lines: &[String], place: (usize, usize), dialect: crate::wrap_common::Dialect) -> Vec<(usize, usize)> {
     use crate::wrap_common::{find_closing_line, opener_tag};
     // Each tag above that is not closed is looked for up to the end.
     let lines = &lines[..lines.len().min(place.1 + 2_000)];
@@ -343,10 +344,10 @@ fn elements_around(lines: &[String], place: (usize, usize)) -> Vec<(usize, usize
     let of = |first: usize| {
         let tag = opener_tag(&lines[first])?;
         lines[first].trim_start().strip_prefix('<')?.strip_prefix(tag.as_str())?;
-        let last = find_closing_line(lines, first).filter(|last| *last >= place.1)?;
+        let last = find_closing_line(lines, first, dialect).filter(|last| *last >= place.1)?;
         // Tag by tag, nothing comes after the one that closes it.
         let tags: Vec<String> = lines[first..=last].join("\n").split_inclusive('>').map(String::from).collect();
-        let end = find_closing_line(&tags, 0)?;
+        let end = find_closing_line(&tags, 0, dialect)?;
         tags[end + 1..].iter().all(|rest| rest.trim().is_empty()).then_some((first, last))
     };
     (above..=place.0).rev().filter_map(of).take(8).collect()

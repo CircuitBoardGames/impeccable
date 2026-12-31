@@ -4544,6 +4544,9 @@ fn admin_on_sees_the_hook_in_a_symlinked_shared_settings_file() {
     assert!(
         !t.exists(".claude/settings.local.json")
             || !t.read(".claude/settings.local.json").contains("hooks")
+    );
+}
+
 #[test]
 fn status_and_on_recognize_enabled_claude_plugin_and_recent_hook_cache() {
     let t = Tmp::new();
