@@ -11174,6 +11174,13 @@ mod tests {
         // The same above the clip, where the room is under the letters.
         d.set_text_rect(link, 48.0, 568.0, 84.0, 33.0);
         assert_eq!(check_element_text_overflow_dom(&d, link).len(), 1, "a descender may reach in");
+        // The lines of the capture are of all text in the link. A larger icon that is laid over it does not say how tall its label is.
+        d.set_style(link, "fontSize", "12px");
+        d.set_text_lines(link, &[(48.0, 600.0, 24.0, 28.8), (48.0, 622.0, 84.0, 14.4)]);
+        d.set_text_rect(link, 48.0, 622.0, 84.0, 14.4);
+        assert_eq!(check_element_text_overflow_dom(&d, link).len(), 1, "the label shows beside the icon");
+        d.set_text_lines(link, &[]);
+        d.set_style(link, "fontSize", "24px");
         d.set_text_rect(link, 48.0, 633.0, 84.0, 25.0);
         // Generated words, not a glyph, may themselves spill: taken as read.
         d.set_pseudo_style(link, "::before", "content", "\"Watch us on Youtube\"");

@@ -361,8 +361,8 @@ fn many_controls_in_nested_drawings() {
 
 #[test]
 fn many_rules_for_the_same_rows() {
-    let found = in_time(&".row{border-left:3px solid #d0342c}".repeat(1_500), &"<div class=row>text</div>".repeat(1_500));
-    assert_eq!(found.iter().filter(|finding| finding.snippet.contains("stripe on a row or cell")).count(), 1_500);
+    let found = in_time(&".row{border-left:3px solid #d0342c}".repeat(2_000), &"<div class=row>text</div>".repeat(2_000));
+    assert_eq!(found.iter().filter(|finding| finding.snippet.contains("stripe on a row or cell")).count(), 2_000);
 }
 
 #[test]
@@ -375,7 +375,8 @@ fn many_texts_over_a_long_gradient_and_many_fills() {
 
 #[test]
 fn many_sizes_of_text_over_many_fills() {
-    let css = "body{background:linear-gradient(#111,#121212) no-repeat 0 100% / 100% 12px}div{background:rgba(0,0,0,.01)}b{color:#222}";
+    // The dark strip is as high as a text of 15px: the larger ones are on the page, which the fills leave light.
+    let css = "body{background:linear-gradient(#111,#121212) no-repeat 0 100% / 100% 15px}div{background:rgba(0,0,0,.001)}b{color:#222}";
     let found = in_time(css, &format!("{}{}", "<div>".repeat(480), many(5_000, |i| format!("<b style='font-size:{}px'>some text that is long enough</b>", 13.0 + i as f64 / 1_000.0))));
-    eprintln!("{}", found.len());
+    assert_eq!(times("low-contrast", &found), 2_001);
 }

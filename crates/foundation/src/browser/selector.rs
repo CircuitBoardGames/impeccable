@@ -39,6 +39,7 @@ use selectors::{Element, OpaqueElement};
 use std::fmt;
 
 use super::snapshot::{Snapshot, NS_XHTML};
+use crate::css::measures::refuse;
 use crate::css::selector_limits::{steps, too_deep, MAX_STEPS};
 
 /// A string atom for the selector types (attribute values, identifiers,
@@ -421,18 +422,19 @@ pub struct Selector {
 
 impl Selector {
     /// Parse a selector list; `Err(())` where Chrome would throw `SyntaxError`, and where a selector is nested too deep or has too many
-    /// steps for a scan (impeccable#158).
+    /// steps for a scan (impeccable#158): that is told to the user, so it is counted.
     // Public API: `Err(())` is JS `SyntaxError`, which carries no detail the callers use.
     #[allow(clippy::result_unit_err)]
     pub fn parse(text: &str) -> Result<Selector, ()> {
         if too_deep(text) {
+            refuse();
             return Err(());
         }
         let mut input = cssparser::ParserInput::new(text);
         let mut p = CssParser::new(&mut input);
         SelectorList::parse(&SelParser, &mut p, ParseRelative::No)
             .ok()
-            .filter(|list| steps(list.slice()) <= MAX_STEPS)
+            .filter(|list| steps(list.slice()) <= MAX_STEPS || refuse())
             .map(|list| Selector { list })
             .ok_or(())
     }

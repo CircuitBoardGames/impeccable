@@ -1317,9 +1317,9 @@ mod tests {
             seed
         };
         let mut some = 0;
-        for _ in 0..20_000 {
-            let len = (next() % 24) as usize;
-            let css: String = (0..len).map(|_| PARTS[(next() % PARTS.len() as u64) as usize]).collect();
+        let random = (0..20_000).map(|_| (0..next() % 24).map(|_| PARTS[(next() % PARTS.len() as u64) as usize]).collect());
+        // Too rare among those: a comment that closes a block and opens one, with more closed behind it than are open.
+        for css in ["@media x{/*}{*/}}.a{", ".a{/*}{*/}}.b{"].map(String::from).into_iter().chain(random) {
             let all = EnclosingSelectors::new(&css);
             for index in 0..css.len() + 2 {
                 let found = all.at(index);
@@ -1334,7 +1334,9 @@ mod tests {
     fn attr_tag_match_starts_matches_the_quadratic_original() {
         // A small alphabet that makes tags, attributes, quotes and `>` collide often.
         // Also `>` inside a value, uppercase, NBSP and multi-byte text (review of 7775305).
-        const PARTS: [&str; 17] = [
+        // A value with a tag in it is behind the start of its own tag.
+        const PARTS: [&str; 18] = [
+            " class=\"x><b\"",
             " id=\"x>\"",
             " ID='X'",
             "\u{a0}",

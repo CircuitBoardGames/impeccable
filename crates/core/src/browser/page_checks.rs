@@ -4420,7 +4420,10 @@ fn draws_inside_latin_band(text: &str) -> bool {
 ///
 /// `None` keeps the content area: the text holds characters that reach past
 /// the Latin band, the font size is unknown, or the rect is taller than one
-/// line and the capture recorded no line rects.
+/// line and the capture recorded no line rects of it.
+///
+/// The recorded lines are those of all text in `el`, a larger icon that is
+/// positioned over it included: only a line within `rect` is one of its own.
 pub(super) fn glyph_ink_band(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<Rect> {
     if !draws_inside_latin_band(&direct_text(dom, el)) {
         return None;
@@ -4429,11 +4432,13 @@ pub(super) fn glyph_ink_band(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<Rec
     if !(font_size.is_finite() && font_size > 0.0) {
         return None;
     }
-    let lines = dom
+    let mut lines = dom
         .text_line_rects(el)
-        .filter(|l| !l.is_empty() && l.iter().all(|r| r.all_finite()));
+        .filter(|l| l.iter().all(|r| r.all_finite()))
+        .unwrap_or_default();
+    lines.retain(|l| l.top >= rect.top - 0.5 && l.bottom <= rect.bottom + 0.5);
     let (first_height, last_height) = match &lines {
-        Some(l) => {
+        l if !l.is_empty() => {
             let first = l.iter().fold(None::<&Rect>, |a, r| match a {
                 Some(a) if a.top <= r.top => Some(a),
                 _ => Some(r),
@@ -4444,8 +4449,8 @@ pub(super) fn glyph_ink_band(dom: &dyn Dom, el: ElId, rect: &Rect) -> Option<Rec
             })?;
             (first.height, last.height)
         }
-        None if rect.height < font_size * 2.0 => (rect.height, rect.height),
-        None => return None,
+        _ if rect.height < font_size * 2.0 => (rect.height, rect.height),
+        _ => return None,
     };
     let top_inset = math_max(0.0, first_height * INK_ASCENT_SHARE_MIN - font_size * INK_ASCENDER_EM);
     let bottom_inset = math_max(

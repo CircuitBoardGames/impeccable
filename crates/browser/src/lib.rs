@@ -54,7 +54,7 @@ use impeccable_core::browser::driver::{collect_browser_findings, serialize_findi
 use impeccable_core::browser::dom::{Dom, ElId};
 use impeccable_core::browser::page_checks::measure_hidden_text_dom;
 use impeccable_core::browser::snapshot::{Facts, SnapshotDom};
-use impeccable_core::checks::measures::{check_content_hidden_at_rest, ContentHiddenInput};
+use impeccable_core::checks::measures::{check_content_hidden_at_rest, refusal_notice, refusals, ContentHiddenInput};
 use impeccable_core::findings::{try_finding, Finding};
 use impeccable_detect::design_system::DesignSystem;
 use impeccable_detect::engines::{EngineError, ScanOptions, SharedBrowser, UrlEngine, UrlScan};
@@ -698,6 +698,11 @@ pub fn detect_url_evidence(
     Ok((findings, evidence))
 }
 
+/// What to say of a rule pass whose budgets refused something since `before`: the file scan says the same.
+fn refused_note(url: &str, before: usize) -> Option<String> {
+    (refusals() > before).then(|| refusal_notice(url).trim_end().to_string())
+}
+
 /// The outcome of [`replay_url_scan`].
 #[derive(Debug)]
 pub struct ReplayOutcome {
@@ -737,7 +742,9 @@ pub fn replay_url_scan(
     let (snapshot, facts) = reveal.unwrap_or((scan_snapshot, scan_facts));
     let dom = snapshot_engine::parse_snapshot(snapshot).map_err(cdp_err)?;
     dom.add_facts(facts);
+    let refusals_before = refusals();
     let collected = collect_browser_findings(&dom, &config);
+    let refused = refused_note(url, refusals_before);
     let handed = handed_over(&dom, &collected.groups);
     let mut unanswered = dom.take_needs().hit_tests.len();
     let groups = serialize_findings(&dom, &collected.groups);
@@ -751,10 +758,8 @@ pub fn replay_url_scan(
     // A recording made before the scroll probe answers none of its
     // questions, and those boxes count as hidden, as they did when recorded.
     let _ = dom.take_scroll_probes();
-    let capture_notes: Vec<String> =
-        unstarted_slider_note(url, measured.unstarted_slider_chars, &measured.unstarted_slider_samples)
-            .into_iter()
-            .collect();
+    let slider = unstarted_slider_note(url, measured.unstarted_slider_chars, &measured.unstarted_slider_samples);
+    let capture_notes: Vec<String> = refused.into_iter().chain(slider).collect();
     results.extend(content_hidden_results(
         measured.total_chars,
         measured.hidden_chars,
@@ -1303,6 +1308,7 @@ fn scan_loaded(
     // Copies whose verdict a counted finding speaks for (` (and N more)`):
     // the visual pass treats them as reported.
     let mut collapsed_selectors: Vec<String> = Vec::new();
+    let refusals_before = refusals();
     let mut results = step_findings(profile, "scan", "browser-scan", url, || {
         let facts = evidence.as_mut().map(|(ev, _)| &mut ev.scan_facts);
         // Which verdicts the element pass hands to the pixels is decided here,
@@ -1345,6 +1351,7 @@ fn scan_loaded(
         }
         Ok::<_, EngineError>(results)
     })?;
+    notes.extend(refused_note(url, refusals_before));
 
     // content-hidden-at-rest: what is still hidden once the reveal handlers
     // have run, measured over the same post-reveal capture.
@@ -2417,6 +2424,20 @@ mod tests {
         assert!(!moved_during_shot(&[40.0, 900.0, 600.0, 40.0], &[40.5, 900.5, 600.0, 40.0]));
         assert!(!moved_during_shot(&[40.0, 900.0, 600.0, 40.0], &[200.0, 915.0, 600.0, 40.0]));
         assert!(!moved_during_shot(&[40.0, 900.0, 8.0, 8.0], &[52.0, 900.0, 8.0, 8.0]));
+    }
+
+    /// A selector that is refused takes its finding with it (impeccable#158), so the scan says so. The live scan has the same note.
+    #[test]
+    fn a_refused_selector_is_told() {
+        let replay = |selector: &str| {
+            let html = json!(format!("<html><head><style>{selector}{{background:repeating-linear-gradient(45deg,red,red 1px,blue 2px)}}</style></head><body></body></html>"));
+            let page = format!(r#"{{"documentElement":1,"body":2,"html":{html},"els":[{{"t":"HTML","c":[2]}},{{"t":"BODY","c":[3]}},{{"t":"P"}}]}}"#);
+            let outcome = replay_url_scan("http://x.test/", &page, &Facts::default(), None, &ScanOptions::default()).expect("replay");
+            (outcome.findings.iter().filter(|f| f.antipattern == "repeating-stripes-gradient").count(), outcome.capture_notes)
+        };
+        assert_eq!(replay("p"), (1, vec![]));
+        let (found, notes) = replay(&format!("p,i{}", "+i".repeat(129)));
+        assert!(found == 0 && notes.len() == 1 && notes[0].contains("http://x.test/ are too long, nested too deep"), "{found} {notes:?}");
     }
 
     #[test]

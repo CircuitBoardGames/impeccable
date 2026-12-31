@@ -4120,7 +4120,8 @@ mod tests {
             seed ^= seed << 17;
             (seed % n as u64) as usize
         };
-        const SELECTORS: [&str; 8] = [".a", ".a.b", ".b.a", ".b", ".c .a", "div.a", ".a:hover", "&.b"];
+        // A `&` in a rule has the selector of the rule: it starts later and ends sooner.
+        const SELECTORS: [&str; 9] = [".a", ".a.b", ".b.a", ".b", ".c .a", "div.a", ".a:hover", "&.b", "&"];
         const DECLS: [&str; 9] = [
             "border-radius:2px", "border-radius:12px", "border-top-left-radius:0", "border-end-end-radius:9px", "border-radius:var(--x)",
             "-webkit-border-radius:3px", "--card-radius:4px", "@include round", "color:red",
@@ -4129,8 +4130,8 @@ mod tests {
         for _ in 0..2_000 {
             let css: String = (0..1 + next(8))
                 .map(|_| {
-                    let nested = if next(3) == 0 { format!("{}{{{}}}", SELECTORS[next(8)], DECLS[next(9)]) } else { String::new() };
-                    format!("{}{{{};{nested}{}}}", SELECTORS[next(8)], DECLS[next(9)], DECLS[next(9)])
+                    let nested = if next(3) == 0 { format!("{}{{{}}}", SELECTORS[next(9)], DECLS[next(9)]) } else { String::new() };
+                    format!("{}{{{};{nested}{}}}", SELECTORS[next(9)], DECLS[next(9)], DECLS[next(9)])
                 })
                 .collect();
             let index = CssHostIndex::new(&css);
