@@ -1,5 +1,5 @@
 {
-  "_doc": "Byte budgets for what the skill puts in an agent's context. Every LLM-facing skill file has a cap, and each common use has a cap on what it loads before its first edit. A cap is a reviewed decision: raise one only with the reason in the PR. scripts/lib/token-budget.js enforces it in bun run build; `node scripts/lib/token-budget.js` prints current sizes. This fork: live.md, new-work.md, new-work-world.md, and the uses that load new-work, polish and critique have more, for the instructions that go with the security fixes of impeccable#19, and hooks.md for the hook that is wired elsewhere (Agent-Skills#154).",
+  "_doc": "Byte budgets for what the skill puts in an agent's context. Every LLM-facing skill file has a cap, and each common use has a cap on what it loads before its first edit. A cap is a reviewed decision: raise one only with the reason in the PR. scripts/lib/token-budget.js enforces it in bun run build; `node scripts/lib/token-budget.js` prints current sizes. This fork: live.md, new-work.md, new-work-world.md, and the uses that load new-work, polish and critique have more, for the instructions that go with the security fixes of impeccable#19, and hooks.md for the hook that is wired elsewhere (Agent-Skills#154). new-work.md and its uses also have the way out for a run with nobody to answer, without which a headless run ends at the question, and animate.md the fallback for a reviewer that is not installed.",
   "files": {
     "SKILL.src.md": 7700,
     "agents/impeccable-asset-producer.md": 9000,
@@ -10,7 +10,7 @@
     "reference/adapt.md": 12000,
     "reference/adapt.native.md": 4250,
     "reference/android.md": 5500,
-    "reference/animate.md": 8750,
+    "reference/animate.md": 8800,
     "reference/audit.md": 12000,
     "reference/audit.native.md": 8750,
     "reference/bolder.md": 3750,
@@ -39,7 +39,7 @@
     "reference/mode-read.md": 4750,
     "reference/new-work-comp.md": 15500,
     "reference/new-work-world.md": 21450,
-    "reference/new-work.md": 24700,
+    "reference/new-work.md": 25000,
     "reference/onboard.md": 8500,
     "reference/operate.md": 5500,
     "reference/optimize.md": 8000,
@@ -74,7 +74,7 @@
         "reference/new-work.md",
         "reference/craft-floor.md"
       ],
-      "max": 38800
+      "max": 39100
     },
     "build-new-world": {
       "loads": [
@@ -83,7 +83,7 @@
         "reference/new-work-world.md",
         "reference/craft-floor.md"
       ],
-      "max": 60250
+      "max": 60550
     },
     "first-run": {
       "loads": [
