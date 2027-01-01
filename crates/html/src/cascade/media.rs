@@ -246,7 +246,8 @@ fn matches_query(t: &[Term]) -> bool {
 }
 
 fn inactive_ranges(input: &mut Parser<'_, '_>, ranges: &mut Vec<Range<usize>>, depth: usize) {
-    while !input.is_exhausted() {
+    // Not `is_exhausted`: it goes over all comments and white space up to the next token, for each of them again.
+    loop {
         let start = input.position();
         let Ok(token) = input.next_including_whitespace_and_comments().cloned() else {
             break;
@@ -382,5 +383,18 @@ mod tests {
         assert!(filtered.ends_with("\n.b{color:blue}"));
         assert!(!filtered.contains("color:red"));
         assert!(!screen_styles("@m\\65 dia print{.a{color:red}}").contains("color:red"));
+    }
+
+    #[test]
+    fn comments_and_white_space_around_a_block_stay() {
+        // It ends with a comment: what is left out begins at the `@`, not before the comment.
+        let gap = " /* a */\n/* { */\t/**/";
+        let page = |print: &str| format!("{gap}@media screen{gap}{{{gap}{print}{gap}.a{gap}{{{gap}b:c{gap}}}{gap}}}{gap}{print}{gap}");
+        let print = format!("@media print{gap}{{{gap}.a{{b:c}}{gap}}}");
+        let blank: String = print.chars().map(|c| if c == '\n' { c } else { ' ' }).collect();
+        assert_eq!(screen_styles(&page(&print)), page(&blank));
+        for css in ["", gap, "/* open", ".a{b:c}/* open"] {
+            assert_eq!(screen_styles(css), css);
+        }
     }
 }

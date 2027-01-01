@@ -220,19 +220,23 @@ fn a_long_list_with_many_declarations_is_read() {
 /// The findings of a page that took minutes, or the memory of the machine: some loop went over all of it again for each selector,
 /// declaration, element or text (impeccable#165, impeccable#171). What it has to find is counted, so none is lost for the time.
 fn in_time(css: &str, body: &str) -> Vec<impeccable_core::findings::Finding> {
-    let (found, took) = timed(css, body);
     // A debug build on a slow machine takes up to a minute for one of these; the loops that this is about took more than two.
-    assert!(took.as_secs() < 120, "{took:?}");
-    found
+    timed_within(std::time::Duration::from_secs(120), css, body)
+}
+
+/// The findings of a page whose scan ends in this time. One that does not is not waited for: a loop can take an hour (the comments of
+/// `many_declarations_of_a_rule_find_its_selector`), and a test that is stopped from outside says nothing.
+fn timed_within(limit: std::time::Duration, css: &str, body: &str) -> Vec<impeccable_core::findings::Finding> {
+    let (css, body, (done, scanned)) = (css.to_string(), body.to_string(), std::sync::mpsc::channel());
+    std::thread::spawn(move || done.send(timed(&css, &body).0));
+    scanned.recv_timeout(limit).unwrap_or_else(|e| panic!("no result in {limit:?}: {e}"))
 }
 
 /// The same for a loop that takes less than those minutes: a page as large that has no need of the loop is timed first, and the
 /// page itself may take 2.5 times as long and a second. So a slow machine is slow for both.
 fn in_time_beside(plain: (&str, &str), page: (&str, &str)) -> Vec<impeccable_core::findings::Finding> {
     let (_, plain) = timed(plain.0, plain.1);
-    let (found, took) = timed(page.0, page.1);
-    assert!(took < plain.mul_f64(2.5) + std::time::Duration::from_secs(1), "{took:?}, and {plain:?} without the loop");
-    found
+    timed_within(plain.mul_f64(2.5) + std::time::Duration::from_secs(1), page.0, page.1)
 }
 
 fn timed(css: &str, body: &str) -> (Vec<impeccable_core::findings::Finding>, std::time::Duration) {
@@ -387,6 +391,34 @@ fn many_gradients_of_a_legend_find_their_selectors() {
     let css = |gradient: &str| many(5_000, |i| format!(".legend.k{i}{{background:{gradient}(45deg,#c00 0 2px,#fff 2px 4px)}}"));
     let found = in_time_beside((&css("linear-gradient"), ""), (&css("repeating-linear-gradient"), ""));
     assert_eq!(times("repeating-stripes-gradient", &found), 0, "the swatches of a legend are data");
+}
+
+/// What exempts a gradient is known for all of them from one reading of the page, by its rule, its element or its legend.
+#[test]
+fn many_gradients_of_data_marks_find_what_exempts_them() {
+    let stripes = |kind: &str, i: usize| format!("background:{kind}(45deg,#c0{i:04x} 0 2px,#fff 2px 4px)");
+    let css = |kind: &str, by: &str| many(3_000, |i| match by {
+        "class" => format!(".k{i}{{{}}}", stripes(kind, i)),
+        "legend" => format!(".k{i}{{{0}}}.legend .l{i}{{{0}}}", stripes(kind, i)),
+        _ => String::new(),
+    });
+    let body = |kind: &str, by: &str| many(3_000, |i| match by {
+        "class" => format!("<progress class=k{i}></progress>"),
+        "style" => format!("<progress style='{}'></progress>", stripes(kind, i)),
+        _ => format!("<div class=k{i}></div>"),
+    });
+    for by in ["class", "style", "legend"] {
+        let (plain, page) = ("linear-gradient", "repeating-linear-gradient");
+        let (plain, page) = ((css(plain, by), body(plain, by)), (css(page, by), body(page, by)));
+        assert_eq!(times("repeating-stripes-gradient", &in_time_beside((&plain.0, &plain.1), (&page.0, &page.1))), 0, "{by}");
+        // One that is on another element too is reported.
+        let other = match by {
+            "style" => format!("{}<div style='{}'></div>", page.1, stripes("repeating-linear-gradient", 2_999)),
+            _ => format!("{}<div class='k2999 other'></div>", page.1),
+        };
+        let css = if by == "legend" { page.0.replace(".legend", ".other") } else { page.0 };
+        assert_eq!(times("repeating-stripes-gradient", &in_time(&css, &other)), 1, "{by}");
+    }
 }
 
 /// What is known of the rows of a selector is kept by its name as it is written, with its state.
