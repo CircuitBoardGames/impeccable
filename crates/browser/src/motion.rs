@@ -4,7 +4,7 @@ use crate::{
     cdp::{CdpError, Page, Viewport},
 };
 use base64::Engine;
-use impeccable_common::Io;
+use impeccable_common::{Io, fsx};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -682,6 +682,9 @@ fn reduced_findings(capture: &Capture, baseline: &Capture) -> Vec<Value> {
         })
         .collect()
 }
+fn frame_name(i: usize) -> String {
+    format!("frame-{i:02}.png")
+}
 fn write_evidence(out: &Path, capture: &Capture, report: &Value) -> Result<(), CdpError> {
     std::fs::create_dir_all(out).map_err(err)?;
     let mut images = vec![];
@@ -690,7 +693,7 @@ fn write_evidence(out: &Path, capture: &Capture, report: &Value) -> Result<(), C
             .decode(encoded)
             .map_err(err)?;
         images.push(image::load_from_memory(&bytes).map_err(err)?.to_rgba8());
-        std::fs::write(out.join(format!("frame-{i:02}.png")), bytes).map_err(err)?;
+        fsx::write_file(&out.join(frame_name(i)), bytes).map_err(err)?;
     }
     let first = images.first().ok_or_else(|| err("No motion frames"))?;
     let (width, height) = first.dimensions();
@@ -719,10 +722,10 @@ fn write_evidence(out: &Path, capture: &Capture, report: &Value) -> Result<(), C
         )
         .map_err(err)?
     );
-    std::fs::write(out.join("index.html"), html).map_err(err)?;
+    fsx::write_file(&out.join("index.html"), html).map_err(err)?;
     // Write the manifest last, so a failed capture never advertises valid evidence.
-    std::fs::write(
-        out.join("report.json"),
+    fsx::write_file(
+        &out.join("report.json"),
         serde_json::to_vec_pretty(report).map_err(err)?,
     )
     .map_err(err)?;
@@ -735,6 +738,11 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     }
     let result = (|| {
         let o = options(args, &io.cwd)?;
+        let frames = (0..100).map(frame_name);
+        let names = frames.chain(["report.json", "index.html", "filmstrip.png"].map(String::from));
+        if let Some(why) = fsx::steered_files(io, &o.out, names) {
+            return Err(err(why));
+        }
         // Invalidate the previous manifest before attempting to replace evidence.
         let manifest = o.out.join("report.json");
         if manifest.exists() {

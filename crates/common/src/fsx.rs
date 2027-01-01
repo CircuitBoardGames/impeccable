@@ -1,6 +1,7 @@
 //! Filesystem helpers shared by the verb crates.
 
-use std::path::{Path, PathBuf};
+use crate::{git::through_a_link, scan_path::{follow, Way}, text::quoted, Io};
+use std::path::{Component, Path, PathBuf};
 
 /// Replace `path` with `bytes` atomically: write a sibling temp file, then
 /// rename it over the target, so a crash or a full disk never leaves a
@@ -46,6 +47,49 @@ pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()>
 pub fn rewrite(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).open(&path)?;
     write_atomic(path, bytes)
+}
+
+/// An error where `path` is a link: what is written at it goes to where that leads, and a checkout can hold one to any file of the user.
+pub fn no_link(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "it is a link, and nothing is written through one"));
+    }
+    Ok(())
+}
+
+/// `std::fs::write` for a file that the engine names itself or puts beside others: never through a link, which a checkout can hold
+/// in its place (impeccable#171).
+pub fn write_file(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    no_link(path)?;
+    std::fs::write(path, bytes)
+}
+
+/// Why nothing is written to `out`, a file or folder that an argument or the name of another file gives: a link on the way to it
+/// that a checkout holds leads out of the project, or it is itself a link in the place of a file. A path outside of the project is the user's to name.
+pub fn steered(io: &Io, out: &str) -> Option<String> {
+    is_steered(io, &io.cwd.join(out)).then(|| refused(out))
+}
+
+/// `steered` for the folder `dir` and the files `names` that a verb makes in it under names of its own, which a checkout can know:
+/// ask before anything is made, deleted or written there. Below `.impeccable` no link is gone through, also not one that stays in
+/// the project ([`through_a_link`]).
+pub fn steered_files(io: &Io, dir: &Path, names: impl IntoIterator<Item = impl AsRef<Path>>) -> Option<String> {
+    let dir = io.cwd.join(dir);
+    let files: Vec<PathBuf> = names.into_iter().map(|name| dir.join(name)).collect();
+    let out = std::iter::once(&dir).chain(&files).find(|out| through_a_link(out) || is_steered(io, out))?;
+    Some(refused(&out.strip_prefix(&io.cwd).unwrap_or(out).to_string_lossy()))
+}
+
+fn is_steered(io: &Io, named: &Path) -> bool {
+    let Some(there) = named.ancestors().find(|d| std::fs::symlink_metadata(d).is_ok()) else { return false };
+    let is_link = there == named && no_link(named).is_err() && !named.is_dir();
+    // `gone/../out/new`: once `gone` is made, `out` is on the way.
+    let climbs = named.strip_prefix(there).is_ok_and(|rest| rest.components().any(|c| c == Component::ParentDir));
+    is_link || climbs || follow(there, &io.cwd, io.home().as_deref()) != Way::Inside
+}
+
+fn refused(out: &str) -> String {
+    format!("refused, and nothing written there: {} is a link, lies behind one that leads out of the project, or climbs out of a folder that is not there. Do not write there yourself; name another output, or tell the user which link it is", quoted(out))
 }
 
 /// The file a write to `path` should land in. An existing target resolves

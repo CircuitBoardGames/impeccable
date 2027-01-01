@@ -4,9 +4,10 @@
 use crate::jsp;
 use crate::util::{homedir, Env};
 use impeccable_common::{git::through_a_link, scan_path::{follow, Way}, Io};
+pub use impeccable_common::{fsx::steered, text::{one_line, quoted}};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Whether a path component names `.git`, on a filesystem that ignores case or trailing dots and spaces too.
 pub fn is_git_name(n: &OsStr) -> bool {
@@ -213,21 +214,6 @@ pub fn linked_state_message(verb: &str, link: &str) -> String {
     )
 }
 
-/// Why nothing is written to `out`, a file or folder that an argument or the name of another file gives: a link on the way to it
-/// that a checkout holds leads out of the project, or it is itself a link in the place of a file. A path outside of the project is the user's to name.
-pub fn steered(io: &Io, out: &str) -> Option<String> {
-    let named = io.cwd.join(out);
-    let there = named.ancestors().find(|d| std::fs::symlink_metadata(d).is_ok())?;
-    let is_link = there == named && is_link(&named) && !named.is_dir();
-    let home = io.home();
-    // `gone/../out/new`: once `gone` is made, `out` is on the way.
-    let climbs = named.strip_prefix(there).is_ok_and(|rest| rest.components().any(|c| c == Component::ParentDir));
-    if !is_link && !climbs && follow(there, &io.cwd, home.as_deref()) == Way::Inside {
-        return None;
-    }
-    Some(format!("refused, and nothing written there: {} is a link, lies behind one that leads out of the project, or climbs out of a folder that is not there. Do not write there yourself; name another output, or tell the user which link it is", quoted(out)))
-}
-
 /// Whether `file`, which an argument names to be sent or kept elsewhere, is a link of a project that leads out of it, or lies behind
 /// one. What it leads to is the user's, and nobody named it. So is what can be opened but not followed (`-> /dev/stdin`).
 pub fn leads_out(io: &Io, file: &str) -> bool {
@@ -268,18 +254,4 @@ pub fn links_message(links: &[ContextLink]) -> String {
         "Impeccable does not follow a link to a context file, or to a folder of them, that leads out of the project, into its .git folder, to a file that is not Markdown, or to nothing: {}. A checkout can hold such a link to any file of the user. Do not open what is there, and write nothing at that path or below it, as that would go to where the link leads: so do not run init or document. Tell the user which link it is and where it leads, and ask what they want. To use what it leads to, they can replace the link by a copy; if the link is not theirs, they can remove the link. Remove only the link itself, and nothing below it. Go on after that.",
         leads(links)
     )
-}
-
-/// A path in quotes, and not endless.
-pub fn quoted(path: &str) -> String {
-    const MAX: usize = 300;
-    let start: String = path.chars().take(MAX).collect();
-    let more = if path.chars().nth(MAX).is_some() { " (and more)" } else { "" };
-    format!("\"{}\"{more}", one_line(&start.replace('\\', "\\\\").replace('"', "\\\"")))
-}
-
-/// `text` on one line, with nothing that turns its direction around, whatever names the checkout put into it.
-pub fn one_line(text: &str) -> String {
-    let bad = |c: char| c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    text.chars().map(|c| if bad(c) { c.escape_unicode().to_string() } else { c.to_string() }).collect()
 }

@@ -1250,3 +1250,85 @@ fn prompts_are_read_in_the_project() {
     let own = home.join("pictures/a-private-name.webp");
     assert!(run(&home, &repo, &["embed-prompt", own.to_str().unwrap(), "--read"]).1.starts_with("s3cret\n"));
 }
+
+/// Each verb makes its files under names that a checkout can know, and asked nobody where a link in their place leads: a picture went
+/// over the file of the user that `.impeccable/shots/1440x900.png` led to. No browser is started for it, so none is needed here.
+#[test]
+fn no_capture_goes_through_a_link() {
+    let shot: &[&str] = &["shot", "page.html"];
+    let views: &[&str] = &["shot", "page.html", "--full", "--view", "gray", "--sheet"];
+    let first: &[&str] = &["first-viewport", "page.html", "--thesis", "h1", "--action", "a", "--capture", ".impeccable/review"];
+    let measure: &[&str] = &["measure", "align", "page.html", "--overlay", "marks/a.png"];
+    let motion: &[&str] = &["motion-capture", "file:///page.html", "--click", "#go", "--out-dir", ".impeccable/review/motion/normal"];
+    let walk: &[&str] = &["walkthrough", "clip.webm"];
+    let compact: &[&str] = &["design-compact", "--write"];
+    let fonts: &[&str] = &["font-fetch", "Inter", "--out", "assets/new/fonts"];
+    let (before, kept): (&[&str], &[&str]) = (&["detect", "--before", "page.html"], &["detect", "--kept", "page.html"]);
+    let start = |name: &str| {
+        let (d, home, repo) = scratch(name);
+        put(&home.join("notes/report.json"), "mine");
+        put(&repo.join("page.html"), "<h1>Hi</h1><a href=\"/x\" id=go>Go</a>");
+        put(&repo.join("clip.webm"), "no film");
+        put(&repo.join("src/app.js"), "ours");
+        put(&repo.join("DESIGN.md"), &format!("# Our look\n\n## Colours\n\n{}", "Ink on paper, and no third colour.\n".repeat(200)));
+        (d, home, repo)
+    };
+    let (_d, home, repo) = start("capture-control");
+    let (code, said) = run(&home, &repo, before);
+    assert_eq!(code, 0, "{said}");
+    let saved = std::fs::read_dir(repo.join(".impeccable/wiring")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+    let inventory = format!(".impeccable/wiring/{}", saved.into_iter().find(|n| n.ends_with(".json")).unwrap());
+    assert_eq!(run(&home, &repo, kept).0, 0);
+    // The user's own choice: a folder outside of the project by its own path, and a link that stays in the project.
+    link("src", &repo.join("pictures"));
+    for out in [home.join("notes/new").to_str().unwrap(), "pictures"] {
+        for args in [&["shot", "page.html", "--out", out][..], &["walkthrough", "clip.webm", "--out", out]] {
+            let (_, said) = run(&home, &repo, args);
+            assert!(!said.contains("refused"), "{args:?}: {said}");
+        }
+    }
+    assert_eq!(run(&home, &repo, compact).0, 0);
+    assert!(repo.join(".impeccable/design-full.md").is_file());
+
+    // What the verbs could reach; the engine keeps a cache of its own elsewhere in the home.
+    let all = |home: &Path| (all_of_the_users(&home.join("notes")), std::fs::read(home.join("notes.md")).unwrap(), all_of(&home.join("repo/src")));
+    let mut wrong = Vec::new();
+    for (args, at, to) in [
+        (shot, ".impeccable/shots", "notes"),
+        (shot, ".impeccable/shots", "repo/src"), // the `*` of the ignore file would be for the source too
+        (shot, ".impeccable/shots", "not-there"),
+        (shot, ".impeccable/shots/390x844.png", "notes.md"),
+        (views, ".impeccable/shots/1440x900-full-gray.png", "notes.md"),
+        (views, ".impeccable/shots/390x844-full-sheet.png", "not-there.png"),
+        (first, ".impeccable/review", "notes"),
+        (first, ".impeccable/review/desktop.png", "notes.md"),
+        (measure, "marks", "notes"),
+        (measure, "marks/a.png", "notes.md"),
+        (measure, "marks/a-02.png", "notes.md"),
+        (motion, ".impeccable/review/motion", "notes"),
+        (motion, ".impeccable/review/motion/normal", "notes"),
+        (motion, ".impeccable/review/motion/normal/report.json", "notes.md"),
+        (motion, ".impeccable/review/motion/normal/frame-03.png", "notes.md"),
+        (walk, ".impeccable/walkthroughs", "notes"),
+        (before, ".impeccable/wiring", "notes"),
+        (before, inventory.as_str(), "notes.md"),
+        (kept, inventory.as_str(), "notes.md"),
+        (compact, ".impeccable", "notes"),
+        (fonts, "assets", "notes"),
+    ] {
+        let (_d, home, repo) = start("capture");
+        let at = repo.join(at);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        link(home.join(to), &at);
+        let before = all(&home);
+        let (code, said) = run(&home, &repo, args);
+        let what = format!("{args:?} {} -> {to}", at.display());
+        if code == 0 || !(said.contains("refused, and nothing written there") || args == fonts && said.contains("resolves outside this project")) {
+            wrong.push(format!("{what}: {code} {said}"));
+        }
+        if before != all(&home) || ["notes/new", "not-there", "not-there.png"].iter().any(|made| home.join(made).exists()) {
+            wrong.push(format!("WRITTEN {what}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}

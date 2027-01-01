@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use impeccable_common::Io;
+use impeccable_common::{fsx, scan_path::read_project_file, Io};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -341,11 +341,14 @@ pub fn run_before(targets: &[String], json_mode: bool, io: &mut Io, engines: &En
         let rel = project_relative(&cwd, &root, target);
         let inv_rel = inventory_path(&rel);
         let outcome = read_inventory(&cwd, target, engines).and_then(|inventory| {
+            if let Some(why) = linked_inventory(io, &root, &inv_rel) {
+                return Err(why);
+            }
             let dir = jsp::resolve(&root, &[WIRING_DIR]);
             impeccable_common::git::ensure_dir_ignored(&dir, &["*"]);
             let file = jsp::resolve(&root, &[&inv_rel]);
             std::fs::create_dir_all(&dir)
-                .and_then(|_| std::fs::write(&file, serialize_inventory(&rel, &inventory)))
+                .and_then(|_| fsx::write_file(std::path::Path::new(&file), serialize_inventory(&rel, &inventory)))
                 .map_err(|e| format!("cannot write {inv_rel}: {e}"))?;
             Ok(inventory)
         });
@@ -385,6 +388,12 @@ pub fn run_before(targets: &[String], json_mode: bool, io: &mut Io, engines: &En
     i32::from(failed)
 }
 
+/// Why the saved inventory `inv_rel` is neither written nor read: a checkout can hold a link in its place, as its name follows from
+/// that of the page.
+fn linked_inventory(io: &Io, root: &str, inv_rel: &str) -> Option<String> {
+    fsx::steered_files(io, std::path::Path::new(&jsp::resolve(root, &[WIRING_DIR])), [jsp::resolve(root, &[inv_rel])])
+}
+
 fn read_inventory(cwd: &str, target: &str, engines: &Engines) -> Result<WiringInventory, String> {
     if let Some(why) = unsupported_target(cwd, target) {
         return Err(why);
@@ -422,14 +431,21 @@ pub fn run_kept(targets: &[String], json_mode: bool, io: &mut Io, engines: &Engi
         let rel = project_relative(&cwd, &root, target);
         let inv_rel = inventory_path(&rel);
         let rel_arg = impeccable_common::launcher::path_arg(&rel);
-        let saved = match std::fs::read_to_string(jsp::resolve(&root, &[&inv_rel])) {
+        let text = match linked_inventory(io, &root, &inv_rel) {
+            Some(why) => Err(Some(why)),
+            None => read_project_file(std::path::Path::new(&jsp::resolve(&root, &[&inv_rel])))
+                .map_err(|_| None)
+                .and_then(|bytes| String::from_utf8(bytes).map_err(|_| None)),
+        };
+        let saved = match text {
+            Err(Some(why)) => Err(("bad-inventory", why)),
             Ok(text) => parse_inventory(&text, &rel).map_err(|why| {
                 (
                     "bad-inventory",
                     format!("the saved wiring in {inv_rel} cannot be compared ({why}); run detect --before {rel_arg} again"),
                 )
             }),
-            Err(_) => Err((
+            Err(None) => Err((
                 "no-inventory",
                 format!("no saved wiring for {rel}; run detect --before {rel_arg} first"),
             )),

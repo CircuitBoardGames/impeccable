@@ -13,7 +13,7 @@
 //! `<stem>-<view>.png`. `--sheet` combines the original screenshot and the
 //! chosen views into one labelled contact sheet `<stem>-sheet.png`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use base64::Engine;
@@ -21,7 +21,7 @@ use impeccable_browser::acquire::{file_url, launch_for_target, parse_viewport, s
 use impeccable_browser::cdp::{Browser, Viewport};
 use impeccable_browser::fullpage;
 use impeccable_browser::instruments;
-use impeccable_common::Io;
+use impeccable_common::{fsx, Io};
 use impeccable_comp::png_io;
 use impeccable_comp::raster::Image;
 use impeccable_core::browser::dom::Dom;
@@ -180,6 +180,14 @@ pub fn run(rest: &[String], io: &mut Io) -> i32 {
     if viewports.is_empty() {
         viewports = vec![Viewport { width: 1440, height: 900 }, Viewport { width: 390, height: 844 }];
     }
+    let dir = out.as_ref().map_or_else(|| io.cwd.join(".impeccable").join("shots"), |out| io.cwd.join(out));
+    let stem = |vp: &Viewport| format!("{}x{}{}", vp.width, vp.height, if full { "-full" } else { "" });
+    let kinds: Vec<String> = views.iter().map(|v| format!("-{}", v.name())).chain([String::new(), "-sheet".into()]).collect();
+    let names = viewports.iter().flat_map(|vp| kinds.iter().map(move |kind| format!("{}{kind}.png", stem(vp))));
+    if let Some(why) = fsx::steered_files(io, &dir, names) {
+        io.err(&format!("shot: {why}\n"));
+        return 1;
+    }
     let mut browser = match launch_for_target(&io.env, &url) {
         Ok(b) => b,
         Err(e) => {
@@ -187,14 +195,9 @@ pub fn run(rest: &[String], io: &mut Io) -> i32 {
             return 1;
         }
     };
-    let dir: PathBuf = match &out {
-        Some(o) => io.cwd.join(o),
-        None => {
-            let d = io.cwd.join(".impeccable").join("shots");
-            impeccable_common::git::ensure_dir_ignored(&d.to_string_lossy(), &["*"]);
-            d
-        }
-    };
+    if out.is_none() {
+        impeccable_common::git::ensure_dir_ignored(&dir.to_string_lossy(), &["*"]);
+    }
     if let Err(e) = std::fs::create_dir_all(&dir) {
         browser.close();
         io.err(&format!("Could not create {}: {e}\n", dir.display()));
@@ -204,7 +207,7 @@ pub fn run(rest: &[String], io: &mut Io) -> i32 {
     let need_dom = views.iter().any(|v| v.needs_layout());
     let mut code = 0;
     for vp in viewports {
-        let stem = format!("{}x{}{}", vp.width, vp.height, if full { "-full" } else { "" });
+        let stem = stem(&vp);
         let path = dir.join(format!("{stem}.png"));
         let captured = match capture(&mut browser, &url, vp, full, need_image, need_dom) {
             Ok(c) => c,
@@ -214,7 +217,7 @@ pub fn run(rest: &[String], io: &mut Io) -> i32 {
                 continue;
             }
         };
-        if let Err(e) = std::fs::write(&path, &captured.png) {
+        if let Err(e) = fsx::write_file(&path, &captured.png) {
             code = 1;
             io.err(&format!("{}x{}: could not write {}: {e}\n", vp.width, vp.height, path.display()));
             continue;
@@ -231,7 +234,7 @@ pub fn run(rest: &[String], io: &mut Io) -> i32 {
         for &kind in &views {
             let view_path = dir.join(format!("{stem}-{}.png", kind.name()));
             match shot_views::render_view(kind, base_img, dom_ref, captured.scale) {
-                Ok(img) => match png_io::encode_png(&img, &[]).and_then(|b| std::fs::write(&view_path, b).map_err(|e| e.to_string())) {
+                Ok(img) => match png_io::encode_png(&img, &[]).and_then(|b| fsx::write_file(&view_path, b).map_err(|e| e.to_string())) {
                     Ok(()) => {
                         io.out(&format!("{}\n", shown(&view_path, &io.cwd)));
                         if sheet {
@@ -257,7 +260,7 @@ pub fn run(rest: &[String], io: &mut Io) -> i32 {
             }
             let sheet_img = impeccable_comp::views::contact_sheet(&items);
             let sheet_path = dir.join(format!("{stem}-sheet.png"));
-            match png_io::encode_png(&sheet_img, &[]).and_then(|b| std::fs::write(&sheet_path, b).map_err(|e| e.to_string())) {
+            match png_io::encode_png(&sheet_img, &[]).and_then(|b| fsx::write_file(&sheet_path, b).map_err(|e| e.to_string())) {
                 Ok(()) => io.out(&format!("{}\n", shown(&sheet_path, &io.cwd))),
                 Err(e) => {
                     code = 1;

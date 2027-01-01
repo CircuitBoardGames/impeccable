@@ -11,7 +11,7 @@
 //! verbs: `post` inside it is ready to merge into the `loop.post` call.
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
-use impeccable_common::Io;
+use impeccable_common::{fsx, Io};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -301,6 +301,19 @@ pub(crate) fn run(args: &[String], io: &mut Io) -> i32 {
         );
     }
 
+    // Only the default folder is made to ignore itself: a folder the person named is theirs.
+    let default_out = out_dir.is_none();
+    let out_dir = out_dir
+        .map(|d| if d.is_absolute() { d } else { io.cwd.join(d) })
+        .unwrap_or_else(|| io.cwd.join(".impeccable").join("walkthroughs"))
+        // `--out .` reports clean paths, not `/project/./clip.mp4`.
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect::<PathBuf>();
+    if let Some(why) = fsx::steered_files(io, &out_dir, [""; 0]) {
+        return fail(io, "write_failed", format!("walkthrough: {why}."));
+    }
+
     let (Some(ffmpeg), Some(ffprobe)) = (tool(io, "ffmpeg"), tool(io, "ffprobe")) else {
         return fail(
             io,
@@ -362,15 +375,6 @@ pub(crate) fn run(args: &[String], io: &mut Io) -> i32 {
         }
     }
 
-    // Only the default folder is made to ignore itself: a folder the person named is theirs.
-    let default_out = out_dir.is_none();
-    let out_dir = out_dir
-        .map(|d| if d.is_absolute() { d } else { io.cwd.join(d) })
-        .unwrap_or_else(|| io.cwd.join(".impeccable").join("walkthroughs"))
-        // `--out .` reports clean paths, not `/project/./clip.mp4`.
-        .components()
-        .filter(|c| !matches!(c, std::path::Component::CurDir))
-        .collect::<PathBuf>();
     if let Err(e) = std::fs::create_dir_all(&out_dir) {
         return fail(
             io,
@@ -724,6 +728,7 @@ struct OutputTurn {
 impl OutputTurn {
     fn take(dir: &Path, stem: &str) -> std::io::Result<OutputTurn> {
         let path = dir.join(format!(".{stem}.walkthrough.lock"));
+        fsx::no_link(&path)?; // the film and the poster are moved into place, which takes a link away and follows none
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -737,6 +742,19 @@ impl OutputTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A checkout can hold the lock as a link, and a folder that the person names is not searched for others.
+    #[cfg(unix)]
+    #[test]
+    fn no_lock_is_made_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("impeccable-walkthrough-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("elsewhere", dir.join(".clip.walkthrough.lock")).unwrap();
+        assert!(OutputTurn::take(&dir, "clip").is_err() && !dir.join("elsewhere").exists());
+        assert!(OutputTurn::take(&dir, "other").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn search_path_reads_windows_path_in_any_case() {

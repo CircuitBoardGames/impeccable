@@ -168,14 +168,7 @@ pub fn json_pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
-/// `std::fs::write` for a file that the engine names itself or puts beside others: never through a link, which a checkout can hold
-/// in its place (impeccable#171).
-pub(crate) fn write_file(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "it is a link, and nothing is written through one"));
-    }
-    std::fs::write(path, bytes)
-}
+pub(crate) use impeccable_common::fsx::write_file;
 
 /// `write_file` for what a verb then says it wrote, with the folder made first. A dropped error ended in a message of success where a
 /// folder stands in the place of the file, the file is read-only or the disk is full (impeccable#171, S6).

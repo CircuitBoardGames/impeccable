@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use impeccable_browser::cdp::{Browser, EvalOutcome, Page, Viewport};
 use impeccable_browser::fullpage;
-use impeccable_common::Io;
+use impeccable_common::{fsx, Io};
 use serde_json::Value;
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(30);
@@ -312,7 +312,7 @@ fn check(page: &mut Page<'_>, url: &str, vp: Viewport, o: &Options<'_>) -> Resul
         let png = full_page_png(img.width(), img.height(), img.as_raw())?;
         let path = dir.join(capture_name(vp));
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        std::fs::write(&path, png).map_err(|e| e.to_string())?;
+        fsx::write_file(&path, png).map_err(|e| e.to_string())?;
         lines.push(format!("{label}  saved {}", path.display()));
     }
     let media: Vec<(u32, u32)> = measured["media"]
@@ -410,6 +410,11 @@ pub fn run(rest: &[String], io: &mut Io) -> i32 {
     if viewports.is_empty() {
         viewports = vec![Viewport { width: 390, height: 844 }, Viewport { width: 1440, height: 900 }];
     }
+    let capture_dir = capture.map(|c| io.cwd.join(c));
+    if let Some(why) = capture_dir.as_ref().and_then(|dir| fsx::steered_files(io, dir, viewports.iter().map(|vp| capture_name(*vp)))) {
+        io.err(&format!("first-viewport: {why}\n"));
+        return 2;
+    }
     let mut browser = match launch_for_target(io, &url) {
         Ok(b) => b,
         Err(e) => {
@@ -417,7 +422,6 @@ pub fn run(rest: &[String], io: &mut Io) -> i32 {
             return 2;
         }
     };
-    let capture_dir = capture.map(|c| io.cwd.join(c));
     let options = Options { thesis: &thesis, action: &action, figures_supplied, capture: capture_dir.as_deref() };
     let mut any_failed = false;
     let mut out = String::new();

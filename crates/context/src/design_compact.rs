@@ -10,7 +10,7 @@ use crate::design_map::{self, MAP_BUDGET};
 use crate::jsp;
 use crate::target_args::parse_target_options;
 use crate::util::safe_read;
-use impeccable_common::Io;
+use impeccable_common::{fsx::steered_files, Io};
 
 /// Where the original goes, relative to DESIGN.md's directory.
 pub const ARCHIVE: &str = ".impeccable/design-full.md";
@@ -189,8 +189,12 @@ Show this to the person; write it with `impeccable design-compact{again} --write
         return 0;
     }
     let archive = dir.join(ARCHIVE);
-    // Nothing the repository planted is followed: the archive is created only if no file or link is at its path, and
+    // Nothing the repository planted is followed: `.impeccable` may be no link to elsewhere, the archive is created only if no file or link is at its path, and
     // the replacement goes through a fresh temporary file of our own, created exclusively, then one rename.
+    if let Some(why) = steered_files(io, archive.parent().unwrap_or(&dir), [&archive]) {
+        io.err(&format!("design-compact: {why}.\n"));
+        return 1;
+    }
     if std::fs::symlink_metadata(&archive).is_ok() {
         io.err(&format!("{} already exists: nothing written. Move it aside first.\n", archive.display()));
         return 1;

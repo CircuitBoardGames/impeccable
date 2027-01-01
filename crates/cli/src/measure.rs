@@ -17,7 +17,7 @@ use impeccable_browser::acquire::{launch_for_target, parse_viewport, resolve_pag
 use impeccable_browser::cdp::Viewport;
 use impeccable_browser::instruments;
 use impeccable_comp::raster::{self, Image};
-use impeccable_common::Io;
+use impeccable_common::{fsx, Io};
 use impeccable_core::instrument::{Options, INSTRUMENTS};
 use impeccable_core::instruments::{Crop, DocRect, InstrumentFinding, Mark, MarkRole, Measurement, Subject};
 
@@ -253,13 +253,13 @@ fn write_overlay(page: &mut impeccable_browser::cdp::Page<'_>, m: &Measurement, 
             });
         let framed = frame_crop(&img, ctx_img.as_ref(), f);
         let path = crop_path(out, i + 1);
-        std::fs::write(&path, impeccable_comp::png_io::encode_png(&framed, &[])?).map_err(|e| e.to_string())?;
+        fsx::write_file(&path, impeccable_comp::png_io::encode_png(&framed, &[])?).map_err(|e| e.to_string())?;
         written.push(path);
         let title = format!("#{} {} {}PX {} {}", i + 1, f.check, f.fix.as_ref().map(|x| x.px).unwrap_or(0.0), f.fix.as_ref().map(|x| x.direction.as_str()).unwrap_or(""), f.group);
         items.push((title, framed));
     }
     let sheet = contact_sheet(&items);
-    std::fs::write(out, impeccable_comp::png_io::encode_png(&sheet, &[])?).map_err(|e| e.to_string())?;
+    fsx::write_file(out, impeccable_comp::png_io::encode_png(&sheet, &[])?).map_err(|e| e.to_string())?;
     written.insert(0, out.to_path_buf());
     Ok(written)
 }
@@ -328,6 +328,14 @@ pub fn run(rest: &[String], io: &mut Io) -> i32 {
             return 2;
         }
     };
+    if let Some(out) = overlay.as_ref().map(|o| io.cwd.join(o)) {
+        // How many crops there will be is not known yet; `write_overlay` goes through no link either.
+        let crops = (1..100).map(|n| crop_path(&out, n)).chain([out.clone()]);
+        if let Some(why) = fsx::steered_files(io, out.parent().unwrap_or(&out), crops) {
+            io.err(&format!("measure {name}: {why}\n"));
+            return 1;
+        }
+    }
     let mut browser = match launch_for_target(&io.env, &url) {
         Ok(b) => b,
         Err(e) => {
