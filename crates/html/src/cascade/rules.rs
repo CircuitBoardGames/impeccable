@@ -84,6 +84,7 @@ use impeccable_core::js;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::Rc;
@@ -1139,15 +1140,70 @@ fn format_parent_ref(group: &[&str]) -> Option<String> {
     Some(out)
 }
 
+/// The selectors of a rule, as the rules in it see them: read for each of those again, a list of thousands with thousands of rules in
+/// it took minutes.
+#[derive(Default)]
+struct Parents {
+    all: Vec<ResolvedSelector>,
+    /// The highest specificity, and what stands for `&`.
+    read: OnceCell<([u32; 3], Vec<String>)>,
+}
+
+impl Parents {
+    fn new(all: Vec<ResolvedSelector>) -> Self {
+        Parents { all, read: OnceCell::new() }
+    }
+
+    fn as_read(&self) -> &([u32; 3], Vec<String>) {
+        self.read.get_or_init(|| self.read_all())
+    }
+
+    fn read_all(&self) -> ([u32; 3], Vec<String>) {
+        let parent_max_spec = self
+            .all
+            .iter()
+            .map(|p| {
+                p.specificity
+                    .unwrap_or_else(|| nested_child_specificity(&p.selector, [0, 0, 0], 0))
+            })
+            .max()
+            .unwrap_or([0, 0, 0]);
+
+        // Partition resting vs. `:hover` parents so mixed lists like
+        // `.card:hover, .panel { p { ... } }` do not mark `.panel p` hover-only.
+        let mut resting: Vec<&str> = Vec::new();
+        let mut hovered: Vec<&str> = Vec::new();
+        for p in &self.all {
+            if HOVER_RE.is_match(&p.selector) {
+                hovered.push(&p.selector);
+            } else {
+                resting.push(&p.selector);
+            }
+        }
+        let mut parent_refs: Vec<String> = Vec::new();
+        if !resting.is_empty() {
+            if let Some(r) = format_parent_ref(&resting) {
+                parent_refs.push(r);
+            }
+        }
+        if !hovered.is_empty() {
+            if let Some(h) = format_parent_ref(&hovered) {
+                parent_refs.push(h);
+            }
+        }
+        (parent_max_spec, parent_refs)
+    }
+}
+
 fn resolve_nested_selectors(
-    parent_selectors: &[ResolvedSelector],
+    parents: &Parents,
     raw_selector_text: &str,
 ) -> Vec<ResolvedSelector> {
     let children: Vec<String> = super::values::split_css_list(raw_selector_text)
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
-    if parent_selectors.is_empty() {
+    if parents.all.is_empty() {
         return children
             .into_iter()
             .map(|selector| ResolvedSelector {
@@ -1156,41 +1212,12 @@ fn resolve_nested_selectors(
             })
             .collect();
     }
-    let parent_max_spec = parent_selectors
-        .iter()
-        .map(|p| {
-            p.specificity
-                .unwrap_or_else(|| nested_child_specificity(&p.selector, [0, 0, 0], 0))
-        })
-        .max()
-        .unwrap_or([0, 0, 0]);
-
-    // Partition resting vs. `:hover` parents so mixed lists like
-    // `.card:hover, .panel { p { ... } }` do not mark `.panel p` hover-only.
-    let mut resting: Vec<&str> = Vec::new();
-    let mut hovered: Vec<&str> = Vec::new();
-    for p in parent_selectors {
-        if HOVER_RE.is_match(&p.selector) {
-            hovered.push(&p.selector);
-        } else {
-            resting.push(&p.selector);
-        }
-    }
-    let mut parent_refs: Vec<String> = Vec::new();
-    if !resting.is_empty() {
-        if let Some(r) = format_parent_ref(&resting) {
-            parent_refs.push(r);
-        }
-    }
-    if !hovered.is_empty() {
-        if let Some(h) = format_parent_ref(&hovered) {
-            parent_refs.push(h);
-        }
-    }
+    let (parent_max_spec, parent_refs) = parents.as_read();
+    let parent_max_spec = *parent_max_spec;
 
     let mut resolved: Vec<ResolvedSelector> = Vec::new();
     for child in &children {
-        for parent_ref in &parent_refs {
+        for parent_ref in parent_refs {
             if resolved.len() >= MAX_NESTED_SELECTORS {
                 return resolved;
             }
@@ -1296,14 +1323,14 @@ fn walk_list(
     order: &mut i64,
     url_base: Option<&UrlBase>,
 ) {
-    walk_list_nested(list, at_rule_stack, &[], rules, order, url_base, 0);
+    walk_list_nested(list, at_rule_stack, &Parents::default(), rules, order, url_base, 0);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn walk_style_children(
     children: &[Node],
     at_rule_stack: &[String],
-    selectors: &[ResolvedSelector],
+    selectors: &Parents,
     emit_if_empty: bool,
     rules: &mut Rules,
     order: &mut i64,
@@ -1314,7 +1341,9 @@ fn walk_style_children(
         return;
     }
     let mut pending: Vec<RuleDecl> = Vec::new();
-    let (mut saw_nested, mut emitted) = (false, false);
+    let mut saw_nested = false;
+    // An at-rule in a rule that is in no other has the selectors of that one again.
+    let mut emitted = !emit_if_empty && selectors.all.iter().any(|entry| entry.specificity.is_none());
     for child in children {
         match child {
             Node::Declaration {
@@ -1324,7 +1353,7 @@ fn walk_style_children(
             } => push_declaration(&mut pending, important, property, value, url_base),
             Node::Rule { .. } | Node::Atrule { .. } => {
                 if !pending.is_empty() {
-                    emit_rules_for_selectors(selectors, std::mem::take(&mut pending), std::mem::replace(&mut emitted, true), rules, order);
+                    emit_rules_for_selectors(&selectors.all, std::mem::take(&mut pending), std::mem::replace(&mut emitted, true), rules, order);
                 }
                 saw_nested = true;
                 walk_list_nested(
@@ -1341,14 +1370,14 @@ fn walk_style_children(
         }
     }
     if !pending.is_empty() || (emit_if_empty && !saw_nested) {
-        emit_rules_for_selectors(selectors, pending, emitted, rules, order);
+        emit_rules_for_selectors(&selectors.all, pending, emitted, rules, order);
     }
 }
 
 fn walk_list_nested(
     list: &[Node],
     at_rule_stack: &[String],
-    parent_selectors: &[ResolvedSelector],
+    parents: &Parents,
     rules: &mut Rules,
     order: &mut i64,
     url_base: Option<&UrlBase>,
@@ -1368,8 +1397,8 @@ fn walk_list_nested(
                 }
                 let selector_text = csstree::generate(prelude);
                 let selector_text = js::trim(&selector_text);
-                let own_selectors = resolve_nested_selectors(parent_selectors, selector_text);
-                if own_selectors.is_empty() {
+                let own_selectors = Parents::new(resolve_nested_selectors(parents, selector_text));
+                if own_selectors.all.is_empty() {
                     continue;
                 }
                 if let Node::Block { children } = &**block {
@@ -1377,14 +1406,14 @@ fn walk_list_nested(
                         children,
                         at_rule_stack,
                         &own_selectors,
-                        parent_selectors.is_empty(),
+                        parents.all.is_empty(),
                         rules,
                         order,
                         url_base,
                         depth,
                     );
-                } else if parent_selectors.is_empty() {
-                    emit_rules_for_selectors(&own_selectors, Vec::new(), false, rules, order);
+                } else if parents.all.is_empty() {
+                    emit_rules_for_selectors(&own_selectors.all, Vec::new(), false, rules, order);
                 }
             }
             Node::Atrule {
@@ -1397,11 +1426,11 @@ fn walk_list_nested(
                     if let Node::Block { children } = &**block {
                         let mut stack: Vec<String> = at_rule_stack.to_vec();
                         stack.push(lower);
-                        if parent_selectors.is_empty() {
+                        if parents.all.is_empty() {
                             walk_list_nested(
                                 children,
                                 &stack,
-                                &[],
+                                parents,
                                 rules,
                                 order,
                                 url_base,
@@ -1411,7 +1440,7 @@ fn walk_list_nested(
                             walk_style_children(
                                 children,
                                 &stack,
-                                parent_selectors,
+                                parents,
                                 false,
                                 rules,
                                 order,
@@ -1439,13 +1468,18 @@ mod nested_text_tests {
         assert!(2_000 * 4_000 > 4 * NESTED_TEXT_A_BYTE * long.len(), "control: without the limit it is far more");
         assert!(text(&long) <= MAX_NESTED_SELECTOR_BYTES + NESTED_TEXT_A_BYTE * long.len(), "{}", text(&long));
         // So it is for a rule whose declarations are between the rules in it: one long selector, and a list of short ones.
+        let start = std::time::Instant::now();
         for selector in [format!(".{}", "x".repeat(60_000)), ".a,".repeat(20_000) + ".a"] {
-            let long = format!("{selector}{{{}}}", "color:red;&{top:0}".repeat(3_000));
-            assert!(3_000 * selector.len() > 4 * NESTED_TEXT_A_BYTE * long.len(), "control: without the limit it is far more");
-            assert!(text(&long) <= 2 * selector.len() + MAX_NESTED_SELECTOR_BYTES + NESTED_TEXT_A_BYTE * long.len(), "{}", text(&long));
+            for inner in ["color:red;&{top:0}", "@media screen{top:0}"] {
+                let long = format!("{selector}{{{}}}", inner.repeat(3_000));
+                assert!(3_000 * selector.len() > 4 * NESTED_TEXT_A_BYTE * long.len(), "control: without the limit it is far more");
+                assert!(text(&long) <= 2 * selector.len() + MAX_NESTED_SELECTOR_BYTES + NESTED_TEXT_A_BYTE * long.len(), "{inner} {}", text(&long));
+            }
         }
+        // The selectors are read once for the rules in it: for each of them it took nine minutes in a debug build.
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
         let all = collect_static_css_rules(".a,.b{top:0;i{top:1px}left:0;b{top:2px}right:0}");
-        assert_eq!(all.iter().map(|rule| rule.selector.as_str()).collect::<Vec<_>>().len(), 8, "{all:?}");
+        assert_eq!(all.len(), 8, "{all:?}");
         // What a page writes fits.
         let usual = ".card,.panel{color:red;h2{color:blue}p,li{&:hover{color:green}a{color:red}}}".repeat(500);
         assert_eq!(collect_static_css_rules(&usual).len(), 500 * collect_static_css_rules(&usual[..usual.len() / 500]).len());
