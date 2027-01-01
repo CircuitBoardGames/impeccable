@@ -830,8 +830,8 @@ fn simple_selector_targets(selector: &str) -> Option<Vec<(bool, String)>> {
 struct DataMarks {
     /// By whether it is an id, and its name in lower case.
     tokens: HashMap<(bool, String), bool>,
-    /// By the gradient in an element's `style`, as [`normalize_gradient_args`] gives it.
-    gradients: HashMap<String, bool>,
+    /// By the gradient in an element's `style`.
+    gradients: HashMap<GradientKey, bool>,
 }
 
 impl DataMarks {
@@ -846,8 +846,7 @@ impl DataMarks {
 
     /// The same for the elements with this repeating gradient in their `style` attribute, which has no selector.
     fn has_gradient(&self, grad_args: &str) -> bool {
-        let norm = normalize_gradient_args(grad_args);
-        !norm.is_empty() && self.gradients.get(&norm).is_some_and(|only| *only)
+        gradient_key(grad_args).is_some_and(|key| self.gradients.get(&key).is_some_and(|only| *only))
     }
 }
 
@@ -908,7 +907,8 @@ fn data_marks(html: &str) -> DataMarks {
         }
         if let Some(style_val) = attr_value_ci(attrs, "style") {
             for m in REPEATING_GRADIENT_RE.find_iter(&style_val) {
-                *marks.gradients.entry(normalize_gradient_args(&style_val[m.end()..])).or_insert(true) &= only;
+                let Some(key) = gradient_key(&style_val[m.end()..]) else { continue };
+                *marks.gradients.entry(key).or_insert(true) &= only;
             }
         }
         if !self_closing && !VOID_TAGS.contains(&tag_name.as_str()) {
@@ -947,6 +947,31 @@ fn normalize_gradient_args(s: &str) -> String {
         .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// The most of a gradient that is read to compare it, in bytes. One that has no end reaches to that of the page, and each of many did.
+const MAX_GRADIENT_ARGS: usize = 16 * 1024;
+
+/// What is kept of a gradient to compare it with others: the length of its [`normalize_gradient_args`] and a hash of it, as the texts
+/// of many that lie in one another, or have no end, are the square of the page.
+type GradientKey = (usize, u64);
+
+/// None for a gradient without arguments, and for one longer than `MAX_GRADIENT_ARGS`, which is like no other.
+fn gradient_key(args: &str) -> Option<GradientKey> {
+    use std::hash::{Hash, Hasher};
+    let start = &args[..args.floor_char_boundary(MAX_GRADIENT_ARGS)];
+    let mut depth = 0i32;
+    let is_closed = start.bytes().any(|b| {
+        depth += i32::from(b == b'(') - i32::from(b == b')');
+        depth < 0
+    });
+    if start.len() < args.len() && !is_closed {
+        return None;
+    }
+    let norm = normalize_gradient_args(start);
+    let mut hash = std::hash::DefaultHasher::new();
+    norm.hash(&mut hash);
+    (!norm.is_empty()).then(|| (norm.len(), hash.finish()))
 }
 
 /// The stroke and the fill colours of an SVG `<pattern>` that the page uses.
@@ -1014,7 +1039,7 @@ struct GradientExemptions<'a> {
     enclosing: &'a dyn Fn(usize) -> Option<String>,
     marks: OnceCell<DataMarks>,
     /// The gradients of the rules for a legend, with the place of the first one and whether there are more.
-    legends: OnceCell<HashMap<String, (usize, bool)>>,
+    legends: OnceCell<HashMap<GradientKey, (usize, bool)>>,
     patterns: OnceCell<Vec<PatternColors>>,
     custom_props: OnceCell<crate::checks::css_scan::CustomProps>,
 }
@@ -1032,13 +1057,14 @@ impl<'a> GradientExemptions<'a> {
         }
     }
 
-    fn legend_gradients(&self) -> HashMap<String, (usize, bool)> {
+    fn legend_gradients(&self) -> HashMap<GradientKey, (usize, bool)> {
         let mut all = HashMap::new();
         for m in REPEATING_GRADIENT_RE.find_iter(self.style_text) {
             let Some(selector) = (self.enclosing)(m.start()) else { continue };
             let lower = strip_negation_pseudos(&selector);
             if has_ident_token(&lower, "legend") || has_ident_token(&lower, "swatch") || has_ident_token(&lower, "key") {
-                all.entry(normalize_gradient_args(&self.style_text[m.end()..])).and_modify(|(_, more)| *more = true).or_insert((m.start(), false));
+                let Some(key) = gradient_key(&self.style_text[m.end()..]) else { continue };
+                all.entry(key).and_modify(|(_, more)| *more = true).or_insert((m.start(), false));
             }
         }
         all
@@ -1050,7 +1076,7 @@ impl<'a> GradientExemptions<'a> {
     /// / small hatched `<svg>` key swatch sharing the hatch's stroke/ground colors).
     fn matches_legend_pattern(&self, grad_start: usize, grad_args: &str) -> bool {
         // 1. CSS-to-CSS: another legend/key/swatch rule carries the same normalized gradient.
-        let legend = self.legends.get_or_init(|| self.legend_gradients()).get(&normalize_gradient_args(grad_args));
+        let legend = gradient_key(grad_args).and_then(|key| self.legends.get_or_init(|| self.legend_gradients()).get(&key));
         if legend.is_some_and(|(first, more)| *more || *first != grad_start) {
             return true;
         }
@@ -1736,6 +1762,85 @@ mod tests {
                <svg><defs><pattern id="water" width="10" height="10"><rect width="10" height="10" fill="#edcb5f"/><path d="M0 10L10 0" stroke="#2563eb"/></pattern></defs><rect fill="url(#water)" width="34" height="22"/></svg>
                <section class="hero"><h1>Launch</h1></section>"##
         ));
+    }
+
+    /// What is read once for the page (impeccable#165) says of each gradient what reading all of the page for it says.
+    #[test]
+    fn the_kept_exemptions_are_those_of_a_reading_for_each_gradient() {
+        // The elements that `hit` takes: there is one, and each is a data mark or has one within two levels above it.
+        fn only_on_data_marks(html: &str, hit: impl Fn(&str) -> bool) -> bool {
+            let (mut above, mut found): (Vec<(String, bool)>, Vec<bool>) = Default::default();
+            for tag in html.split('<').skip(1).filter_map(|rest| rest.split_once('>')).map(|(tag, _)| tag) {
+                if let Some(name) = tag.strip_prefix('/') {
+                    let at = above.iter().rposition(|(open, _)| open == name).unwrap();
+                    above.truncate(at);
+                    continue;
+                }
+                let (name, attrs) = tag.split_once(' ').unwrap_or((tag, ""));
+                let is_mark = html_tag_is_data_mark_container(name, attrs);
+                if hit(attrs) {
+                    found.push(is_mark || above.iter().rev().take(2).any(|(_, mark)| *mark));
+                }
+                above.push((name.to_string(), is_mark));
+            }
+            !found.is_empty() && found.iter().all(|only| *only)
+        }
+        let enclosing = |css: &str, at: usize| {
+            let open = css[..at].rfind(['{', '"'])?;
+            css[open..].starts_with('{').then(|| css[css[..open].rfind('}').map_or(0, |end| end + 1)..open].trim().to_string())
+        };
+        let gradients = |css: &str| REPEATING_GRADIENT_RE.find_iter(css).map(|m| (m.start(), m.end())).collect::<Vec<_>>();
+        let plain = |html: &str, css: &str, (start, end): (usize, usize)| {
+            let norm = normalize_gradient_args(&css[end..]);
+            let is_same = |text: &str, from: usize| normalize_gradient_args(&text[from..]) == norm;
+            let is_mark = match enclosing(css, start) {
+                Some(selector) => selector_is_data_mark_or_legend(&selector) || simple_selector_targets(&selector).is_some_and(|targets| {
+                    only_on_data_marks(html, |attrs| targets.iter().any(|(is_id, name)| match is_id {
+                        true => attr_value_ci(attrs, "id").is_some_and(|id| id.trim().eq_ignore_ascii_case(name)),
+                        false => attr_value_ci(attrs, "class").is_some_and(|all| all.split_whitespace().any(|class| class.eq_ignore_ascii_case(name))),
+                    }))
+                }),
+                None => only_on_data_marks(html, |attrs| attr_value_ci(attrs, "style").is_some_and(|style| gradients(&style).iter().any(|(_, from)| is_same(&style, *from)))),
+            };
+            is_mark || gradients(css).iter().any(|(other, from)| {
+                *other != start && is_same(css, *from) && enclosing(css, *other).is_some_and(|selector| {
+                    let lower = strip_negation_pseudos(&selector);
+                    ["legend", "swatch", "key"].iter().any(|word| has_ident_token(&lower, word))
+                })
+            })
+        };
+        let mut seed = 7usize;
+        let mut pick = |all: &[&'static str]| {
+            seed = (seed * 1_103_515_245 + 12_345) % (1 << 31);
+            all[(seed >> 12) % all.len()]
+        };
+        let selectors = [".a", ".A", "#b", "#B:hover", "section .c", ".a, #b", ".c.a", "div", ".key .k", ".swatch", "p:not(.legend)", ".é"];
+        // The second is the first for a browser; the last two have no end.
+        let args = ["(45deg,red 0 2px,#fff 2px 4px)", "( 45DEG , Red  0 2px,#FFF 2px 4px )", "(0deg,red 0 2px,#fff 2px 4px)", "(red,var(--x) 3px)", "()", "(red", "(red,(blue"];
+        let wrappers = ["progress", "div", "section", "div class='legend'", "figure role='img'", "div role='progressbar'"];
+        let names = ["class='a'", "class='A c'", "id='b'", "id=' B ' class='c'", "class='a é'", "class='k'", ""];
+        let (mut exempt, mut reported) = (0, 0);
+        for _ in 0..400 {
+            let mut css: String = (0..4).map(|_| format!("{}{{background:repeating-linear-gradient{}}}", pick(&selectors), pick(&args))).collect();
+            let mut html = String::new();
+            for _ in 0..4 {
+                let (outer, inner) = (pick(&wrappers), pick(&["div", "section"]));
+                let style = match pick(&["", "x"]) {
+                    "" => String::new(),
+                    _ => format!(" style=\"background:repeating-linear-gradient{}\"", pick(&args)),
+                };
+                css += &format!("\n{style}");
+                html += &format!("<{outer}><{inner}><p {}{style}></p></{inner}></{}>", pick(&names), outer.split(' ').next().unwrap());
+            }
+            let enclosing = |at: usize| enclosing(&css, at);
+            let kept = GradientExemptions::new(&html, &css, &enclosing);
+            for (start, end) in gradients(&css) {
+                let is_exempt = kept.is_exempt(start, &css[end..], enclosing(start).as_deref());
+                assert_eq!(is_exempt, plain(&html, &css, (start, end)), "{} in\n{css}\n{html}", &css[start..]);
+                *(if is_exempt { &mut exempt } else { &mut reported }) += 1;
+            }
+        }
+        assert!(exempt > 300 && reported > 300, "{exempt} {reported}");
     }
 
     /// auradeballet.com's "official theater" and globaltimes.cn's "Southern

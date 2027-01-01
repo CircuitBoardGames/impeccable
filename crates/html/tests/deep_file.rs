@@ -421,6 +421,35 @@ fn many_gradients_of_data_marks_find_what_exempts_them() {
     }
 }
 
+/// Each gradient that has no end reached to that of the page, and was kept as text: 3.8 GB for 600 KB. In a string, the brackets do not
+/// count against the limit for nesting.
+#[test]
+fn many_gradients_without_an_end_do_not_fill_the_memory() {
+    passes_in_a_child("gradients_without_an_end");
+}
+
+#[test]
+#[ignore = "run by many_gradients_without_an_end_do_not_fill_the_memory"]
+fn gradients_without_an_end() {
+    let stripes = "repeating-linear-gradient(45deg,#c00 0 2px,#fff 2px 4px)";
+    let in_a_string = |rules: String| format!(".hero{{background:{stripes}}}a{{content:\"}}{rules}\"}}");
+    let open = many(10_000, |i| format!(".key .l{i}{{background:repeating-linear-gradient(red}}"));
+    let nested = format!(".key{{background:{}{}}}", many(10_000, |i| format!("repeating-linear-gradient(#{i:06x},")), ")".repeat(10_000));
+    for rules in [open, nested] {
+        assert_eq!(times("repeating-stripes-gradient", &in_time(&in_a_string(rules), "")), 1);
+    }
+    // And those that have one are compared as before.
+    let key = format!(".key{{background:{}}}", stripes.replace(',', " ,  "));
+    assert_eq!(times("repeating-stripes-gradient", &in_time(&in_a_string(key), "")), 0);
+    if cfg!(target_os = "linux") {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let peak: usize = status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.trim().strip_suffix(" kB")?.parse().ok()).unwrap();
+        assert!(peak < 700 * 1024, "{} MB", peak / 1024);
+        eprintln!("peak {} MB", peak / 1024);
+    }
+    println!("{SCANNED}");
+}
+
 /// What is known of the rows of a selector is kept by its name as it is written, with its state.
 #[test]
 fn each_rule_for_a_row_in_a_state_is_found() {
