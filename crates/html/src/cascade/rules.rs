@@ -803,6 +803,8 @@ const MAX_NESTED_SELECTORS: usize = 64;
 /// What the text of all nested selectors of a sheet may take, for each byte of it. Each can repeat 4,096 bytes of its parent, so short
 /// rules in a long one could else take a thousand times the file (as in impeccable#160). What is over it is left out.
 const NESTED_TEXT_A_BYTE: usize = 64;
+/// What a selector that is there again takes of it beside its text: a list of thousands of short ones is no less.
+const A_SHORT_SELECTOR: usize = 32;
 
 /// The rules of a sheet, with the room that is left for the text of its nested selectors.
 struct Rules {
@@ -1223,6 +1225,7 @@ fn resolve_nested_selectors(
 fn emit_rules_for_selectors(
     selectors: &[ResolvedSelector],
     declarations: Vec<RuleDecl>,
+    again: bool,
     rules: &mut Rules,
     order: &mut i64,
 ) {
@@ -1232,8 +1235,10 @@ fn emit_rules_for_selectors(
         if selector.is_empty() {
             continue;
         }
-        if entry.specificity.is_some() {
-            let Some(room) = rules.nested_room.checked_sub(selector.len()) else { continue };
+        // A rule with others in it is one more rule for each run of its declarations, with all of its selectors again.
+        if again || entry.specificity.is_some() {
+            let size = selector.len() + if again { A_SHORT_SELECTOR } else { 0 };
+            let Some(room) = rules.nested_room.checked_sub(size) else { continue };
             rules.nested_room = room;
         }
         // :hover rules can't be matched statically as-is (no
@@ -1309,7 +1314,7 @@ fn walk_style_children(
         return;
     }
     let mut pending: Vec<RuleDecl> = Vec::new();
-    let mut saw_nested = false;
+    let (mut saw_nested, mut emitted) = (false, false);
     for child in children {
         match child {
             Node::Declaration {
@@ -1319,7 +1324,7 @@ fn walk_style_children(
             } => push_declaration(&mut pending, important, property, value, url_base),
             Node::Rule { .. } | Node::Atrule { .. } => {
                 if !pending.is_empty() {
-                    emit_rules_for_selectors(selectors, std::mem::take(&mut pending), rules, order);
+                    emit_rules_for_selectors(selectors, std::mem::take(&mut pending), std::mem::replace(&mut emitted, true), rules, order);
                 }
                 saw_nested = true;
                 walk_list_nested(
@@ -1336,7 +1341,7 @@ fn walk_style_children(
         }
     }
     if !pending.is_empty() || (emit_if_empty && !saw_nested) {
-        emit_rules_for_selectors(selectors, pending, rules, order);
+        emit_rules_for_selectors(selectors, pending, emitted, rules, order);
     }
 }
 
@@ -1379,7 +1384,7 @@ fn walk_list_nested(
                         depth,
                     );
                 } else if parent_selectors.is_empty() {
-                    emit_rules_for_selectors(&own_selectors, Vec::new(), rules, order);
+                    emit_rules_for_selectors(&own_selectors, Vec::new(), false, rules, order);
                 }
             }
             Node::Atrule {
@@ -1433,6 +1438,14 @@ mod nested_text_tests {
         let long = format!(".{}{{{}}}", "x".repeat(4_000), "b{color:red}".repeat(2_000));
         assert!(2_000 * 4_000 > 4 * NESTED_TEXT_A_BYTE * long.len(), "control: without the limit it is far more");
         assert!(text(&long) <= MAX_NESTED_SELECTOR_BYTES + NESTED_TEXT_A_BYTE * long.len(), "{}", text(&long));
+        // So it is for a rule whose declarations are between the rules in it: one long selector, and a list of short ones.
+        for selector in [format!(".{}", "x".repeat(60_000)), ".a,".repeat(20_000) + ".a"] {
+            let long = format!("{selector}{{{}}}", "color:red;&{top:0}".repeat(3_000));
+            assert!(3_000 * selector.len() > 4 * NESTED_TEXT_A_BYTE * long.len(), "control: without the limit it is far more");
+            assert!(text(&long) <= 2 * selector.len() + MAX_NESTED_SELECTOR_BYTES + NESTED_TEXT_A_BYTE * long.len(), "{}", text(&long));
+        }
+        let all = collect_static_css_rules(".a,.b{top:0;i{top:1px}left:0;b{top:2px}right:0}");
+        assert_eq!(all.iter().map(|rule| rule.selector.as_str()).collect::<Vec<_>>().len(), 8, "{all:?}");
         // What a page writes fits.
         let usual = ".card,.panel{color:red;h2{color:blue}p,li{&:hover{color:green}a{color:red}}}".repeat(500);
         assert_eq!(collect_static_css_rules(&usual).len(), 500 * collect_static_css_rules(&usual[..usual.len() / 500]).len());

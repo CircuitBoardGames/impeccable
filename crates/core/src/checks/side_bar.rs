@@ -156,25 +156,18 @@ pub fn without_state_pseudos(selector: &str) -> String {
     );
     // A state inside a functional pseudo-class (`:not(:focus)`) is part of
     // what the selector asks of the box and stays.
-    let depth_at = |text: &str, at: usize| {
-        text[..at].chars().fold(0i32, |d, c| match c {
-            '(' => d + 1,
-            ')' => d - 1,
-            _ => d,
-        })
-    };
-    let mut out = selector.to_string();
-    let mut from = 0;
-    while let Some((start, end)) = STATE_RE.find_at(&out, from).map(|m| {
-        (m.start(), m.end() - usize::from(m.as_str().ends_with(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')))
-    }) {
-        if depth_at(&out, start) > 0 {
-            from = end;
-            continue;
-        }
-        out.replace_range(start..end, "");
-        from = start;
+    // The depth goes on from state to state: a list can have thousands of them.
+    let mut out = String::with_capacity(selector.len());
+    let (mut depth, mut from) = (0i32, 0);
+    while let Some(m) = STATE_RE.find_at(selector, from) {
+        let after = m.as_str().chars().next_back().filter(|c| !c.is_ascii_alphanumeric() && *c != '-' && *c != '_');
+        let end = m.end() - after.map_or(0, char::len_utf8);
+        let before = &selector[from..m.start()];
+        depth += before.matches('(').count() as i32 - before.matches(')').count() as i32;
+        out.push_str(if depth > 0 { &selector[from..end] } else { before });
+        from = end;
     }
+    out.push_str(&selector[from..]);
     out
 }
 
@@ -525,6 +518,25 @@ pub fn scan_css_text_for_side_bars_with(content: &str, state_borders: bool) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_state_of_a_selector_goes_except_in_brackets() {
+        for (selector, rest) in [
+            ("a:hover", "a"),
+            ("a:HOVER:focus-within, b:focus-visible > i:hover", "a, b > i"),
+            ("a:not(:focus):hover b:is(:hover, :active):target", "a:not(:focus) b:is(:hover, :active)"),
+            ("a:hover-x, a:hoverable, a:hover\u{e9}", "a:hover-x, a:hoverable, a\u{e9}"),
+            ("a):hover (b:hover) c:hover", "a) (b) c"),
+            ("", ""),
+        ] {
+            assert_eq!(without_state_pseudos(selector), rest, "{selector}");
+        }
+        // The text before each of them was counted again: a minute and more in a debug build.
+        let start = std::time::Instant::now();
+        assert_eq!(without_state_pseudos(&"a:hover,".repeat(60_000)), "a,".repeat(60_000));
+        assert_eq!(without_state_pseudos(&"b:not(:hover)".repeat(60_000)).len(), 13 * 60_000);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
 
     fn snippets(css: &str) -> Vec<String> {
         scan_css_text_for_side_bars(css).into_iter().map(|f| f.snippet).collect()

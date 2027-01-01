@@ -14,6 +14,8 @@ use crate::js::{self, ci, math_round, number_to_string, parse_float, parse_int, 
 use crate::js_ext_a::{advance_utf16, is_word_byte, retreat_utf16};
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::cell::OnceCell;
+use std::collections::HashMap;
 
 /// The corpora type is shared; re-exported so `checks::html_patterns` stays
 /// one path.
@@ -822,20 +824,40 @@ fn simple_selector_targets(selector: &str) -> Option<Vec<(bool, String)>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// In static HTML, check whether every element matching `selector` sits inside
-/// a progress/meter/chart/legend data-mark container (within 2 ancestors).
-fn html_elements_for_selector_are_data_marks(html: &str, selector: &str) -> bool {
-    let Some(targets) = simple_selector_targets(selector) else {
-        return false;
-    };
-    if html.is_empty() {
-        return false;
+/// In static HTML, which classes, ids and inline repeating gradients are only on elements inside
+/// a progress/meter/chart/legend data-mark container (within 2 ancestors): read once for all gradients of the page (impeccable#165).
+#[derive(Default)]
+struct DataMarks {
+    /// By whether it is an id, and its name in lower case.
+    tokens: HashMap<(bool, String), bool>,
+    /// By the gradient in an element's `style`, as [`normalize_gradient_args`] gives it.
+    gradients: HashMap<String, bool>,
+}
+
+impl DataMarks {
+    /// Whether the page has elements that `selector` can match, and all of them are data marks.
+    fn has_selector(&self, selector: &str) -> bool {
+        let Some(targets) = simple_selector_targets(selector) else {
+            return false;
+        };
+        let mut found = targets.iter().filter_map(|target| self.tokens.get(target)).peekable();
+        found.peek().is_some() && found.all(|only| *only)
     }
+
+    /// The same for the elements with this repeating gradient in their `style` attribute, which has no selector.
+    fn has_gradient(&self, grad_args: &str) -> bool {
+        let norm = normalize_gradient_args(grad_args);
+        !norm.is_empty() && self.gradients.get(&norm).is_some_and(|only| *only)
+    }
+}
+
+fn data_marks(html: &str) -> DataMarks {
+    let mut marks = DataMarks::default();
+    let lower_html = html.to_ascii_lowercase();
     const VOID_TAGS: &[&str] = &[
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
     ];
     let mut stack: Vec<(String, bool)> = Vec::new();
-    let mut matched_any = false;
     let bytes = html.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -872,33 +894,28 @@ fn html_elements_for_selector_are_data_marks(html: &str, selector: &str) -> bool
         // Skip raw text inside `<style>` / `<script>` blocks.
         if matches!(tag_name.as_str(), "style" | "script") && !self_closing {
             let closer = format!("</{tag_name}");
-            let lower_tail = html[i..].to_ascii_lowercase();
-            if let Some(end) = lower_tail.find(&closer) {
+            if let Some(end) = lower_html[i..].find(&closer) {
                 i += end;
             }
             continue;
         }
         let is_dm = html_tag_is_data_mark_container(&tag_name, attrs);
-        let hits_target = targets.iter().any(|(is_id, tok)| {
-            if *is_id {
-                attr_value_ci(attrs, "id").is_some_and(|v| v.trim().eq_ignore_ascii_case(tok))
-            } else {
-                attr_value_ci(attrs, "class")
-                    .is_some_and(|v| v.split_whitespace().any(|c| c.eq_ignore_ascii_case(tok)))
-            }
-        });
-        if hits_target {
-            matched_any = true;
-            let ancestor_dm = stack.iter().rev().take(2).any(|(_, dm)| *dm);
-            if !is_dm && !ancestor_dm {
-                return false;
+        let only = is_dm || stack.iter().rev().take(2).any(|(_, dm)| *dm);
+        let id = attr_value_ci(attrs, "id").map(|v| (true, v.trim().to_ascii_lowercase()));
+        let classes = attr_value_ci(attrs, "class").unwrap_or_default();
+        for token in id.into_iter().chain(classes.split_whitespace().map(|c| (false, c.to_ascii_lowercase()))) {
+            *marks.tokens.entry(token).or_insert(true) &= only;
+        }
+        if let Some(style_val) = attr_value_ci(attrs, "style") {
+            for m in REPEATING_GRADIENT_RE.find_iter(&style_val) {
+                *marks.gradients.entry(normalize_gradient_args(&style_val[m.end()..])).or_insert(true) &= only;
             }
         }
         if !self_closing && !VOID_TAGS.contains(&tag_name.as_str()) {
             stack.push((tag_name, is_dm));
         }
     }
-    matched_any
+    marks
 }
 
 fn extract_gradient_colors(args: &str, custom_props: &crate::checks::css_scan::CustomProps) -> Vec<crate::color::Rgba> {
@@ -932,135 +949,11 @@ fn normalize_gradient_args(s: &str) -> String {
         .join(",")
 }
 
-/// For a repeating gradient written in an inline `style="..."` attribute (no
-/// CSS selector), check whether every HTML element whose `style` carries that
-/// gradient sits inside a progress/meter/chart/legend data-mark container
-/// (within 2 ancestors).
-fn html_inline_gradient_elements_are_data_marks(html: &str, grad_args: &str) -> bool {
-    if html.is_empty() {
-        return false;
-    }
-    let my_norm = normalize_gradient_args(grad_args);
-    if my_norm.is_empty() {
-        return false;
-    }
-    const VOID_TAGS: &[&str] = &[
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
-    ];
-    let mut stack: Vec<(String, bool)> = Vec::new();
-    let mut matched_any = false;
-    let bytes = html.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let Some(rel) = html[i..].find('<') else { break };
-        i += rel;
-        if html[i..].starts_with("<!--") {
-            match html[i + 4..].find("-->") {
-                Some(end) => {
-                    i += 4 + end + 3;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        let Some(gt_rel) = html[i..].find('>') else { break };
-        let tag_body = html[i + 1..i + gt_rel].trim();
-        i += gt_rel + 1;
-        if tag_body.is_empty() || tag_body.starts_with('!') || tag_body.starts_with('?') {
-            continue;
-        }
-        if let Some(close) = tag_body.strip_prefix('/') {
-            let cname = close.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-            if let Some(pos) = stack.iter().rposition(|(t, _)| *t == cname) {
-                stack.truncate(pos);
-            }
-            continue;
-        }
-        let self_closing = tag_body.ends_with('/');
-        let name_end = tag_body
-            .find(|c: char| c.is_ascii_whitespace() || c == '/')
-            .unwrap_or(tag_body.len());
-        let tag_name = tag_body[..name_end].to_ascii_lowercase();
-        let attrs = &tag_body[name_end..];
-        if matches!(tag_name.as_str(), "style" | "script") && !self_closing {
-            let closer = format!("</{tag_name}");
-            let lower_tail = html[i..].to_ascii_lowercase();
-            if let Some(end) = lower_tail.find(&closer) {
-                i += end;
-            }
-            continue;
-        }
-        let is_dm = html_tag_is_data_mark_container(&tag_name, attrs);
-        if let Some(style_val) = attr_value_ci(attrs, "style") {
-            let has_matching_grad = REPEATING_GRADIENT_RE
-                .find_iter(&style_val)
-                .any(|m| normalize_gradient_args(&style_val[m.end()..]) == my_norm);
-            if has_matching_grad {
-                matched_any = true;
-                let ancestor_dm = stack.iter().rev().take(2).any(|(_, dm)| *dm);
-                if !is_dm && !ancestor_dm {
-                    return false;
-                }
-            }
-        }
-        if !self_closing && !VOID_TAGS.contains(&tag_name.as_str()) {
-            stack.push((tag_name, is_dm));
-        }
-    }
-    matched_any
-}
+/// The stroke and the fill colours of an SVG `<pattern>` that the page uses.
+type PatternColors = (Vec<crate::color::Rgba>, Vec<crate::color::Rgba>);
 
-/// Whether the repeating-gradient starting at `grad_start` in `style_text`
-/// repeats a hatched pattern already used in a page key/legend (either via a
-/// legend CSS rule with the same normalized gradient, or via an SVG `<pattern>`
-/// / small hatched `<svg>` key swatch sharing the hatch's stroke/ground colors).
-/// `enclosing` names the rule around a place of `style_text`; it reads the
-/// text once for all of them (impeccable#165).
-fn repeating_gradient_matches_legend_pattern(
-    html: &str,
-    style_text: &str,
-    grad_start: usize,
-    grad_args: &str,
-    enclosing: &dyn Fn(usize) -> Option<String>,
-) -> bool {
-    // 1. CSS-to-CSS: another legend/key/swatch rule carries the same normalized gradient.
-    let my_norm = normalize_gradient_args(grad_args);
-    for m in REPEATING_GRADIENT_RE.find_iter(style_text) {
-        if m.start() == grad_start {
-            continue;
-        }
-        if let Some(other_sel) = enclosing(m.start()) {
-            let ol = strip_negation_pseudos(&other_sel);
-            if (has_ident_token(&ol, "legend") || has_ident_token(&ol, "swatch") || has_ident_token(&ol, "key"))
-                && normalize_gradient_args(&style_text[m.end()..]) == my_norm
-            {
-                return true;
-            }
-        }
-    }
-    if html.is_empty() {
-        return false;
-    }
-
-    // 2. CSS-to-SVG `<pattern>` or compact legend `<svg>` swatch with matching hatch colors.
-    let custom_props = crate::checks::css_scan::collect_css_custom_props(style_text);
-    let stripe_colors = extract_gradient_colors(grad_args, &custom_props);
-    if stripe_colors.is_empty() {
-        return false;
-    }
-    // Also read any solid base color in the same declaration before the gradient
-    // (e.g. `background: var(--frame) repeating-linear-gradient(...)`).
-    let decl_start = style_text[..grad_start].rfind([';', '{']).map_or(0, |p| p + 1);
-    let decl_prefix = &style_text[decl_start..grad_start];
-    let decl_val = decl_prefix.split_once(':').map_or(decl_prefix, |(_, v)| v);
-    let base_colors: Vec<crate::color::Rgba> = crate::checks::css_scan::split_top_level(decl_val, char::is_whitespace)
-        .into_iter()
-        .filter_map(|tok| {
-            let resolved = crate::checks::css_scan::resolve_var_refs(tok, &custom_props);
-            crate::color::parse_any_color(Some(&resolved)).filter(|c| c.alpha_or_one() > 0.05)
-        })
-        .collect();
-
+fn svg_pattern_colors(html: &str) -> Vec<PatternColors> {
+    let mut all = Vec::new();
     let lower_html = html.to_ascii_lowercase();
     let mut scan = 0usize;
     while let Some(rel) = lower_html[scan..].find("<pattern") {
@@ -1107,48 +1000,117 @@ fn repeating_gradient_matches_legend_pattern(
                 }
             }
         }
-        let stroke_hit = stripe_colors
-            .iter()
-            .any(|&sc| pat_strokes.iter().any(|&ps| rgb_close(sc, ps)));
-        // When the SVG `<pattern>` defines a ground `<rect fill="...">`, require
-        // the CSS hatch to carry the same ground color too so a single shared
-        // stroke hue never silences an unrelated decorative surface.
-        let ground_hit = if pat_fills.is_empty() {
-            stripe_colors
-                .iter()
-                .any(|&sc| color_chroma(sc) >= 20.0 && pat_strokes.iter().any(|&ps| rgb_close(sc, ps)))
-        } else {
-            base_colors
-                .iter()
-                .chain(stripe_colors.iter())
-                .any(|&gc| pat_fills.iter().any(|&pf| rgb_close(gc, pf)))
-        };
-        if stroke_hit && ground_hit {
-            return true;
-        }
+        all.push((pat_strokes, pat_fills));
     }
-    false
+    all
 }
 
-pub(crate) fn repeating_gradient_is_exempt(
-    html: &str,
-    style_text: &str,
-    grad_start: usize,
-    grad_args: &str,
-    selector: Option<&str>,
-    enclosing: &dyn Fn(usize) -> Option<String>,
-) -> bool {
-    if let Some(sel) = selector {
-        if selector_is_data_mark_or_legend(sel) {
-            return true;
+/// What exempts a repeating gradient. All of it is read once for the page, and only when a gradient asks for it: read for each
+/// gradient it took the square of a page whose gradients are all exempt (impeccable#165).
+struct GradientExemptions<'a> {
+    html: &'a str,
+    style_text: &'a str,
+    /// Names the rule around a place of `style_text`.
+    enclosing: &'a dyn Fn(usize) -> Option<String>,
+    marks: OnceCell<DataMarks>,
+    /// The gradients of the rules for a legend, with the place of the first one and whether there are more.
+    legends: OnceCell<HashMap<String, (usize, bool)>>,
+    patterns: OnceCell<Vec<PatternColors>>,
+    custom_props: OnceCell<crate::checks::css_scan::CustomProps>,
+}
+
+impl<'a> GradientExemptions<'a> {
+    fn new(html: &'a str, style_text: &'a str, enclosing: &'a dyn Fn(usize) -> Option<String>) -> Self {
+        GradientExemptions {
+            html,
+            style_text,
+            enclosing,
+            marks: OnceCell::new(),
+            legends: OnceCell::new(),
+            patterns: OnceCell::new(),
+            custom_props: OnceCell::new(),
         }
-        if html_elements_for_selector_are_data_marks(html, sel) {
-            return true;
-        }
-    } else if html_inline_gradient_elements_are_data_marks(html, grad_args) {
-        return true;
     }
-    repeating_gradient_matches_legend_pattern(html, style_text, grad_start, grad_args, enclosing)
+
+    fn legend_gradients(&self) -> HashMap<String, (usize, bool)> {
+        let mut all = HashMap::new();
+        for m in REPEATING_GRADIENT_RE.find_iter(self.style_text) {
+            let Some(selector) = (self.enclosing)(m.start()) else { continue };
+            let lower = strip_negation_pseudos(&selector);
+            if has_ident_token(&lower, "legend") || has_ident_token(&lower, "swatch") || has_ident_token(&lower, "key") {
+                all.entry(normalize_gradient_args(&self.style_text[m.end()..])).and_modify(|(_, more)| *more = true).or_insert((m.start(), false));
+            }
+        }
+        all
+    }
+
+    /// Whether the repeating-gradient starting at `grad_start` in the style text
+    /// repeats a hatched pattern already used in a page key/legend (either via a
+    /// legend CSS rule with the same normalized gradient, or via an SVG `<pattern>`
+    /// / small hatched `<svg>` key swatch sharing the hatch's stroke/ground colors).
+    fn matches_legend_pattern(&self, grad_start: usize, grad_args: &str) -> bool {
+        // 1. CSS-to-CSS: another legend/key/swatch rule carries the same normalized gradient.
+        let legend = self.legends.get_or_init(|| self.legend_gradients()).get(&normalize_gradient_args(grad_args));
+        if legend.is_some_and(|(first, more)| *more || *first != grad_start) {
+            return true;
+        }
+
+        // 2. CSS-to-SVG `<pattern>` or compact legend `<svg>` swatch with matching hatch colors.
+        let patterns = self.patterns.get_or_init(|| svg_pattern_colors(self.html));
+        if patterns.is_empty() {
+            return false;
+        }
+        // A copy, as each gradient has the whole budget for its `var()`.
+        let custom_props = self.custom_props.get_or_init(|| crate::checks::css_scan::collect_css_custom_props(self.style_text)).clone();
+        let stripe_colors = extract_gradient_colors(grad_args, &custom_props);
+        if stripe_colors.is_empty() {
+            return false;
+        }
+        // Also read any solid base color in the same declaration before the gradient
+        // (e.g. `background: var(--frame) repeating-linear-gradient(...)`).
+        let decl_start = self.style_text[..grad_start].rfind([';', '{']).map_or(0, |p| p + 1);
+        let decl_prefix = &self.style_text[decl_start..grad_start];
+        let decl_val = decl_prefix.split_once(':').map_or(decl_prefix, |(_, v)| v);
+        let base_colors: Vec<crate::color::Rgba> = crate::checks::css_scan::split_top_level(decl_val, char::is_whitespace)
+            .into_iter()
+            .filter_map(|tok| {
+                let resolved = crate::checks::css_scan::resolve_var_refs(tok, &custom_props);
+                crate::color::parse_any_color(Some(&resolved)).filter(|c| c.alpha_or_one() > 0.05)
+            })
+            .collect();
+
+        for (pat_strokes, pat_fills) in patterns {
+            let stroke_hit = stripe_colors
+                .iter()
+                .any(|&sc| pat_strokes.iter().any(|&ps| rgb_close(sc, ps)));
+            // When the SVG `<pattern>` defines a ground `<rect fill="...">`, require
+            // the CSS hatch to carry the same ground color too so a single shared
+            // stroke hue never silences an unrelated decorative surface.
+            let ground_hit = if pat_fills.is_empty() {
+                stripe_colors
+                    .iter()
+                    .any(|&sc| color_chroma(sc) >= 20.0 && pat_strokes.iter().any(|&ps| rgb_close(sc, ps)))
+            } else {
+                base_colors
+                    .iter()
+                    .chain(stripe_colors.iter())
+                    .any(|&gc| pat_fills.iter().any(|&pf| rgb_close(gc, pf)))
+            };
+            if stroke_hit && ground_hit {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_exempt(&self, grad_start: usize, grad_args: &str, selector: Option<&str>) -> bool {
+        let marks = || self.marks.get_or_init(|| data_marks(self.html));
+        let is_data_mark = match selector {
+            Some(selector) => selector_is_data_mark_or_legend(selector) || marks().has_selector(selector),
+            None => marks().has_gradient(grad_args),
+        };
+        is_data_mark || self.matches_legend_pattern(grad_start, grad_args)
+    }
 }
 
 /// The words that make "X theater" the dismissive idiom: a practice called a
@@ -1489,6 +1451,7 @@ pub fn check_html_patterns_picking(
     );
 
     // --- Generated-UI tells: repeating-gradient stripes ---
+    let exemptions = GradientExemptions::new(html, style_text, &enclosing);
     findings.extend(
         REPEATING_GRADIENT_RE
             .find_iter(style_text)
@@ -1499,7 +1462,7 @@ pub fn check_html_patterns_picking(
                     return None;
                 }
                 let sel = enclosing(sm.start());
-                if repeating_gradient_is_exempt(html, style_text, sm.start(), args, sel.as_deref(), &enclosing) {
+                if exemptions.is_exempt(sm.start(), args, sel.as_deref()) {
                     return None;
                 }
                 Some(pf(
