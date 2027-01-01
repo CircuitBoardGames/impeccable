@@ -216,7 +216,7 @@ Not for `session_wrapper_exists` or `session_wrapper_unclear`: complete the wrap
 
 ## Handle `accept`
 
-Event: `{id, variantId, _acceptResult, _completionAck}`. Poll already ran `impeccable live-accept --page-url="PAGE_URL"` (scoping staged copy cleanup to the current page) and updated the DOM.
+Event: `{id, variantId, _acceptResult, _completionAck}`. Poll already ran `impeccable live-accept --page-url='PAGE_URL'` (scoping staged copy cleanup to the current page) and updated the DOM.
 
 - `_completionAck.ok !== true`: run `live-status` / `live-resume`, finish cleanup, then `impeccable live-complete --id EVENT_ID` before polling.
 - `handled: true, carbonize: false`: poll again.
