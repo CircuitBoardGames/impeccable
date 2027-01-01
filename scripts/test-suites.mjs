@@ -82,6 +82,7 @@ export const SUITES = {
           'tests/check-loop-release.test.mjs',
           'tests/check-release-environment.test.mjs',
           'tests/launcher-download.test.mjs',
+          'tests/fork-gate.test.mjs',
           'tests/publish-platform-packages.test.mjs',
           'tests/try-branch.test.mjs',
           'tests/release-gates.test.mjs',

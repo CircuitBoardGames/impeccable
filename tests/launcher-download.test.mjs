@@ -32,7 +32,7 @@ async function exercise(t, scenario, planted = []) {
   const launcher = path.join(scripts, name);
   fs.copyFileSync(path.join(ROOT, 'skill/scripts', name), launcher);
   // The launchers verify against the manifest next to them, never the server.
-  const digest = scenario === 'mismatch' ? '0'.repeat(64) : scenario === 'cached-stamp-trusted' ? '1'.repeat(64) : HASH;
+  const digest = ['mismatch', 'cached-refused'].includes(scenario) ? '0'.repeat(64) : scenario === 'cached-stamp-trusted' ? '1'.repeat(64) : HASH;
   if (scenario !== 'no-manifest') {
     const entry = scenario === 'no-manifest-line' ? `9.9.9 ${ASSET} ${digest}` : `0.0.0-test ${ASSET} ${digest}`;
     // A CRLF checkout whose last line has no newline must still match.
@@ -45,7 +45,7 @@ async function exercise(t, scenario, planted = []) {
     fs.mkdirSync(cacheDir, { recursive: true });
     const tampered = Buffer.from('#!/bin/sh\necho tampered-engine of another size\n');
     const cachedBin = path.join(cacheDir, BIN);
-    const swapped = ['cached-tampered', 'cached-replaced', 'cached-moved-older'].includes(scenario);
+    const swapped = ['cached-tampered', 'cached-replaced', 'cached-moved-older', 'cached-refused'].includes(scenario);
     fs.writeFileSync(cachedBin, swapped ? tampered : PAYLOAD, { mode: 0o755 });
     // A stamp is trusted only while it holds the manifest digest and the
     // binary's size and is not older than the binary.
@@ -343,6 +343,17 @@ test('launcher re-downloads a cached engine that does not match the manifest', a
   assert.doesNotMatch(result.stdout, /tampered-engine/);
   assert.deepEqual(result.files, [BIN, `${BIN}.verified`]);
   assert.deepEqual(fs.readFileSync(path.join(result.cacheDir, BIN)), PAYLOAD, 'the download replaced the bad file');
+});
+
+// The fork's list names an engine that the release server does not have: what is cached stays, whatever the server sends.
+test('launcher keeps the cached engine when the download is not what the manifest names', async t => {
+  const result = await exercise(t, 'cached-refused');
+  assert.equal(result.status, 127);
+  assert.match(result.stderr, /cannot verify the cached engine/);
+  assert.match(result.stderr, /checksum mismatch downloading/);
+  assert.equal(result.stdout, '');
+  assert.deepEqual(result.files, [BIN]);
+  assert.match(fs.readFileSync(path.join(result.cacheDir, BIN), 'utf8'), /tampered-engine/, 'nothing was moved over it');
 });
 
 for (const [scenario, stamp] of [['cached-empty-stamp', 'is empty'], ['cached-foreign-stamp', 'does not hold the manifest digest'], ['cached-digest-only-stamp', 'predates the size field']]) {
