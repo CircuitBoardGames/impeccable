@@ -245,7 +245,7 @@ impl ImageSampler {
     /// in-page parallelism does not reach across the files of a directory
     /// scan, which the persistent cache covers on repeat runs.
     pub fn decode_ahead(&self, doc: &StaticDocument) {
-        if self.mode != ImageSamples::Decode {
+        if self.mode != ImageSamples::Decode || !self.levels.has_image(doc) {
             return;
         }
         let mut sources: Vec<Rc<ImageSource>> = Vec::new();

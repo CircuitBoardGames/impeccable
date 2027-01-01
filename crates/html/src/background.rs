@@ -7,7 +7,7 @@
 use crate::cascade::csstree::strings::{decode_string, decode_url};
 use crate::cascade::values::{css_call_end, css_string_end, extract_static_color};
 use crate::cascade::StyleValues;
-use crate::dom::StaticElement;
+use crate::dom::{StaticDocument, StaticElement};
 use crate::quality::has_unresolved_var;
 use ego_tree::NodeId;
 use impeccable_core::checks::gradient_geometry as geo;
@@ -27,7 +27,7 @@ use impeccable_core::js;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -1497,16 +1497,26 @@ pub fn analyze_level(cur: &StaticElement<'_>) -> LevelPaint {
 /// elements share their ancestors, and an ancestor's background (a data URI
 /// can run to megabytes) is read once.
 #[derive(Default)]
-pub struct LevelCache(RefCell<HashMap<NodeId, Rc<LevelPaint>>>);
+pub struct LevelCache {
+    levels: RefCell<HashMap<NodeId, Rc<LevelPaint>>>,
+    /// Whether an element of the document paints an image.
+    any_image: OnceCell<bool>,
+}
 
 impl LevelCache {
     fn get(&self, el: &StaticElement<'_>) -> Rc<LevelPaint> {
-        if let Some(hit) = self.0.borrow().get(&el.id()) {
+        if let Some(hit) = self.levels.borrow().get(&el.id()) {
             return hit.clone();
         }
         let paint = Rc::new(analyze_level(el));
-        self.0.borrow_mut().insert(el.id(), paint.clone());
+        self.levels.borrow_mut().insert(el.id(), paint.clone());
         paint
+    }
+
+    /// Most pages have no image behind a text: without this each of their texts was followed up to the root for one.
+    pub(crate) fn has_image(&self, doc: &StaticDocument) -> bool {
+        let paints = |el: &StaticElement<'_>| matches!(&*self.get(el), LevelPaint::Image(_));
+        *self.any_image.get_or_init(|| doc.query_selector_all("*").iter().any(paints))
     }
 }
 
@@ -1570,6 +1580,9 @@ fn parent_ground(cur: &StaticElement<'_>, levels: &LevelCache) -> Option<Rgba> {
 /// the way is one the analytic walk owns (see [`LevelPaint::Opaque`] and
 /// [`LevelPaint::Stop`]) or when no image is reached.
 pub fn find_image_ground(el: &StaticElement<'_>, levels: &LevelCache) -> Option<ImageGround> {
+    if !levels.has_image(el.doc) {
+        return None;
+    }
     let mut current = Some(*el);
     let mut overlays: Vec<(NodeId, Rgba)> = Vec::new();
     while let Some(cur) = current {
