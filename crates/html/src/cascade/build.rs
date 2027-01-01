@@ -311,6 +311,22 @@ pub(crate) fn open_page_file(boundary: &Path, path: &str) -> Option<std::fs::Fil
     file.metadata().is_ok_and(|meta| meta.is_file()).then_some(file)
 }
 
+/// The local stylesheet that `href` of a page in `file_dir` names, and where it is, for who reads it beside the cascade: the same file,
+/// with the same limits. None for one that the cascade refuses. A page can link `/dev/zero`, a FIFO or a file of the user.
+pub fn read_page_stylesheet(file_dir: &Path, href: &str) -> Option<(PathBuf, String)> {
+    if REMOTE_HREF_RE.is_match(href) {
+        return None;
+    }
+    let bounds = page_bounds(file_dir, None);
+    let boundary = bounds.boundary.as_deref()?;
+    let css_path = resolve_linked_css_path(&bounds.dir.to_string_lossy(), href, &boundary.to_string_lossy());
+    if !is_named_as_stylesheet(Path::new(&css_path)) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&read_linked_stylesheet(boundary, &css_path).ok()?).into_owned();
+    (nesting(&text) <= MAX_NESTING).then(|| (css_path.into(), text))
+}
+
 /// A page's CSS as the cascade reads it: the text of every `<style>` element
 /// and every local linked stylesheet, joined with `\n`, plus where each
 /// stylesheet linked from another directory sits in that text. Media filtering

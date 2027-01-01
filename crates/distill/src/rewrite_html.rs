@@ -31,7 +31,7 @@ use impeccable_html::adapters::{
     check_element_hero_eyebrow, check_element_stripe_child, clean_inline_text, scoped_ignore_active,
 };
 use impeccable_html::background::{resolve_background, sv, sv_opt};
-use impeccable_html::cascade::{build_static_style_map, collect_static_css_text};
+use impeccable_html::cascade::{build_static_style_map, collect_static_css_text, read_page_stylesheet};
 use impeccable_html::dom::{StaticDocument, StaticElement};
 use impeccable_html::quality::{collapse_ws, pf0};
 use once_cell::sync::Lazy;
@@ -130,24 +130,10 @@ pub fn rewrite_html_file_with_options(
     for link in doc.query_selector_all("link") {
         let rel = link.get_attribute("rel").unwrap_or("");
         let href = link.get_attribute("href").unwrap_or("");
-        if !rel.to_ascii_lowercase().contains("stylesheet")
-            || href.is_empty()
-            || href.starts_with("http://")
-            || href.starts_with("https://")
-            || href.starts_with("//")
-            || href.starts_with("data:")
-        {
+        if !rel.to_ascii_lowercase().contains("stylesheet") || href.is_empty() {
             continue;
         }
-        let clean_href = href.split(['?', '#']).next().unwrap_or(href);
-        let candidate = file_dir.join(clean_href.trim_start_matches('/'));
-        let fallback = file_dir.join(clean_href);
-        let target = if fallback.exists() {
-            fallback
-        } else {
-            candidate
-        };
-        if let Ok(raw_css) = std::fs::read_to_string(&target) {
+        if let Some((_, raw_css)) = read_page_stylesheet(&file_dir, href) {
             cascaded_rules.extend(parse_css_rules_spanned(&raw_css, 0));
         }
     }

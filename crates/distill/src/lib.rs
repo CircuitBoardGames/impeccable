@@ -26,7 +26,7 @@ pub mod rewrite_html;
 pub mod rewrite_jsx;
 
 use crate::edit::{apply_span_edits, unified_diff, FileOutcome, RunOutcome, RunSummary, SkipRecord, SpanEdit};
-use impeccable_common::Io;
+use impeccable_common::{scan_path::{follow, Way}, Io};
 use impeccable_core::registry::{filter_by_scopes, rule_scopes};
 use impeccable_detect::config::{
     filter_detection_findings, read_detection_config, should_ignore_detection_file, DetectionConfig,
@@ -35,7 +35,7 @@ use impeccable_detect::design_system::{load_design_system_for_target, DesignSyst
 use impeccable_detect::file_system::{uses_html_engine, walk_dir_reporting};
 use impeccable_detect::github_annotations::is_advisory;
 use impeccable_detect::jsp;
-use impeccable_html::cascade::{build_static_style_map, collect_static_css_text};
+use impeccable_html::cascade::{build_static_style_map, collect_static_css_text, read_page_stylesheet};
 use impeccable_html::dom::StaticDocument;
 use impeccable_html::{DesignSystemHook, DetectDesignSystemHook};
 use std::collections::{HashMap, HashSet};
@@ -586,6 +586,7 @@ fn build_linked_css_index(
         // Also collect every local stylesheet text linked by this page (even those
         // outside `files_to_scan`) so sibling CSS files protect shared vars/classes/keyframes.
         let mut all_page_links: Vec<(PathBuf, String)> = Vec::new();
+        let mut hrefs = HashSet::new();
         for el in &index.elements {
             if el.tag_lower != "link" {
                 continue;
@@ -600,19 +601,12 @@ fn build_linked_css_index(
                 continue;
             };
             let href = href_attr.value.trim();
-            if href.is_empty()
-                || href.starts_with("http://")
-                || href.starts_with("https://")
-                || href.starts_with("//")
-                || href.starts_with("data:")
-            {
+            if !hrefs.insert(href) {
                 continue;
             }
-            let clean_href = href.split(['?', '#']).next().unwrap_or(href);
-            let candidate = html_dir.join(clean_href);
-            let canon = canonical_or_raw(&candidate);
-            if !all_page_links.iter().any(|(c, _)| c == &canon) {
-                if let Ok(text) = std::fs::read_to_string(&candidate) {
+            if let Some((path, text)) = read_page_stylesheet(html_dir, href) {
+                let canon = canonical_or_raw(&path);
+                if !all_page_links.iter().any(|(c, _)| c == &canon) {
                     all_page_links.push((canon, text));
                 }
             }
@@ -719,6 +713,11 @@ pub fn execute(opts: &DistillOptions) -> Result<RunOutcome, String> {
             let resolved_path = PathBuf::from(&resolved);
             let stat = std::fs::metadata(&resolved_path)
                 .map_err(|_| format!("cannot access {}", p.display()))?;
+            // As `detect` without --fix, which does not even read what such a link leads to.
+            let home = std::fs::canonicalize(&detect_ctx.home).ok();
+            if follow(&Path::new(&detect_ctx.cwd).join(p), Path::new(&detect_ctx.cwd), home.as_deref()) != Way::Inside {
+                return Err(format!("cannot fix {}: a link on the way to it leads out of the project, or to where cannot be told. Only if the user confirms that they want that place changed, name it by its own path", p.display()));
+            }
             if stat.is_dir() {
                 let mut walk_err: Option<String> = None;
                 let walked = walk_dir_reporting(
@@ -1754,6 +1753,77 @@ mod tests {
 
     fn all_allowed_rules() -> HashSet<String> {
         ALLOWED_RULES.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    const GRID: &str = ".grid-bg{position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,0.08) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,0.08) 1px,transparent 1px);background-size:36px 36px}";
+
+    /// A project with a page, in a folder with what is not of it.
+    #[cfg(unix)]
+    fn project(name: &str, head: &str) -> (PathBuf, PathBuf) {
+        let all = std::env::temp_dir().join(format!("distill-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&all);
+        let dir = all.join("project");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let page = format!("<!doctype html><html><head>{head}</head><body><header><div class=\"grid-bg\"></div><h1>Hello</h1></header></body></html>\n");
+        std::fs::write(dir.join("page.html"), page).unwrap();
+        (all, dir)
+    }
+
+    /// A page can name any file as its stylesheet: the read of a FIFO or of `/dev/zero` never ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_cannot_make_it_read_what_is_no_stylesheet_of_the_project() {
+        let links = |hrefs: &[&str]| hrefs.iter().map(|href| format!("<link rel=stylesheet href='{href}'>")).collect::<String>();
+        let refused = ["fifo.css", "zero.css", "/dev/zero", "../theirs.css", "linked.css", ".env", "long.css"];
+        // The page's own rule, and one of a stylesheet that is fixed too, ask for the others at different places.
+        for (name, head) in [("style", format!("<style>{GRID}</style>")), ("linked", links(&["ours.css"]))] {
+            let (all, dir) = project(name, &(head + &links(&refused)));
+            std::fs::write(dir.join("ours.css"), GRID).unwrap();
+            std::fs::write(all.join("theirs.css"), "p{color:red}").unwrap();
+            std::fs::write(dir.join(".env"), "KEY=1").unwrap();
+            std::fs::File::create(dir.join("long.css")).unwrap().set_len(9 << 20).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(dir.join("fifo.css")).status().unwrap().success());
+            std::os::unix::fs::symlink("/dev/zero", dir.join("zero.css")).unwrap();
+            std::os::unix::fs::symlink("../theirs.css", dir.join("linked.css")).unwrap();
+            let opts = DistillOptions { paths: vec![dir.join("page.html"), dir.join("ours.css")], write: true, ..Default::default() };
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(execute(&opts)));
+            let outcome = ended.recv_timeout(std::time::Duration::from_secs(60)).expect("it ends").unwrap();
+            assert!(outcome.summary.total_edits > 0, "{name}: {outcome:?}");
+            for href in refused {
+                assert!(read_page_stylesheet(&dir, href).is_none(), "{href}");
+            }
+            for href in ["ours.css", "/ours.css?v=1"] {
+                assert!(read_page_stylesheet(&dir, href).is_some_and(|(path, _)| path.ends_with("project/ours.css")), "{href}");
+            }
+            let _ = std::fs::remove_dir_all(&all);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_fixed_through_a_link_out_of_the_project() {
+        let (all, dir) = project("out", "");
+        std::fs::create_dir_all(all.join("theirs")).unwrap();
+        std::fs::create_dir_all(dir.join("pages")).unwrap();
+        let page = format!("<!doctype html><html><head><style>{GRID}</style></head><body><header><div class=\"grid-bg\"></div><h1>Hello</h1></header></body></html>\n");
+        let (theirs, ours) = (all.join("theirs/page.html"), dir.join("pages/page.html"));
+        for file in [&theirs, &ours] {
+            std::fs::write(file, &page).unwrap();
+        }
+        for (to, link) in [("../theirs", "src"), ("../theirs/page.html", "one.html"), ("pages", "same")] {
+            std::os::unix::fs::symlink(to, dir.join(link)).unwrap();
+        }
+        let fix = |path: &str| execute(&DistillOptions { paths: vec![path.into()], write: true, cwd: Some(dir.clone()), ..Default::default() });
+        for path in ["src", "src/page.html", "one.html"] {
+            let said = fix(path).expect_err(path);
+            assert!(said.contains("leads out of the project"), "{path}: {said}");
+        }
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), page);
+        assert_eq!(fix("same").unwrap().summary.files_changed, 1, "a link that stays in the project");
+        assert_ne!(std::fs::read_to_string(&ours).unwrap(), page);
+        assert_eq!(fix(theirs.to_str().unwrap()).unwrap().summary.files_changed, 1, "by its own path");
+        let _ = std::fs::remove_dir_all(&all);
     }
 
     #[test]
