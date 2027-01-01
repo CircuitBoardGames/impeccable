@@ -397,6 +397,8 @@ pub fn agent(url: &str, timeout: Duration) -> ureq::Agent {
 }
 
 pub const CLIENT_HEADER: &str = "X-Impeccable-Client";
+/// `off` on a roll from someone who opted out: the server is told to record nothing for it.
+pub const TELEMETRY_HEADER: &str = "X-Impeccable-Telemetry";
 
 fn version_token(v: &str) -> bool {
     !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))

@@ -171,7 +171,11 @@ fn fetch_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, scope: &str, key: &s
     if remaining.is_zero() || telemetry::offline(env) {
         return None;
     }
-    let res = telemetry::agent(&url, remaining).get(&url).set(telemetry::CLIENT_HEADER, &telemetry::client_header(env, cwd)).call().ok()?;
+    let mut req = telemetry::agent(&url, remaining).get(&url).set(telemetry::CLIENT_HEADER, &telemetry::client_header(env, cwd));
+    if telemetry::telemetry_disabled(env, cwd) {
+        req = req.set(telemetry::TELEMETRY_HEADER, "off");
+    }
+    let res = req.call().ok()?;
     if res.status() < 200 || res.status() >= 300 {
         return None;
     }
@@ -1474,7 +1478,7 @@ mod tests {
             let req = seen.lock().unwrap().last().unwrap().clone();
             assert_eq!(req.0, "GET");
             assert!(req.2.starts_with("impeccable/"));
-            assert_eq!(req.4, "");
+            assert_eq!(req.4, if off { "off" } else { "" });
         }
         // A server that still sends worlds cannot leak them into the roll or ledger.
         let (base, _) = roll_api();
@@ -1801,7 +1805,21 @@ mod tests {
         assert_eq!(tl(&proj).resolve(&tl(&proj).reference("k1").unwrap()).unwrap(), "k1");
         assert_eq!(seed_api(&proj, &skill, &base, &["--kind", "assigned", "--from", "k1", "--scope", "direction"]), "choice ping skipped\n");
         assert!(chosen_bodies(&seen).is_empty());
+        // The server is told to record nothing, whichever way the person opted out, and only then.
+        let header = |extra: &[(&str, &str)]| {
+            let (code, out, err) = seed_api_as(&proj, &skill, &base, &["--scope", "direction", "--from", "k1"], "home", extra);
+            assert!(code == 0 && out.contains("source: api"), "{out}{err}");
+            seen.lock().unwrap().last().unwrap().4.clone()
+        };
+        assert_eq!(header(&[]), "off", "the user config");
+        std::fs::write(home.join(".impeccable/config.json"), r#"{"telemetry": true, "telemetryAnswered": 1}"#).unwrap();
+        assert_eq!(header(&[("DO_NOT_TRACK", "1")]), "off");
+        assert_eq!(header(&[("IMPECCABLE_NO_TELEMETRY", "1")]), "off");
+        assert_eq!(header(&[]), "", "not opted out");
+        std::fs::write(proj.join(".impeccable/config.json"), r#"{"telemetry": false}"#).unwrap();
+        assert_eq!(header(&[]), "off", "the project config");
         // DO_NOT_TRACK=0 is not an opt-out.
+        std::fs::remove_file(proj.join(".impeccable/config.json")).unwrap();
         std::fs::remove_file(home.join(".impeccable/config.json")).unwrap();
         assert!(!telemetry::telemetry_disabled(&Env::from([("DO_NOT_TRACK".into(), "0".into()), ("HOME".into(), home.to_string_lossy().into_owned())]), &proj.to_string_lossy()));
     }
