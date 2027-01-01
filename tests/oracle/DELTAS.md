@@ -7803,3 +7803,24 @@ impeccable#171.
 impeccable#151.
 
 - `live-commit-mock-unreported-file-change`: the mock changes `index.html` and does not report it. The rollback still writes the old text back, and now keeps the changed text in `.impeccable/live/cache/before-rollback.<ID>.json` and names that file. The name is random, so the case puts `<ID>` in its place.
+
+## Recorded 2027-01-01: the merge of upstream df119e726 (skill 4.13.16, engine 0.1.51)
+
+Upstream's `run.mjs` lets a case differ that this file names first in a line, so many of its golden files were behind its own engine.
+Ours are not let off, so they are recorded here. Each was read against its old text.
+
+- Context text, upstream 721ec8c0d, 05f1962b3, c1b7faceb, 9b21c17df and 34f7b2615: `RESOLVED_CONTEXT` is one line without empty fields, surfaces are a list, the directives are shorter, and `AUTONOMY_DIRECTIVE_CHECK`, `SUBAGENT_AUTHORIZATION`, `BUILD_PATH_DEFAULT` and `IMAGE_TOOLS` are gone from `context`: `context-compacted-design`, `context-dir-override`, `context-full-long-product`, `context-full-oversized-design`, `context-full-target-route`, `context-monorepo-target-missing`, `context-seeded-world`, `context-seeded-world-starter-css`, `context-stale-hook-manifest`, `context-launcher-hook-partial`.
+- `IMAGE_TOOLS` is printed after a comp instead (9b21c17df): `genimg-fake-marks-hand-slot`, `genimg-fake-ref-url`.
+- The `Ask first` line of a first roll (7b69f65e1): `seed-direction-local`, `seed-direction-local-count-5`, `seed-direction-local-operate`, `seed-surface-local`, `seed-roll-record-worlds`, `question-update-world-cards`.
+- Single quotes in command templates (334475077): `build-phase-decision-comp-option-one`. With that, no message and no `cleanAcked` for a clean edit (e4ac77223): `hook-config-per-edit-all`, `hook-edit-html-image-cache`, `hook-session-fresh-then-pending-then-stop`.
+- `hooks on` writes the installer's manifests, with `SessionStart` and the guard for a missing launcher (e6c9f9baf, e1a097cb6): `hadmin-on`. Its files are those of `hadmin-on-twice`.
+- The engine's version (db353b0c4): `harnesses-catalog`, `mcp-start-signed-out`.
+- A finding on an element has its line (36120dcac), and the text of `side-tab` (008bbd175): `detect-unreadable-file-in-dir`. Upstream's line, moved by our comment in the fixture: `detect-fixture-json-cramped-padding-edges-html`, `detect-fixture-text-cramped-padding-edges-html`. Our advisory `4.3:1` beside upstream's findings: `detect-fixture-json-low-contrast-pixel-reads-html`, `detect-fixture-text-low-contrast-pixel-reads-html`.
+- The eight sweeps (`detect-dir-*-all-fixtures`, `detect-scope-type`, `detect-scope-layout-text`, `detect-scope-both`, `detect-no-advisory-*`): each finding of the sweep is in the golden file of its own page, and the other way round, but for `linked-url-patterns.html` (entry of 2026-12-24). Of the pages' files only the four above differ from upstream's.
+- Ours: `live-daemon-server-status-poll-complete` has the MAC of each journal line (5f5d8a17e) and `"restored":true`, as on `hub`.
+
+Cases that changed:
+
+- `homeInside` for the cases of upstream that write to or list `.oracle-home`. The home is beside the workspace here, so the engine did not see the saved answer, and the rolls stopped at the usage question. `invocation.test.mjs` now finds such a case.
+- `context-launcher-hook-active`: a `SessionStart` entry, which a wired manifest needs since e6c9f9baf, so that it is the control again. `context-launcher-hook-partial` has it too, and so lacks only `Stop`.
+- `detect-unknown-flag`: `--no-config`. Since 5097f3f76 a file is scanned with the config nearest to it, and this repo's waives `tests/fixtures/**`, so the case found nothing.

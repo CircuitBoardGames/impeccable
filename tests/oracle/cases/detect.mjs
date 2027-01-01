@@ -452,7 +452,8 @@ function Thumb({ url }: { url?: string }) {
       },
       args: ['--no-config', '--json', '.'],
     },
-    { id: 'detect-unknown-flag', verb: 'detect', args: ['--bogus', `<REPO>/tests/fixtures/antipatterns/blinking-cursor.html`], isolateHome: false },
+    // An unknown flag is passed over and the scan goes on. Without `--no-config` this repo's own config waives its fixtures.
+    { id: 'detect-unknown-flag', verb: 'detect', args: ['--bogus', '--no-config', `<REPO>/tests/fixtures/antipatterns/blinking-cursor.html`], isolateHome: false },
     { id: 'detect-bad-viewport', verb: 'detect', args: ['--viewport', 'wide', `<REPO>/tests/fixtures/antipatterns/blinking-cursor.html`], isolateHome: false },
     // --cdp / --target (#951): the flag surface only. Attaching needs a
     // running browser, which the oracle cannot host; crates/browser/tests/

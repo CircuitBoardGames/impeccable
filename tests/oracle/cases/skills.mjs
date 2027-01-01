@@ -21,10 +21,11 @@ export default [
   // --channel (REN-2841): a bad or missing value exits 1 before anything is
   // written; a valid one is saved in the user config (other keys kept) before
   // the update looks for installs, so it sticks even with nothing to update.
-  { id: 'skills-install-channel-unknown', verb: 'install', args: ['--channel', 'nightly', '-y'], files: ['.oracle-home/.impeccable/**'] },
-  { id: 'skills-update-channel-missing-value', verb: 'update', args: ['--channel'], files: ['.oracle-home/.impeccable/**'] },
+  { id: 'skills-install-channel-unknown', homeInside: true, verb: 'install', args: ['--channel', 'nightly', '-y'], files: ['.oracle-home/.impeccable/**'] },
+  { id: 'skills-update-channel-missing-value', homeInside: true, verb: 'update', args: ['--channel'], files: ['.oracle-home/.impeccable/**'] },
   {
     id: 'skills-update-channel-beta-saved',
+    homeInside: true,
     verb: 'update',
     args: ['--channel=beta', '-y'],
     setup: (ws) => {
@@ -52,6 +53,7 @@ export default [
   },
   {
     id: 'loop-disconnect-scoped-json',
+    homeInside: true,
     platforms: ['darwin'],
     verb: 'loop',
     args: ['disconnect', '--agent', 'claude', '--remove-mcp', '--json'],
@@ -70,6 +72,7 @@ export default [
   },
   {
     id: 'loop-connect-check-json',
+    homeInside: true,
     platforms: ['darwin'],
     verb: 'loop',
     args: ['connect', '--check', '--agent', 'claude', '--json'],
@@ -117,6 +120,7 @@ export default [
   // folders without Loop hooks untouched, and reports per-folder had/added/skipped + cliVersion.
   {
     id: 'loop-connect-upgrade-json',
+    homeInside: true,
     platforms: ['darwin'],
     verb: 'loop',
     args: ['connect', '--upgrade', '--agent', 'claude', '--json'],
