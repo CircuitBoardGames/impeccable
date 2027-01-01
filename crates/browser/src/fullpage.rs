@@ -1684,4 +1684,16 @@ mod tests {
         let (start, len) = longest_uniform_band(&back);
         assert!((195..=205).contains(&start) && len >= 390, "{start} {len}");
     }
+
+    #[test]
+    fn a_jpeg_with_a_scan_per_channel_keeps_its_colours() {
+        // White, #1d4ed8 and #0a7d3b, 16 rows each, as Chrome 159 captures them at quality 82: 4:2:0
+        // with one scan per channel. zune-jpeg 0.5.15 read the light of such a file and lost its colours.
+        let img = decode_jpeg("/9j/4AAQSkZJRgABAgAAAQABAAD/wAARCAAwADADACIAAREBAhEB/9sAQwAGBAQFBAQGBQUFBgYGBwkOCQkICAkSDQ0KDhUSFhYVEhQUFxohHBcYHxkUFB0nHR8iIyUlJRYcKSwoJCshJCUk/9sAQwEGBgYJCAkRCQkRJBgUGCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk/8QAFgABAQEAAAAAAAAAAAAAAAAAAAgD/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/EABcBAQEBAQAAAAAAAAAAAAAAAAAHBQb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEAAAA/AKpAAABCoAAANQAAAf/aAAgBAREAPwACzggoP//aAAgBAhEAPwADjwZQP//Z").unwrap();
+        assert_eq!(img.dimensions(), (48, 48));
+        for (y, want) in [(8, [255u8, 255, 255]), (24, [29, 78, 216]), (40, [10, 125, 59])] {
+            let got = img.get_pixel(24, y).0;
+            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 4), "row {y}: {got:?}, not {want:?}");
+        }
+    }
 }
