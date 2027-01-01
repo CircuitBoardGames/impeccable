@@ -5233,6 +5233,24 @@ fn a_turn_that_only_changed_design_md_runs_a_new_deep_pass() {
     assert_ne!(audit_str(&again.audit, "skipped"), Some("duplicate-event"), "{:?}", again.audit);
 }
 
+#[test]
+fn a_file_changed_under_a_generated_named_ancestor_makes_a_new_stop() {
+    // The claim key leaves generated files out, by their path in the project: were `.cache/` above it counted,
+    // the key would hold no file, and a Stop after a change through the shell would pass for a copy of the last one.
+    let t = Tmp::new();
+    t.write(".cache/proj/package.json", "{}");
+    let cwd = format!("{}/.cache/proj", t.path());
+    let r = rt_with(&cwd, claim_env(&t, &[]));
+    let css = t.write(".cache/proj/src/a.css", SIDE_TAB_CSS);
+    hook::run_hook(&r, &edit_event(&cwd, &css, "s-cache"));
+    hook::run_stop_hook(&r, &stop_event(&cwd, "s-cache"));
+    let copy = hook::run_stop_hook(&r, &stop_event(&cwd, "s-cache"));
+    assert_eq!(audit_str(&copy.audit, "skipped"), Some("duplicate-event"), "{:?}", copy.audit);
+    t.write(".cache/proj/src/a.css", GRADIENT_CSS);
+    let again = hook::run_stop_hook(&r, &stop_event(&cwd, "s-cache"));
+    assert!(again.stdout.contains("gradient-text"), "{} {:?}", again.stdout, again.audit);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_cache_save_keeps_the_file_mode_and_does_not_follow_a_symlinked_cache() {
