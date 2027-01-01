@@ -3,6 +3,7 @@
 //! it answers on. Saves the agent a terminal-reading detour before it can
 //! open the page.
 
+use impeccable_common::scan_path::read_project_file;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -51,7 +52,7 @@ pub fn project_ports(root: &std::path::Path) -> Vec<u16> {
             found.push(p);
         }
     };
-    if let Some(pkg) = std::fs::read_to_string(root.join("package.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+    if let Some(pkg) = read_project_file(&root.join("package.json")).ok().and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok()) {
         for key in ["dev", "start", "serve"] {
             let Some(script) = pkg["scripts"][key].as_str() else { continue };
             let words: Vec<&str> = script.split_whitespace().collect();
@@ -68,7 +69,7 @@ pub fn project_ports(root: &std::path::Path) -> Vec<u16> {
         }
     }
     for name in ["vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.mts", "vite.config.cjs", "astro.config.mjs", "astro.config.ts", "astro.config.js", "astro.config.cjs"] {
-        let Ok(text) = std::fs::read_to_string(root.join(name)) else { continue };
+        let Some(text) = read_project_file(&root.join(name)).ok().and_then(|t| String::from_utf8(t).ok()) else { continue };
         let mut rest = text.as_str();
         while let Some(at) = rest.find("port") {
             rest = &rest[at + 4..];
@@ -174,6 +175,24 @@ fn fetch_root(url: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// A checkout can hold a link to a FIFO or to `/dev/zero` in their place.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_is_no_regular_file_is_not_read() {
+        let root = std::env::temp_dir().join(format!("impeccable-ports-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["package.json", "vite.config.ts"] {
+            assert!(std::process::Command::new("mkfifo").arg(root.join(name)).status().unwrap().success());
+        }
+        std::fs::write(root.join("vite.config.js"), "export default { server: { port: 4321 } }").unwrap();
+        let (send, answer) = std::sync::mpsc::channel();
+        let of = root.clone();
+        std::thread::spawn(move || send.send(project_ports(&of)));
+        assert_eq!(answer.recv_timeout(Duration::from_secs(20)), Ok(vec![4321]));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     fn serve_once(body: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

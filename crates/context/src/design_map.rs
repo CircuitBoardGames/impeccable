@@ -4,6 +4,7 @@
 //! Don't leads, the files it points at, and where the full file is.
 
 use crate::design_parser::parse_design_md;
+use impeccable_common::scan_path::read_project_file;
 use serde_json::Value;
 use std::path::Path;
 
@@ -54,7 +55,7 @@ fn map_with_footer(design: &str, root: &Path, footer: String) -> String {
     }
     let colors = fm.get("colors").and_then(Value::as_object);
     // The sidecar, read once for the colour roles and the component names.
-    let sidecar: Option<Value> = std::fs::read_to_string(root.join(SIDECAR)).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let sidecar: Option<Value> = read_project_file(&root.join(SIDECAR)).ok().and_then(|t| serde_json::from_slice(&t).ok());
     if let Some(line) = role_colors(sidecar.as_ref(), colors) {
         head.push(line);
     } else if let Some(colors) = colors {
@@ -518,6 +519,21 @@ pub(crate) fn is_relative_path(p: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A checkout can hold a link to a FIFO or to `/dev/zero` there, and `context` reads it on every start.
+    #[cfg(unix)]
+    #[test]
+    fn a_sidecar_that_is_no_regular_file_is_not_read() {
+        let root = std::env::temp_dir().join(format!("impeccable-map-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".impeccable")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(root.join(SIDECAR)).status().unwrap().success());
+        let (send, answer) = std::sync::mpsc::channel();
+        let of = root.clone();
+        std::thread::spawn(move || send.send(map("# Look\n", &of, "DESIGN.md")));
+        assert!(answer.recv_timeout(std::time::Duration::from_secs(20)).is_ok_and(|map| map.contains("Full: DESIGN.md")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn landing_demo_keeps_its_guardrails_in_budget() {

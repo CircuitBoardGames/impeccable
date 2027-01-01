@@ -1,4 +1,5 @@
 //! Read-only comp completion status shared by the CLI and native hooks.
+use impeccable_common::scan_path::read_project_file;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -57,8 +58,8 @@ pub fn artifact_hash(root: &Path, state: &Value) -> Option<String> {
 /// `fingerprintScope` in `.impeccable/config.json` when set, else "" (the whole
 /// project). A scope that does not contain the entry is refused.
 pub fn input_scope(root: &Path, state: &Value) -> Result<String, String> {
-    let Ok(raw) = std::fs::read_to_string(root.join(".impeccable/config.json")) else { return Ok(String::new()) };
-    let config: Value = serde_json::from_str(&raw).map_err(|e| format!(".impeccable/config.json is not valid JSON ({e})"))?;
+    let Ok(raw) = read_project_file(&root.join(".impeccable/config.json")) else { return Ok(String::new()) };
+    let config: Value = serde_json::from_slice(&raw).map_err(|e| format!(".impeccable/config.json is not valid JSON ({e})"))?;
     let scope = match config.get("fingerprintScope") {
         None => return Ok(String::new()),
         Some(Value::String(scope)) => scope.trim_start_matches("./").trim_end_matches('/'),
@@ -320,6 +321,12 @@ mod tests {
         let of = root.clone();
         std::thread::spawn(move || send.send(input_hash(&of, "").is_ok()));
         assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(20)), Ok(true), "a FIFO is no input");
+        std::fs::create_dir_all(root.join(".impeccable")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(root.join(".impeccable/config.json")).status().unwrap().success());
+        let (send, answer) = std::sync::mpsc::channel();
+        let (of, state) = (root.clone(), json!({ "artifact": "index.html" }));
+        std::thread::spawn(move || send.send(input_scope(&of, &state)));
+        assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(20)), Ok(Ok(String::new())), "nor is it a config");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
