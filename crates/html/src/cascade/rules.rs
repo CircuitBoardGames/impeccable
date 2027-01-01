@@ -807,6 +807,15 @@ const NESTED_TEXT_A_BYTE: usize = 64;
 /// What a selector that is there again takes of it beside its text: a list of thousands of short ones is no less.
 const A_SHORT_SELECTOR: usize = 32;
 
+thread_local! {
+    static LEFT_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many selectors this thread left out with their declarations for that limit: where a scan makes it grow, it says so.
+pub(crate) fn nested_left_out() -> usize {
+    LEFT_OUT.get()
+}
+
 /// The rules of a sheet, with the room that is left for the text of its nested selectors.
 struct Rules {
     all: Vec<CssRule>,
@@ -1265,7 +1274,10 @@ fn emit_rules_for_selectors(
         // A rule with others in it is one more rule for each run of its declarations, with all of its selectors again.
         if again || entry.specificity.is_some() {
             let size = selector.len() + if again { A_SHORT_SELECTOR } else { 0 };
-            let Some(room) = rules.nested_room.checked_sub(size) else { continue };
+            let Some(room) = rules.nested_room.checked_sub(size) else {
+                LEFT_OUT.set(LEFT_OUT.get() + 1);
+                continue;
+            };
             rules.nested_room = room;
         }
         // :hover rules can't be matched statically as-is (no

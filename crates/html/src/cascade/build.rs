@@ -12,7 +12,7 @@ use super::csstree::tokenizer::{nesting, MAX_NESTING};
 use super::shorthand::{background_paint_parts, expand_shorthand_slot, names_background_geometry, VAR_ANYWHERE_RE};
 use super::{
     apply_longhand, collect_static_css_rules, collect_static_css_rules_from, compare_static_priority, expand_rule, growth,
-    is_static_inherited_prop, make_default_style, normalize_resolved_css_value, parse_static_style_attribute, static_default_style,
+    is_static_inherited_prop, make_default_style, nested_left_out, normalize_resolved_css_value, parse_static_style_attribute, static_default_style,
     value_cost, CssRule, DeclMeta, Longhand, RuleDecl, SpecifiedDecl, SpecifiedStore, StyleValues, UrlBase, STATIC_DEFAULT_STYLE,
 };
 use crate::dom::{StaticDocument, StaticElement};
@@ -1265,11 +1265,13 @@ fn build_within(
     // Selectors of radius rules the matcher refuses: the side-accent gate
     // cannot read their corners, so the elements they may reach stay unknown.
     let mut refused_radius_selectors: Vec<String> = Vec::new();
+    let left_out_before = nested_left_out();
     let rules = profile::step(
         profile,
         Meta::new("parse-css", "css-rules", file_path),
         || css.rules(),
     );
+    doc.skipped_rules += nested_left_out() - left_out_before;
 
     profile::step(
         profile,

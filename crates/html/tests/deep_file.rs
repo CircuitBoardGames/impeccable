@@ -450,6 +450,22 @@ fn gradients_without_an_end() {
     println!("{SCANNED}");
 }
 
+/// Rules in a rule that are over the limit for its text are left out, and the scan says so.
+#[test]
+fn nested_rules_that_are_left_out_are_told() {
+    let said = |css: &str| {
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let warn = |m: &str| warnings.borrow_mut().push(m.to_string());
+        let html = format!("<!doctype html><html><head><style>{css}</style></head><body><p>some text</p></body></html>");
+        detect_html_source(&html, Path::new("/nonexistent/x.html"), &DetectHtmlOptions { warn: Some(&warn), ..Default::default() });
+        warnings.into_inner()
+    };
+    let nested = |times: usize| format!("{}.a{{{}}}", many(500, |i| format!(".s{i},")), "color:red;i{top:0}".repeat(times));
+    assert!(said(&nested(2)).is_empty(), "control");
+    let warnings = said(&nested(200));
+    assert!(warnings.len() == 1 && warnings[0].contains("CSS selector(s) with their rules") && !warnings[0].contains(" 0 CSS selector(s)"), "{warnings:?}");
+}
+
 /// What is known of the rows of a selector is kept by its name as it is written, with its state.
 #[test]
 fn each_rule_for_a_row_in_a_state_is_found() {
