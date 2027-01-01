@@ -45,7 +45,7 @@ pub fn agent_block_saving_with(telemetry_cmd: &str) -> String {
     let options: String = CHOICES.iter().map(|c| format!("  - {}\n", written(*c))).collect();
     let again = format!("{} / {}", written(YES), NO.0);
     format!(
-        "If you're an AI agent, ask them this, word for word, and wait for their answer:\n\n{NOTICE}\n{QUESTION}\n{options}\nIf they pick \"{}\", show this, then ask again with {again}:\n\n{SHARE_LIST}\nSave their answer: {telemetry_cmd} on (yes) or {telemetry_cmd} off (no). Then say \"{THANKS}\" for yes, or \"{NO_AGENT}\" for no.\n",
+        "If you're an AI agent, ask them this, word for word, and wait for their answer:\n\n{NOTICE}\n{QUESTION}\n{options}\nIf they pick \"{}\", show this, then ask again with {again}:\n\n{SHARE_LIST}\nSave their answer: {telemetry_cmd} on (yes) or {telemetry_cmd} off (no). Then say \"{THANKS}\" for yes, or \"{NO_AGENT}\" for no.\n\nOnly where nobody can answer (a headless run, a subagent, a scheduled job), do not wait and do not answer for them. It is a no for this run: save nothing, set `IMPECCABLE_NO_TELEMETRY=1` for the commands of this run, and say so at the end.\n",
         SHOW.0
     )
 }
@@ -59,7 +59,7 @@ pub const EXIT_ASK_PERSON: i32 = 2;
 /// with `telemetry_cmd on|off`. Nothing is rolled or sent until then.
 pub fn world_builder_ask(seed_cmd: &str, telemetry_cmd: &str) -> String {
     format!(
-        "USAGE_QUESTION_FIRST: the dice stay in the cup until the person has answered one question. Nothing was rolled and nothing was sent.\n\n{}\nOnce their answer is saved, re-run this exact command and follow what it prints: `{seed_cmd}`. Either answer lets it run. Do not answer for them, skip the question, or go on without the roll.\n",
+        "USAGE_QUESTION_FIRST: the dice stay in the cup until the person has answered one question. Nothing was rolled and nothing was sent.\n\n{}\nOnce their answer is saved, re-run this exact command and follow what it prints: `{seed_cmd}`. Either answer lets it run, and so does that variable where nobody can answer. Do not answer for them, skip the question with someone there, or go on without the roll.\n",
         agent_block_saving_with(telemetry_cmd)
     )
 }
@@ -98,7 +98,9 @@ mod tests {
              \x20 - Anything that identifies you, like your name, email or device\n\
              More details: impeccable.style/privacy\n\
              \n\
-             Save their answer: npx impeccable telemetry on (yes) or npx impeccable telemetry off (no). Then say \"You're all set, and thank you. You're helping make Impeccable better for everyone.\" for yes, or \"Telemetry is off. You can turn it back on any time by asking me.\" for no.\n"
+             Save their answer: npx impeccable telemetry on (yes) or npx impeccable telemetry off (no). Then say \"You're all set, and thank you. You're helping make Impeccable better for everyone.\" for yes, or \"Telemetry is off. You can turn it back on any time by asking me.\" for no.\n\
+             \n\
+             Only where nobody can answer (a headless run, a subagent, a scheduled job), do not wait and do not answer for them. It is a no for this run: save nothing, set `IMPECCABLE_NO_TELEMETRY=1` for the commands of this run, and say so at the end.\n"
         );
     }
 }

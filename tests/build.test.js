@@ -546,6 +546,18 @@ describe('degraded-mode fallback reference generation', () => {
     expect(claude).toContain('More shared body.');
   });
 
+  // A headless run has to be able to go on: no wait at the questions, and a fallback for a reviewer that nobody installed.
+  test('the questions of new-work and the reviewer of animate have a way out', () => {
+    const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf-8');
+    const wayOut = /Only where nobody can answer \(a headless run, a subagent, a scheduled job; [^)]*\), do not wait(, here or on the decision page,)? and do not answer in the user's name: infer from the brief, label each assumption, build \S+ hand's lead card( without the decision page)?, and disclose both at the end\./;
+    const step = read('skill/reference/new-work.md').split('\n## ').find((s) => s.startsWith('2. Ask'));
+    expect(step).toContain('Ask two or three related questions.');
+    expect(step).toMatch(wayOut);
+    // The roll prints the same rule, for a read of new-work.md that came back cut.
+    expect(read('crates/context/src/seed_text.rs').split('\n').find((l) => l.includes('PRESENT_ASK_FIRST'))).toMatch(wayOut);
+    expect(read('skill/reference/animate.md')).toMatch(/Only when that agent is not installed or the harness has no subagent capability, run a separate fresh pass from \[degraded\/motion-reviewer\.md\]/);
+  });
+
   test('the source repo contains no hand-authored degraded/ reference files (generation-only)', () => {
     expect(fs.existsSync(path.join(ROOT, 'skill', 'reference', 'degraded'))).toBe(false);
   });

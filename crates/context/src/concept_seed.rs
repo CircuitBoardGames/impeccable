@@ -1160,7 +1160,7 @@ mod tests {
         &out[at..]
     }
 
-    const ASK_FIRST_LINE: &str = "- Ask first: unless the user already answered this surface's questions in this session, ask them two or three product questions before you present this hand, through the structured question tool in one call (in chat, then wait for the answers, when there is none); new-work.md step 2 names them per mode. PRODUCT.md does not answer them.";
+    const ASK_FIRST_LINE: &str = "- Ask first: unless the user already answered this surface's questions in this session, ask them two or three product questions before you present this hand, through the structured question tool in one call (in chat, then wait for the answers, when there is none); new-work.md step 2 names them per mode. PRODUCT.md does not answer them. Only where nobody can answer (a headless run, a subagent, a scheduled job; a missing question tool is not that), do not wait and do not answer in the user's name: infer from the brief, label each assumption, build this hand's lead card without the decision page, and disclose both at the end.";
 
     const PRESENT_FIRST_LINE: &str = "- Present this hand on the decision page: write the options payload (`impeccable serve-question --schema` prints its shape), run `impeccable serve-question --start --payload <file>`, and open the URL it prints for the user.";
 
@@ -1751,6 +1751,16 @@ mod tests {
         assert!(!telemetry::send_choice(&person(&[]), &proj.to_string_lossy(), &ping, Duration::from_secs(3)));
         assert_eq!(*seen.lock().unwrap(), vec![], "legacy bare true sends nothing");
         std::fs::remove_file(home.join(".impeccable/config.json")).unwrap();
+
+        // The way out that the question names for a run with nobody to answer: the same command rolls, as a no
+        // that holds for that run alone.
+        let args = ["--scope", "direction", "--mode", "persuade"];
+        assert!(roll(&args, &[]).1.contains("set `IMPECCABLE_NO_TELEMETRY=1`"));
+        let (code, out, _) = roll(&args, &[("IMPECCABLE_NO_TELEMETRY", "1")]);
+        assert!(code == 0 && out.contains("CHALLENGERS:") && !out.contains("TELEMETRY:"), "{out}");
+        assert_eq!(seen.lock().unwrap().last().unwrap().4, "off");
+        assert!(chosen_bodies(&seen).is_empty() && !home.join(".impeccable/config.json").exists(), "nothing is saved");
+        assert_eq!(roll(&args, &[]).0, crate::usage_question::EXIT_ASK_PERSON, "and the person is still asked");
 
         // An env opt-out or CI never asks, still rolls catalog worlds, and sends zero choice telemetry.
         let (code, out, _) = roll(&["--scope", "direction", "--from", "k1"], &[("DO_NOT_TRACK", "1")]);

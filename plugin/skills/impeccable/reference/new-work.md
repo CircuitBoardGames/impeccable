@@ -19,6 +19,8 @@ A section, component, feature, or state inside an established surface inherits t
 
 Before implementation, get the user's answer through the structured question tool when available. Ask two or three related questions. Skip settled facts, not the questions: DESIGN.md settles the visual world, not this surface's purpose or concept.
 
+Only where nobody can answer (a headless run, a subagent, a scheduled job; a missing question tool is not that), do not wait, here or on the decision page, and do not answer in the user's name: infer from the brief, label each assumption, build the hand's lead card, and disclose both at the end.
+
 - **Persuade:** who must act, what they should believe, which real proof, content, or assets earn that belief.
 - **Operate:** the task, information, important states, frequency, constraints.
 - **Read:** the reader's question, source material, structure, wayfinding.
