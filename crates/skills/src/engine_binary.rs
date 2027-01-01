@@ -338,12 +338,13 @@ mod tests {
         std::fs::write(dir.join("scripts/VERSION"), "9.9.9\n").unwrap();
         std::fs::write(dir.join("scripts/engine-checksums.txt"), "1.0.0 impeccable-linux-x64 abc\n").unwrap();
         // A refused port: reaching the network would fail with a different error.
-        let env: util::Env = [("IMPECCABLE_DOWNLOAD_BASE".to_string(), "http://127.0.0.1:9".to_string())].into();
+        let home = dir.join("cache").to_string_lossy().into_owned();
+        let env: util::Env = [("IMPECCABLE_DOWNLOAD_BASE".to_string(), "http://127.0.0.1:9".to_string()), ("IMPECCABLE_HOME".to_string(), home.clone())].into();
         let (mut io, captured) = Io::captured("", dir.clone(), env.clone());
         install_engine_binaries(&Sys::new(env, skill_dir.clone()), &mut io, std::slice::from_ref(&skill_dir));
         let stderr = String::from_utf8_lossy(&captured.stderr.borrow()).into_owned();
         assert!(stderr.contains("no checksum for engine 9.9.9"), "{stderr}");
-        assert!(!util::exists(&binary_path(&skill_dir, os, arch)));
+        assert!(!util::exists(&binary_path(&skill_dir, os, arch)) && !util::exists(&home), "{stderr}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -366,11 +367,13 @@ mod tests {
             let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", engine.len()).as_bytes());
             let _ = stream.write_all(&engine);
         });
-        let env: util::Env = [("IMPECCABLE_DOWNLOAD_BASE".to_string(), base)].into();
+        // A cache of its own: an engine that did come over HTTP once must not answer for the next run, nor stay in the user's home.
+        let home = dir.join("cache").to_string_lossy().into_owned();
+        let env: util::Env = [("IMPECCABLE_DOWNLOAD_BASE".to_string(), base), ("IMPECCABLE_HOME".to_string(), home.clone())].into();
         let (mut io, captured) = Io::captured("", dir.clone(), env.clone());
         install_engine_binaries(&Sys::new(env, skill_dir.clone()), &mut io, std::slice::from_ref(&skill_dir));
         let stderr = String::from_utf8_lossy(&captured.stderr.borrow()).into_owned();
-        assert!(!util::exists(&binary_path(&skill_dir, os, arch)), "{stderr}");
+        assert!(!util::exists(&binary_path(&skill_dir, os, arch)) && !util::exists(&home), "{stderr}");
         assert!(stderr.contains("Could not download the impeccable engine v9.9.9") && stderr.contains("https"), "{stderr}");
         let _ = std::fs::remove_dir_all(&dir);
     }
